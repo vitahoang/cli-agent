@@ -1,6 +1,6 @@
 # cli-agent — design spec
 
-Status: draft for approval · Date: 2026-12-01 · Terms: see [GLOSSARY](../GLOSSARY.md)
+Status: approved by the user 2026-12-01 · Date: 2026-12-01 · Terms: see [GLOSSARY](../GLOSSARY.md)
 
 Markers: **[user]** = decided by the user · **[builder]** = Claude's call, open to change.
 
@@ -40,6 +40,7 @@ The project is public on GitHub, under the name `cli-agent`, MIT licensed, for o
 - Cursor agent, Aider, Qwen, Amp, nushell, `cmd.exe`. Out of scope for v1, though the custom backend can cover some of them. **[user]**
 - A full-screen TUI, or replacing the backends' own interactive UIs.
 - Answering a backend's permission prompts inline. In headless mode anything not pre-approved is refused and reported (see §6.4). **[builder]**
+- Code signing / notarization (macOS, Windows Authenticode) — not in v1. **[user]** The README explains Gatekeeper/SmartScreen workarounds; Homebrew/Scoop installs mostly avoid them.
 - Global (desktop-wide) hotkeys or a drop-down terminal. Ghostty's quick terminal is unavailable on GNOME anyway.
 
 ## 4. Anti-goals
@@ -144,6 +145,8 @@ Consequences for the design **[builder]**:
 - **Session id.** The adapter contract has two options. The adapter either *presets* a session id (Claude) or *reports* it from the stream (the others). The core stores it after the first successful reply.
 - **Rendering.** Backends without token deltas print each message as it completes. The renderer shows a spinner until the first text arrives.
 - **Dangerous modes** stay out of the `Shift+Tab` cycle unless `allow_dangerous_modes = true` in config. When enabled, they come last in the cycle and are shown in red.
+- **Copilot and Gemini ship in v1 as *experimental*. [user]**
+- **Reuse existing logins, like herdr. [user]** `cli-agent` runs the vendor CLI as the user, with the user's real `HOME`, environment and config dirs (`~/.claude`, `~/.codex`, `~/.copilot`, …), so whatever is already logged in just works. It never asks the user to log in again through `cli-agent` and never copies or moves credential files. If a backend reports it isn't logged in, `cli-agent` prints that vendor's own login command (e.g. `codex login`) and stops.
 - **Copilot modes.** Copilot has no read-only headless mode that we've confirmed. Its mode list is decided in milestone 3 from the real CLI's `--help`, then shown to the user before it's built. Until then Copilot is listed as *experimental*.
 - **Gemini auth.** The README must say Gemini CLI now needs an API key, Vertex, or a Code Assist Standard/Enterprise plan. (The `agy` "Antigravity CLI" could be a later backend.)
 
