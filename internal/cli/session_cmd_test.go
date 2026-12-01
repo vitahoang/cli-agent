@@ -2,10 +2,13 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cli-agent/cli-agent/internal/session"
 )
@@ -89,5 +92,92 @@ func TestSessionBadFlag(t *testing.T) {
 	s := newSessEnv(t)
 	if rc := s.run("session", "--nope"); rc != 2 {
 		t.Fatalf("rc=%d", rc)
+	}
+}
+
+func TestInvalidBackendExits2(t *testing.T) {
+	for _, cmd := range []string{"session", "reset"} {
+		s := newSessEnv(t)
+		for _, b := range []string{"../x", "A", "a/b", "-x"} {
+			if rc := s.run(cmd, "--backend", b); rc != 2 {
+				t.Errorf("%s --backend %q: rc=%d", cmd, b, rc)
+			}
+			if !strings.Contains(s.err.String(), "invalid backend") {
+				t.Errorf("%s %q: stderr=%q", cmd, b, s.err.String())
+			}
+		}
+	}
+}
+
+func TestInvalidDefaultBackendExits2(t *testing.T) {
+	s := newSessEnv(t)
+	cfg := filepath.Join(s.home, "bad.toml")
+	os.WriteFile(cfg, []byte("default_backend = \"../evil\"\n"), 0o644)
+	getenv := s.env.Getenv
+	s.env.Getenv = func(k string) string {
+		if k == "CLI_AGENT_CONFIG" {
+			return cfg
+		}
+		return getenv(k)
+	}
+	for _, cmd := range []string{"session", "reset"} {
+		if rc := s.run(cmd); rc != 2 {
+			t.Errorf("%s: rc=%d err=%q", cmd, rc, s.err.String())
+		}
+		if !strings.Contains(s.err.String(), "invalid backend") {
+			t.Errorf("%s: stderr=%q", cmd, s.err.String())
+		}
+	}
+}
+
+func TestResetBusy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("lock is a stub on windows")
+	}
+	old := resetLockTimeout
+	resetLockTimeout = 100 * time.Millisecond
+	defer func() { resetLockTimeout = old }()
+	s := newSessEnv(t)
+	k := session.Key(s.cwd, "claude")
+	s.store().Put(k, "abc")
+	unlock, err := s.store().Lock(context.Background(), k, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc := s.run("reset"); rc != 1 || !strings.Contains(s.err.String(), "conversation busy in another shell") {
+		t.Fatalf("rc=%d err=%q", rc, s.err.String())
+	}
+	if _, ok, _ := s.store().Get(k); !ok {
+		t.Fatal("entry deleted while busy")
+	}
+	unlock()
+	if rc := s.run("reset"); rc != 0 {
+		t.Fatalf("after unlock rc=%d err=%q", rc, s.err.String())
+	}
+}
+
+func TestResetTimeoutDefault(t *testing.T) {
+	if resetLockTimeout != session.DefaultLockTimeout {
+		t.Fatalf("resetLockTimeout=%v", resetLockTimeout)
+	}
+}
+
+func TestTildeHomeResolvesSymlinkedHome(t *testing.T) {
+	real := t.TempDir()
+	real, _ = filepath.EvalSymlinks(real)
+	os.Mkdir(filepath.Join(real, "proj"), 0o755)
+	link := filepath.Join(t.TempDir(), "homelink")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlinks unavailable")
+	}
+	// folder is physical; $HOME is a symlink to it
+	if got := tildeHome(filepath.Join(real, "proj"), link); got != "~/proj" {
+		t.Fatalf("got %q", got)
+	}
+	if got := tildeHome(real, link+"/"); got != "~" {
+		t.Fatalf("got %q", got)
+	}
+	if got := tildeHome("/elsewhere", link); got != "/elsewhere" {
+		t.Fatalf("got %q", got)
 	}
 }
