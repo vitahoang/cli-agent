@@ -270,3 +270,24 @@ GitHub owner and push are deferred until the user says so. **[user]**
 - The testing approach per shell: zsh `zpty`, bash `expect`-like PTY tests in Go, fish/pwsh run in CI.
 
 The prototype (zsh + jq, Claude only) is kept in `prototype/` as a reference and is removed once milestone 1 replaces it.
+
+## 11. Warm sessions (added 2026-12-01, after milestone 1)
+
+**Why [user]:** every message paid ~3 s of `claude` start-up (≈2 s of it connecting MCP servers). The user: "nếu đẹp thì chỉ mất lần đầu thôi" — only the first message should pay it.
+
+Measured on the dev machine (Claude Code 2.1.333): a cold `claude -p` reaches `init` at 2.6 s; a warm `claude -p --input-format stream-json` process answers a second turn with `init` at 0.05 s and first text at ~1.8 s (model time only). A live permission-mode change works via the control request `set_permission_mode`; `interrupt` stops a turn in ~10 ms and the process survives (the turn ends with `result/error_during_execution`). RSS ≈ 255 MB per warm process.
+
+Decisions [user accepted the recommendations]:
+1. **Daemon.** A per-user background process `cli-agent daemon`, started on demand by `ask`/`warm`, listening on a unix socket `$XDG_RUNTIME_DIR/cli-agent/daemon.sock` (fallback: the state dir), directory mode 0700. It holds one warm backend process per conversation (folder + backend). The shells don't talk to it; `cli-agent ask` stays the only entry point, so bash/fish/PowerShell need nothing extra. Windows (named pipe) comes with M2; until then Windows uses the cold path.
+2. **Pre-warm on toggle.** Turning agent mode on runs `cli-agent warm --backend B --mode M` in the background (never blocks the prompt; nothing at source time).
+3. **Idle timeout** 10 minutes per warm process (`daemon.idle_minutes`); the daemon exits when it holds none. Turning agent mode off doesn't kill anything.
+4. **Ctrl+C** sends the backend's interrupt control; if the turn hasn't ended within 2 s the warm process is killed and the next message starts cold.
+5. **Fallback.** If the daemon can't be reached or started, `ask` runs the backend cold exactly as before and prints one dim line `(warm session unavailable: <reason>)`.
+
+Builder's calls:
+- MCP stays on by default (with warm processes its cost is paid once, during pre-warm); `backends.claude.mcp = false` adds `--strict-mcp-config`. `backends.claude.model` passes `--model` (default: unset).
+- Mode change on a warm process uses the control request; backend change or a different conversation uses a different warm process.
+- The per-conversation lock (§7a-7) still serialises turns; the daemon additionally refuses a second concurrent turn on the same warm process.
+- Prompts and terminal context travel over the socket (never argv); the socket is reachable only by the user (0700 dir, and the daemon checks peer uid via SO_PEERCRED on Linux / getpeereid on macOS).
+- A warm process that dies is dropped; the next turn starts a new one (resuming the stored session id).
+- `cli-agent daemon status|stop` for inspection.
