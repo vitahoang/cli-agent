@@ -22,6 +22,8 @@ type Env struct {
 	Stdin io.Reader
 	// Getwd returns the working directory. Nil means os.Getwd.
 	Getwd func() (string, error)
+	// LookPath finds an executable on PATH. Nil means exec.LookPath.
+	LookPath func(string) (string, error)
 }
 
 // Command is one subcommand. Run receives the arguments after the name.
@@ -44,6 +46,8 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "config", Summary: "read and write the config (get K | set K V | path | edit)", Run: runConfig})
 	r.Register(Command{Name: "session", Summary: "print this folder's conversation id, if any", Run: runSession})
 	r.Register(Command{Name: "reset", Summary: "forget this folder's conversation", Run: runReset})
+	r.Register(Command{Name: "backends", Summary: "list backends and whether they are installed", Run: runBackends})
+	r.Register(Command{Name: "modes", Summary: "list a backend's modes (modes B)", Run: runModes})
 	return r
 }
 

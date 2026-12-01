@@ -105,3 +105,11 @@ func All() []Backend {
 	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
 	return out
 }
+
+// Unregister removes the backend registered under name. It exists so tests
+// that register fakes can clean up.
+func Unregister(name string) {
+	mu.Lock()
+	defer mu.Unlock()
+	delete(registry, name)
+}
