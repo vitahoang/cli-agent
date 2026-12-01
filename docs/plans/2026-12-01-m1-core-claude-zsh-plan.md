@@ -231,5 +231,5 @@ The Makefile defines `check`, `build` (to `./bin/cli-agent`) and `fmt`.
 
 ## Execution
 
-- Implementers run on sonnet, one fresh subagent per task. T5 and T9 are marked **hard** and run on opus.
+- Implementers run on sonnet, one fresh subagent per task. T9 is marked **hard** and runs on opus; T5 ports the prototype's jq parser, so sonnet is enough.
 - A fresh reviewer subagent reviews each task's diff against this plan.
