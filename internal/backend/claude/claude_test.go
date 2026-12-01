@@ -124,7 +124,8 @@ func fixture(t *testing.T, name string) []event.Event {
 
 func TestFixtureText(t *testing.T) {
 	want := []event.Event{event.Session{ID: "8cacf842-1565-4067-b0bb-e76415f96dc4"},
-		event.Text{S: "hello from claude"}, event.Done{}}
+		event.Status{Phase: event.Connecting}, event.Status{Phase: event.Thinking},
+		event.Status{Phase: event.Answering}, event.Text{S: "hello from claude"}, event.Done{}}
 	if got := fixture(t, "text.jsonl"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v", got)
 	}
@@ -156,16 +157,23 @@ func TestFixtureToolDenied(t *testing.T) {
 	}
 }
 
+const charIdx = 7
+
 func TestFixtureToolDeniedSequence(t *testing.T) {
 	got := fixture(t, "tool_denied.jsonl")
-	if len(got) != 5 {
+	if len(got) != 10 {
 		t.Fatalf("got %#v", got)
 	}
-	if _, ok := got[2].(event.Text); !ok {
-		t.Fatalf("third %#v", got[2])
+	if _, ok := got[charIdx].(event.Text); !ok {
+		t.Fatalf("text %#v", got[charIdx])
 	}
-	want := []event.Event{event.Session{ID: sid}, event.Tool{Name: "Write", Summary: "/tmp/project/note.txt"},
-		got[2], event.Denied{Tools: []string{"Write"}}, event.Done{}}
+	want := []event.Event{event.Session{ID: sid},
+		event.Status{Phase: event.Connecting}, event.Status{Phase: event.Thinking},
+		event.Status{Phase: event.Running, Detail: "Write"},
+		event.Tool{Name: "Write", Summary: "/tmp/project/note.txt"},
+		event.Status{Phase: event.Thinking}, // after the tool result; the thinking block adds nothing new
+		event.Status{Phase: event.Answering},
+		got[charIdx], event.Denied{Tools: []string{"Write"}}, event.Done{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v", got)
 	}
@@ -212,7 +220,7 @@ func TestUnknownIgnoredMalformedSurfaced(t *testing.T) {
 		"not json at all\n" +
 		`{"type":"system","subtype":"hook_started"}` + "\n\n" +
 		`{"type":"result","subtype":"success"}`
-	want := []event.Event{event.Text{S: "a" + "not json at all\n"}, event.Done{}}
+	want := []event.Event{event.Status{Phase: event.Answering}, event.Text{S: "a" + "not json at all\n"}, event.Done{}}
 	if got := parse(t, in); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v", got)
 	}
@@ -319,7 +327,35 @@ func TestFixtureTerminalContract(t *testing.T) {
 
 func TestNoResultNoTerminal(t *testing.T) {
 	got := parse(t, `{"type":"system","subtype":"init","session_id":"s"}`+"\n")
-	if !reflect.DeepEqual(got, []event.Event{event.Session{ID: "s"}}) {
+	if !reflect.DeepEqual(got, []event.Event{event.Session{ID: "s"}, event.Status{Phase: event.Connecting}}) {
 		t.Fatalf("%#v", got)
+	}
+}
+
+func TestStatusEvents(t *testing.T) {
+	cs := func(typ, extra string) string {
+		return `{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"` + typ + `"` + extra + `}}}` + "\n"
+	}
+	ms := `{"type":"stream_event","event":{"type":"message_start"}}` + "\n"
+	user := `{"type":"user","message":{"role":"user","content":[{"type":"tool_result"}]}}` + "\n"
+	th, tool, tx := event.Status{Phase: event.Thinking}, event.Status{Phase: event.Running, Detail: "Bash"}, event.Status{Phase: event.Answering}
+	for name, tc := range map[string]struct {
+		in   string
+		want []event.Event
+	}{
+		"thinking block alone":    {cs("thinking", ""), []event.Event{th}},
+		"message_start then text": {ms + cs("text", ""), []event.Event{th, tx}},
+		"dedup repeated":          {ms + cs("thinking", "") + ms, []event.Event{th}},
+		"tool then user":          {cs("tool_use", `,"name":"Bash"`) + user, []event.Event{tool, th}},
+		"tool name missing":       {cs("tool_use", ""), []event.Event{event.Status{Phase: event.Running}}},
+		"text twice once":         {cs("text", "") + cs("text", ""), []event.Event{tx}},
+		"answer then new message": {cs("text", "") + ms, []event.Event{tx, th}},
+		"running then message":    {cs("tool_use", `,"name":"Bash"`) + ms, []event.Event{tool}},
+		"text_delta without start": {`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"a"}}}` + "\n",
+			[]event.Event{tx, event.Text{S: "a"}}},
+	} {
+		if got := parse(t, tc.in); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %#v", name, got)
+		}
 	}
 }

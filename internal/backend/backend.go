@@ -62,7 +62,9 @@ type Backend interface {
 	// process dies without a result, Parse emits neither; the caller treats
 	// that as failure (e.g. from the exit status). The caller must keep
 	// draining out until Parse returns, or Parse blocks. Parse never closes
-	// out; the caller owns the channel. A read error is returned; malformed
+	// out; the caller owns the channel. Parse may also emit
+	// event.Status events (optional, may repeat) to drive a live status
+	// line; callers must cope with a backend that emits none. A read error is returned; malformed
 	// input is never an error.
 	Parse(r io.Reader, out chan<- event.Event) error
 	// LoginHint is a one-line command the user runs to authenticate.

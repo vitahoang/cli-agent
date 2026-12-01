@@ -565,3 +565,45 @@ func TestBackendsListsDespiteBrokenConfig(t *testing.T) {
 		t.Fatalf("rc=%d out=%q err=%q", rc, s.out.String(), s.err.String())
 	}
 }
+
+// --- live status line
+
+func TestAskNoStatusWhenNotTTY(t *testing.T) {
+	a := newAskEnv(t)
+	if rc := a.run("ask", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d", rc)
+	}
+	if got := a.out.String(); got != "hello from claude\n" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestAskStatusLineWhenTTY(t *testing.T) {
+	a := newAskEnv(t)
+	a.env.ForceTTY = true
+	if rc := a.run("ask", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	got := a.out.String()
+	ci, ki, hi := strings.Index(got, "connecting"), strings.LastIndex(got, "\r\x1b[2K"), strings.Index(got, "hello from claude")
+	if ci < 0 || ki < ci || hi < ki {
+		t.Fatalf("want connecting, then a clear, then the reply: %q", got)
+	}
+	if !strings.HasSuffix(got, "hello from claude\n") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestAskStatusOffByEnvOrNoColor(t *testing.T) {
+	for _, kv := range []map[string]string{{"CLI_AGENT_NO_STATUS": "1"}, {"NO_COLOR": "1"}} {
+		a := newAskEnv(t)
+		a.env.ForceTTY = true
+		a.setEnv(kv)
+		if rc := a.run("ask", "--", "hi"); rc != 0 {
+			t.Fatalf("rc=%d", rc)
+		}
+		if got := a.out.String(); strings.Contains(got, "connecting") || strings.Contains(got, "\r") {
+			t.Errorf("%v: status drawn: %q", kv, got)
+		}
+	}
+}

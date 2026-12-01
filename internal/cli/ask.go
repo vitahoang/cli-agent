@@ -51,6 +51,7 @@ const (
 	waitDelay      = 2 * time.Second // how long a grandchild may hold our pipes after the child exits
 	contextTimeout = time.Second     // terminal context capture
 	stderrLimit    = 8 << 10
+	statusInterval = 80 * time.Millisecond // spinner frame period
 	ansiDim        = "\x1b[2m"
 	ansiReset      = "\x1b[0m"
 )
@@ -227,7 +228,7 @@ func runAsk(env Env, args []string) int {
 		sigs = ch
 	}
 
-	tty := false
+	tty := env.ForceTTY
 	if f, ok := env.Stdout.(*os.File); ok {
 		if fi, err := f.Stat(); err == nil {
 			tty = fi.Mode()&os.ModeCharDevice != 0
@@ -235,7 +236,9 @@ func runAsk(env Env, args []string) int {
 	}
 	color := render.ColorEnabled(tty, env.Getenv)
 	out := &ignoreErrWriter{w: env.Stdout}
-	r := render.New(out, render.Options{Color: color})
+	// The live status line needs a colour-capable TTY and no opt-out.
+	status := color && env.Getenv("CLI_AGENT_NO_STATUS") == ""
+	r := render.New(out, render.Options{Color: color, Status: status})
 	defer r.Close()
 	note := func(s string) {
 		if color {
@@ -275,7 +278,7 @@ func runAsk(env Env, args []string) int {
 		}
 		// Argv[0] is the bare binary name; run the one found on PATH.
 		argv := append([]string{bin}, inv.Argv[1:]...)
-		res := runTurn(be, argv, inv.Stdin, r, sigs, req.Resume)
+		res := runTurn(be, argv, inv.Stdin, r, status, sigs, req.Resume)
 
 		// Which id to remember: the one the stream reported (the backend's own
 		// truth). Only a successful turn may fall back to the id we preset;
@@ -351,7 +354,7 @@ type turnResult struct {
 // cmd.WaitDelay bounds how long a grandchild that inherited our pipes can
 // keep us waiting. Once the child has been waited for, its whole process
 // group is killed so no stray grandchild outlives the turn.
-func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer, sigs <-chan os.Signal, resumed bool) turnResult {
+func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer, status bool, sigs <-chan os.Signal, resumed bool) turnResult {
 	var res turnResult
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
@@ -373,6 +376,16 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 		waitc <- err
 	}()
 
+	// Live status line: show "connecting…" at once and animate it until the
+	// stream ends. The ticker only exists when the renderer shows a status.
+	var tick <-chan time.Time
+	if status {
+		r.Handle(event.Status{Phase: event.Connecting})
+		tk := time.NewTicker(statusInterval)
+		defer tk.Stop()
+		tick = tk.C
+	}
+
 	events := make(chan event.Event, 16)
 	go func() {
 		_ = be.Parse(pr, events)
@@ -388,6 +401,8 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 	}()
 	for events != nil {
 		select {
+		case now := <-tick:
+			r.Tick(now)
 		case <-sigs:
 			if !res.interrupted {
 				res.interrupted = true

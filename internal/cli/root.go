@@ -32,6 +32,9 @@ type Env struct {
 	// Signals delivers interrupt requests (Ctrl+C) to ask. Nil means
 	// SIGINT/SIGTERM from the operating system.
 	Signals <-chan os.Signal
+	// ForceTTY makes ask treat Stdout as a terminal (colour and the live
+	// status line, still subject to NO_COLOR). For tests.
+	ForceTTY bool
 }
 
 // Command is one subcommand. Run receives the arguments after the name.

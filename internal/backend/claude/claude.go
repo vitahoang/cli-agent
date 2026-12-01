@@ -99,11 +99,12 @@ type envelope struct {
 // JSON are surfaced as raw Text; type mismatches inside valid JSON are
 // ignored or coerced.
 func (*Claude) Parse(r io.Reader, out chan<- event.Event) error {
+	p := &parser{out: out}
 	br := bufio.NewReaderSize(r, 64<<10)
 	for {
 		line, err := br.ReadString('\n')
 		if len(line) > 0 {
-			handle(line, out)
+			p.handle(line)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -114,7 +115,23 @@ func (*Claude) Parse(r io.Reader, out chan<- event.Event) error {
 	}
 }
 
-func handle(raw string, out chan<- event.Event) {
+// parser carries the per-stream state: the last Status sent, so repeats are
+// dropped.
+type parser struct {
+	out  chan<- event.Event
+	last event.Status
+}
+
+// status sends st unless it equals the last one sent.
+func (p *parser) status(st event.Status) {
+	if st != p.last {
+		p.last = st
+		p.out <- st
+	}
+}
+
+func (p *parser) handle(raw string) {
+	out := p.out
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return
@@ -135,15 +152,43 @@ func handle(raw string, out chan<- event.Event) {
 		if l.Subtype == "init" && l.SessionID != "" {
 			out <- event.Session{ID: l.SessionID}
 		}
+		if l.Subtype == "init" {
+			p.status(event.Status{Phase: event.Connecting})
+		}
+	case "user": // a tool result came back; the model works on it next
+		p.status(event.Status{Phase: event.Thinking})
 	case "stream_event":
 		var ev struct {
-			Type  string `json:"type"`
+			Type         string `json:"type"`
+			ContentBlock struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			} `json:"content_block"`
 			Delta struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"delta"`
 		}
-		if json.Unmarshal(l.Event, &ev) == nil && ev.Type == "content_block_delta" && ev.Delta.Type == "text_delta" {
+		if json.Unmarshal(l.Event, &ev) != nil {
+			return
+		}
+		switch {
+		case ev.Type == "message_start":
+			// The model is working, unless a thinking or tool status already says so.
+			if p.last.Phase != event.Thinking && p.last.Phase != event.Running {
+				p.status(event.Status{Phase: event.Thinking})
+			}
+		case ev.Type == "content_block_start":
+			switch ev.ContentBlock.Type {
+			case "thinking":
+				p.status(event.Status{Phase: event.Thinking})
+			case "tool_use":
+				p.status(event.Status{Phase: event.Running, Detail: ev.ContentBlock.Name})
+			case "text":
+				p.status(event.Status{Phase: event.Answering})
+			}
+		case ev.Type == "content_block_delta" && ev.Delta.Type == "text_delta":
+			p.status(event.Status{Phase: event.Answering})
 			out <- event.Text{S: ev.Delta.Text}
 		}
 	case "assistant":
