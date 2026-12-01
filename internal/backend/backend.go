@@ -34,6 +34,14 @@ type Request struct {
 	Resume    bool
 }
 
+// Invocation is a process to run: Argv[0] is the binary; Stdin, when not
+// empty, is written to the process's standard input (the prompt travels here,
+// not in argv, because argv is visible to other users via ps).
+type Invocation struct {
+	Argv  []string
+	Stdin string
+}
+
 // Backend adapts one agent CLI.
 type Backend interface {
 	Name() string
@@ -42,12 +50,25 @@ type Backend interface {
 	// Modes lists the supported modes, the default first.
 	Modes() []Mode
 	SessionStyle() SessionStyle
-	// Command returns the full argv, with the binary name as argv[0].
-	Command(req Request) []string
+	// Command builds the process to run for req. It returns an error if
+	// req.Mode is not one of Modes() or if req.SessionID is empty (every
+	// current backend needs an id for both new and resumed sessions, so
+	// Resume with an empty id is rejected too).
+	Command(req Request) (Invocation, error)
 	// Parse reads the CLI's stdout until EOF and sends events on out.
-	// It never closes out; the caller owns the channel. A read error is
-	// returned; malformed input is never an error.
+	//
+	// It emits exactly one terminal event per turn: Done on success or Error
+	// on failure, after any Denied. The turn ends when Parse returns. If the
+	// process dies without a result, Parse emits neither; the caller treats
+	// that as failure (e.g. from the exit status). The caller must keep
+	// draining out until Parse returns, or Parse blocks. Parse never closes
+	// out; the caller owns the channel. A read error is returned; malformed
+	// input is never an error.
 	Parse(r io.Reader, out chan<- event.Event) error
+	// LoginHint is a one-line command the user runs to authenticate.
+	LoginHint() string
+	// InstallHint is a one-line instruction to install the CLI.
+	InstallHint() string
 	// ModeChangeOnResume reports whether a resumed session may use a
 	// different mode than the one it started with.
 	ModeChangeOnResume() bool

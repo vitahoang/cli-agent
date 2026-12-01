@@ -1,12 +1,13 @@
 # Claude fixtures
 
-Recorded from the real CLI, Claude Code 2.1.333, then scrubbed (home paths
-replaced with `/home/user`, private data removed; session ids kept).
+Recorded from the real CLI, Claude Code 2.1.333, with cwd `/tmp/project`.
+Only the hook, init and rate-limit events were reduced (fields trimmed);
+everything else is as emitted. Session ids kept.
 
-Command used for `text.jsonl` and `tool_denied.jsonl`:
+Record command (the prompt is piped on stdin, as the adapter does):
 
-    claude -p --output-format stream-json --verbose --include-partial-messages \
-      --permission-prompts none --permission-mode manual --session-id <uuid> -- "<prompt>"
+    echo "<prompt>" | claude -p --output-format stream-json --verbose --include-partial-messages \
+      --permission-prompts none --permission-mode manual --session-id <uuid>
 
 - `text.jsonl`: plain reply "hello from claude".
 - `tool_denied.jsonl`: the model tries to Write a file; manual mode denies it

@@ -10,23 +10,52 @@ import (
 	"github.com/cli-agent/cli-agent/internal/event"
 )
 
-const sid = "816b26e7-cbe1-4bd5-9fa2-b744d76d776c"
+const sid = "755bbe6e-0908-4dc0-9291-3d611df570a5"
 
 func TestCommand(t *testing.T) {
 	b := New()
 	for _, m := range []string{"manual", "acceptEdits", "plan", "auto", "bypassPermissions"} {
 		want := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
 			"--include-partial-messages", "--permission-mode", m, "--permission-prompts", "none",
-			"--session-id", sid, "--", "-hi there"}
-		got := b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid})
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("new/%s:\n got %v\nwant %v", m, got, want)
+			"--session-id", sid}
+		got, err := b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid})
+		if err != nil || !reflect.DeepEqual(got.Argv, want) || got.Stdin != "-hi there" {
+			t.Errorf("new/%s: %v %v", m, got, err)
+		}
+		for _, a := range got.Argv {
+			if a == "--" || strings.Contains(a, "hi there") {
+				t.Errorf("prompt leaked into argv: %v", got.Argv)
+			}
 		}
 		want[10] = "--resume"
-		got = b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid, Resume: true})
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("resume/%s:\n got %v\nwant %v", m, got, want)
+		got, err = b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid, Resume: true})
+		if err != nil || !reflect.DeepEqual(got.Argv, want) || got.Stdin != "-hi there" {
+			t.Errorf("resume/%s: %v %v", m, got, err)
 		}
+	}
+}
+
+func TestCommandErrors(t *testing.T) {
+	b := New()
+	for name, req := range map[string]backend.Request{
+		"resume no id": {Mode: "manual", Resume: true},
+		"new no id":    {Mode: "manual"},
+		"unknown mode": {Mode: "yolo", SessionID: sid},
+		"empty mode":   {SessionID: sid},
+	} {
+		if _, err := b.Command(req); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+func TestHints(t *testing.T) {
+	b := New()
+	if b.LoginHint() != "claude auth login" {
+		t.Error(b.LoginHint())
+	}
+	if h := b.InstallHint(); h == "" || strings.Contains(h, "\n") {
+		t.Errorf("%q", h)
 	}
 }
 
@@ -51,8 +80,12 @@ func TestRegistry(t *testing.T) {
 	if g, ok := backend.Get("claude"); !ok || g.Name() != "claude" {
 		t.Fatal("claude not registered")
 	}
-	if all := backend.All(); len(all) == 0 || all[0].Name() != "claude" {
-		t.Fatalf("All: %v", all)
+	found := false
+	for _, b := range backend.All() {
+		found = found || b.Name() == "claude"
+	}
+	if !found {
+		t.Fatal("claude not in All()")
 	}
 	if _, ok := backend.Get("nope"); ok {
 		t.Fatal("unexpected")
@@ -111,7 +144,7 @@ func TestFixtureToolDenied(t *testing.T) {
 		switch v := e.(type) {
 		case event.Tool:
 			tools++
-			if v.Name != "Write" || v.Summary != "/home/user/project/note.txt" {
+			if v.Name != "Write" || v.Summary != "/tmp/project/note.txt" {
 				t.Errorf("tool %#v", v)
 			}
 		case event.Denied:
@@ -123,14 +156,27 @@ func TestFixtureToolDenied(t *testing.T) {
 	}
 }
 
+func TestFixtureToolDeniedSequence(t *testing.T) {
+	got := fixture(t, "tool_denied.jsonl")
+	if len(got) != 5 {
+		t.Fatalf("got %#v", got)
+	}
+	if _, ok := got[2].(event.Text); !ok {
+		t.Fatalf("third %#v", got[2])
+	}
+	want := []event.Event{event.Session{ID: sid}, event.Tool{Name: "Write", Summary: "/tmp/project/note.txt"},
+		got[2], event.Denied{Tools: []string{"Write"}}, event.Done{}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
 func TestFixtureError(t *testing.T) {
 	got := fixture(t, "error.jsonl")
 	want := event.Error{Msg: "No conversation found with session ID: 00000000-0000-4000-8000-000000000000"}
+	want.Kind = event.ErrUnknownSession
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("got %#v", got)
-	}
-	if !IsUnknownSession(want) || IsUnknownSession(event.Error{Msg: "boom"}) {
-		t.Fatal("IsUnknownSession")
 	}
 }
 
@@ -177,5 +223,103 @@ func TestLongLine(t *testing.T) {
 	got := parse(t, big+"\n")
 	if len(got) != 1 || len(got[0].(event.Text).S) != len(big)+1 {
 		t.Fatal("long line mangled")
+	}
+}
+
+func TestDeniedOneEntryPerDenial(t *testing.T) {
+	in := `{"type":"result","is_error":false,"permission_denials":[{"tool_name":"Write"},{"tool_name":"Write"}]}` + "\n"
+	want := []event.Event{event.Denied{Tools: []string{"Write", "Write"}}, event.Done{}}
+	if got := parse(t, in); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestTolerantSubParts(t *testing.T) {
+	for name, in := range map[string]string{
+		"user string content":      `{"type":"user","message":{"role":"user","content":"hello"}}`,
+		"assistant string content": `{"type":"assistant","message":{"content":"hello"}}`,
+		"non-string result":        `{"type":"result","is_error":false,"result":{"a":1}}`,
+		"errors of objects":        `{"type":"result","is_error":false,"errors":[{"code":1}]}`,
+		"non-object input":         `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"X","input":"str"}]}}`,
+		"stream event string":      `{"type":"stream_event","event":"x"}`,
+	} {
+		for _, e := range parse(t, in+"\n") {
+			if _, ok := e.(event.Text); ok {
+				t.Errorf("%s: raw dump %#v", name, e)
+			}
+		}
+	}
+	// coercions
+	got := parse(t, `{"type":"result","is_error":true,"errors":[{"code":1}],"result":"fallback"}`+"\n")
+	if !reflect.DeepEqual(got, []event.Event{event.Error{Msg: "fallback"}}) {
+		t.Fatalf("errors-of-objects coercion: %#v", got)
+	}
+	got = parse(t, `{"type":"result","is_error":true,"result":{"a":1}}`+"\n")
+	if !reflect.DeepEqual(got, []event.Event{event.Error{Msg: "error"}}) {
+		t.Fatalf("non-string result: %#v", got)
+	}
+	got = parse(t, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"X","input":"str"}]}}`+"\n")
+	if !reflect.DeepEqual(got, []event.Event{event.Tool{Name: "X"}}) {
+		t.Fatalf("non-object input: %#v", got)
+	}
+}
+
+func TestTwoToolUsesInOneMessage(t *testing.T) {
+	in := `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"A","input":{"command":"ls"}},{"type":"text","text":"x"},{"type":"tool_use","name":"B","input":{"file_path":"/f"}}]}}` + "\n"
+	want := []event.Event{event.Tool{Name: "A", Summary: "ls"}, event.Tool{Name: "B", Summary: "/f"}}
+	if got := parse(t, in); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestErrorResultWithDenials(t *testing.T) {
+	in := `{"type":"result","is_error":true,"errors":["boom"],"permission_denials":[{"tool_name":"Bash"}]}` + "\n"
+	want := []event.Event{event.Denied{Tools: []string{"Bash"}}, event.Error{Msg: "boom"}}
+	if got := parse(t, in); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestErrorKinds(t *testing.T) {
+	for msg, want := range map[string]event.ErrKind{
+		"boom":                        event.ErrOther,
+		"Not logged in":               event.ErrNotLoggedIn,
+		"Please run /login":           event.ErrNotLoggedIn,
+		"Invalid API key":             event.ErrNotLoggedIn,
+		"OAuth Authentication failed": event.ErrNotLoggedIn,
+		"No conversation found with session ID: x": event.ErrUnknownSession,
+	} {
+		in := `{"type":"result","is_error":true,"errors":["` + msg + `"]}` + "\n"
+		got := parse(t, in)
+		if len(got) != 1 || got[0] != (event.Error{Msg: msg, Kind: want}) {
+			t.Errorf("%q: %#v", msg, got)
+		}
+	}
+}
+
+// Every fixture ends with exactly one terminal event, after any Denied.
+func TestFixtureTerminalContract(t *testing.T) {
+	for _, name := range []string{"text.jsonl", "tool_denied.jsonl", "error.jsonl"} {
+		got := fixture(t, name)
+		terms := 0
+		for i, e := range got {
+			switch e.(type) {
+			case event.Done, event.Error:
+				terms++
+				if i != len(got)-1 {
+					t.Errorf("%s: terminal event not last: %#v", name, got)
+				}
+			}
+		}
+		if terms != 1 {
+			t.Errorf("%s: %d terminal events", name, terms)
+		}
+	}
+}
+
+func TestNoResultNoTerminal(t *testing.T) {
+	got := parse(t, `{"type":"system","subtype":"init","session_id":"s"}`+"\n")
+	if !reflect.DeepEqual(got, []event.Event{event.Session{ID: "s"}}) {
+		t.Fatalf("%#v", got)
 	}
 }

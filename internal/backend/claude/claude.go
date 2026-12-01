@@ -8,8 +8,8 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"sort"
 	"strings"
 
 	"github.com/cli-agent/cli-agent/internal/backend"
@@ -39,54 +39,65 @@ func (*Claude) SessionStyle() backend.SessionStyle { return backend.Preset }
 // ModeChangeOnResume is true: claude accepts --permission-mode with --resume.
 func (*Claude) ModeChangeOnResume() bool { return true }
 
-// Command returns the argv including "claude" as argv[0]. The prompt goes
-// after "--" so a leading "-" is not taken as a flag.
-func (*Claude) Command(req backend.Request) []string {
+// Command returns the invocation. The prompt goes on stdin, not argv: argv is
+// visible in ps and the prompt can carry terminal context. A leading "-" in
+// the prompt is therefore never taken as a flag.
+func (c *Claude) Command(req backend.Request) (backend.Invocation, error) {
+	known := false
+	for _, m := range c.Modes() {
+		if m.Name == req.Mode {
+			known = true
+		}
+	}
+	if !known {
+		return backend.Invocation{}, fmt.Errorf("claude: unknown mode %q", req.Mode)
+	}
+	if req.SessionID == "" {
+		if req.Resume {
+			return backend.Invocation{}, errors.New("claude: resume needs a session id")
+		}
+		return backend.Invocation{}, errors.New("claude: new session needs a preset session id")
+	}
 	sessionFlag := "--session-id"
 	if req.Resume {
 		sessionFlag = "--resume"
 	}
-	return []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
-		sessionFlag, req.SessionID, "--", req.Prompt}
+	return backend.Invocation{
+		Argv: []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
+			"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
+			sessionFlag, req.SessionID},
+		Stdin: req.Prompt,
+	}, nil
 }
 
-// IsUnknownSession reports whether e says the resumed session does not exist.
-func IsUnknownSession(e event.Error) bool {
-	return strings.Contains(e.Msg, "No conversation found with session ID")
+// LoginHint is the command that signs in.
+func (*Claude) LoginHint() string { return "claude auth login" }
+
+// InstallHint is how to install Claude Code.
+func (*Claude) InstallHint() string {
+	return "curl -fsSL https://claude.ai/install.sh | bash   (or: npm i -g @anthropic-ai/claude-code)"
 }
 
-type streamLine struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	SessionID string `json:"session_id"`
-	Event     struct {
-		Type  string `json:"type"`
-		Delta struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"delta"`
-	} `json:"event"`
-	Message struct {
-		Content []struct {
-			Type  string                     `json:"type"`
-			Name  string                     `json:"name"`
-			Input map[string]json.RawMessage `json:"input"`
-		} `json:"content"`
-	} `json:"message"`
-	IsError           bool     `json:"is_error"`
-	Result            string   `json:"result"`
-	Errors            []string `json:"errors"`
-	PermissionDenials []struct {
-		ToolName string `json:"tool_name"`
-	} `json:"permission_denials"`
+// envelope is decoded first; only a JSON syntax error here counts as a
+// malformed line. Sub-parts stay raw and are decoded tolerantly per type.
+type envelope struct {
+	Type              string          `json:"type"`
+	Subtype           string          `json:"subtype"`
+	SessionID         string          `json:"session_id"`
+	IsError           bool            `json:"is_error"`
+	Message           json.RawMessage `json:"message"`
+	Event             json.RawMessage `json:"event"`
+	Result            json.RawMessage `json:"result"`
+	Errors            json.RawMessage `json:"errors"`
+	PermissionDenials json.RawMessage `json:"permission_denials"`
 }
 
-// Parse converts Claude's stream-json output into events until EOF. It does
-// not close out. Denials are reported once, from result.permission_denials;
-// system/permission_denied events are ignored. An error result emits Error
-// (then Denied if any) and no Done; a successful result emits Denied (if any)
-// then Done.
+// Parse converts Claude's stream-json output into events until EOF. See
+// backend.Backend.Parse for the turn contract: a result line yields Denied
+// (if any denials, one entry each) and then exactly one of Done or Error.
+// system/permission_denied events are ignored. Only lines that are not valid
+// JSON are surfaced as raw Text; type mismatches inside valid JSON are
+// ignored or coerced.
 func (*Claude) Parse(r io.Reader, out chan<- event.Event) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	for {
@@ -108,9 +119,15 @@ func handle(raw string, out chan<- event.Event) {
 	if trimmed == "" {
 		return
 	}
-	var l streamLine
+	var l envelope
 	if err := json.Unmarshal([]byte(trimmed), &l); err != nil {
-		out <- event.Text{S: strings.TrimRight(raw, "\r\n") + "\n"}
+		var syn *json.SyntaxError
+		if errors.As(err, &syn) || !json.Valid([]byte(trimmed)) {
+			out <- event.Text{S: strings.TrimRight(raw, "\r\n") + "\n"}
+			return
+		}
+		// Valid JSON whose envelope fields have the wrong type (or a
+		// non-object): not ours to dump.
 		return
 	}
 	switch l.Type {
@@ -119,49 +136,117 @@ func handle(raw string, out chan<- event.Event) {
 			out <- event.Session{ID: l.SessionID}
 		}
 	case "stream_event":
-		if l.Event.Type == "content_block_delta" && l.Event.Delta.Type == "text_delta" {
-			out <- event.Text{S: l.Event.Delta.Text}
+		var ev struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"delta"`
+		}
+		if json.Unmarshal(l.Event, &ev) == nil && ev.Type == "content_block_delta" && ev.Delta.Type == "text_delta" {
+			out <- event.Text{S: ev.Delta.Text}
 		}
 	case "assistant":
-		for _, c := range l.Message.Content {
-			if c.Type == "tool_use" {
-				out <- event.Tool{Name: c.Name, Summary: summary(c.Input)}
+		var m struct {
+			Content []json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(l.Message, &m) != nil {
+			return
+		}
+		for _, rawBlock := range m.Content {
+			var c struct {
+				Type  string          `json:"type"`
+				Name  string          `json:"name"`
+				Input json.RawMessage `json:"input"`
 			}
+			if json.Unmarshal(rawBlock, &c) != nil || c.Type != "tool_use" {
+				continue
+			}
+			out <- event.Tool{Name: c.Name, Summary: summary(c.Input)}
 		}
 	case "result":
-		if l.IsError {
-			msg := strings.Join(l.Errors, "; ")
-			if msg == "" {
-				msg = l.Result
-			}
-			if msg == "" {
-				msg = "error"
-			}
-			out <- event.Error{Msg: msg}
-		}
-		if d := denied(l); len(d) > 0 {
+		if d := denied(l.PermissionDenials); len(d) > 0 {
 			out <- event.Denied{Tools: d}
 		}
 		if !l.IsError {
 			out <- event.Done{}
+			return
 		}
+		msg := errorMessage(l)
+		out <- event.Error{Msg: msg, Kind: classify(msg)}
 	}
 }
 
-func denied(l streamLine) []string {
-	seen := map[string]bool{}
-	var names []string
-	for _, d := range l.PermissionDenials {
-		if !seen[d.ToolName] {
-			seen[d.ToolName] = true
-			names = append(names, d.ToolName)
+func errorMessage(l envelope) string {
+	var errs []string
+	if json.Unmarshal(l.Errors, &errs) == nil {
+		if msg := strings.Join(errs, "; "); msg != "" {
+			return msg
+		}
+	} else {
+		// Mixed or non-string entries: keep the strings.
+		var any []json.RawMessage
+		if json.Unmarshal(l.Errors, &any) == nil {
+			var parts []string
+			for _, e := range any {
+				var s string
+				if json.Unmarshal(e, &s) == nil && s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if msg := strings.Join(parts, "; "); msg != "" {
+				return msg
+			}
 		}
 	}
-	sort.Strings(names)
+	var res string
+	if json.Unmarshal(l.Result, &res) == nil && res != "" {
+		return res
+	}
+	return "error"
+}
+
+// authPhrases are lowercase fragments suggesting missing or bad credentials.
+// This is a heuristic on free text and may miss or over-match.
+var authPhrases = []string{"not logged in", "please run /login", "invalid api key", "authentication"}
+
+// classify maps a message to a backend-neutral kind (heuristic).
+func classify(msg string) event.ErrKind {
+	if strings.Contains(msg, "No conversation found with session ID") {
+		return event.ErrUnknownSession
+	}
+	low := strings.ToLower(msg)
+	for _, p := range authPhrases {
+		if strings.Contains(low, p) {
+			return event.ErrNotLoggedIn
+		}
+	}
+	return event.ErrOther
+}
+
+// denied returns one entry per permission denial, in order, without de-dup.
+func denied(raw json.RawMessage) []string {
+	var ds []json.RawMessage
+	if json.Unmarshal(raw, &ds) != nil {
+		return nil
+	}
+	var names []string
+	for _, d := range ds {
+		var v struct {
+			ToolName string `json:"tool_name"`
+		}
+		if json.Unmarshal(d, &v) == nil {
+			names = append(names, v.ToolName)
+		}
+	}
 	return names
 }
 
-func summary(in map[string]json.RawMessage) string {
+func summary(raw json.RawMessage) string {
+	var in map[string]json.RawMessage
+	if json.Unmarshal(raw, &in) != nil {
+		return ""
+	}
 	for _, k := range []string{"command", "file_path", "pattern", "url", "description"} {
 		raw, ok := in[k]
 		if !ok {

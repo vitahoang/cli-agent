@@ -2,6 +2,11 @@
 package event
 
 // Event is one of Text, Tool, Denied, Error, Session or Done.
+//
+// Turn contract: a backend's Parse emits exactly one terminal event per turn,
+// Done on success or Error on failure, after any Denied. The turn ends when
+// Parse returns. If the process dies without a result, Parse emits neither
+// and the caller treats that as failure.
 type Event interface{ isEvent() }
 
 // Text is a streamed fragment of the assistant reply; it may split lines
@@ -11,16 +16,33 @@ type Text struct{ S string }
 // Tool reports that the agent invoked a tool.
 type Tool struct{ Name, Summary string }
 
-// Denied lists tools refused in the current mode (headless, no prompts).
+// Denied lists tools refused in the current mode (headless, no prompts), one
+// entry per denial; names may repeat (the renderer de-duplicates and counts).
 type Denied struct{ Tools []string }
 
-// Error is a failure to show the user.
-type Error struct{ Msg string }
+// ErrKind classifies an Error independently of the backend.
+type ErrKind int
+
+const (
+	// ErrOther is any failure without a more specific kind (zero value).
+	ErrOther ErrKind = iota
+	// ErrUnknownSession: the session to resume does not exist.
+	ErrUnknownSession
+	// ErrNotLoggedIn: the backend CLI is not authenticated. Backends detect
+	// this heuristically from message text, so it may be missed.
+	ErrNotLoggedIn
+)
+
+// Error is a failure to show the user. It is terminal: no Done follows.
+type Error struct {
+	Msg  string
+	Kind ErrKind
+}
 
 // Session reports the backend session id; it renders nothing.
 type Session struct{ ID string }
 
-// Done marks the end of the turn.
+// Done marks the successful end of the turn (terminal; no Error follows).
 type Done struct{}
 
 func (Text) isEvent()    {}
