@@ -1,0 +1,632 @@
+#!/usr/bin/env zsh
+# zpty-driven tests for shell/cli-agent.zsh.
+#
+#   zsh shell/test/run.zsh            run every test
+#   zsh shell/test/run.zsh PATTERN    run tests whose name matches *PATTERN*
+#
+# Each test starts a fresh interactive `zsh -d -i` in a pseudo-terminal with a
+# throw-away ZDOTDIR/HOME, a fake `cli-agent` (shell/test/fake-cli-agent) that
+# logs its calls, and the plugin sourced from the repo root. Keys are written
+# to the pty and the output is read back with timeouts.
+emulate -R zsh
+setopt extended_glob pipe_fail
+zmodload zsh/zpty zsh/zselect zsh/datetime zsh/stat
+
+typeset -g ROOT=${0:A:h:h:h}
+typeset -g PLUGIN=$ROOT/cli-agent.plugin.zsh
+typeset -g REAL_HOME=$HOME
+typeset -g TMP=$(mktemp -d ${TMPDIR:-/tmp}/cli-agent-zsh-test.XXXXXX)
+trap 'zpty -d Z 2>/dev/null; rm -rf -- $TMP' EXIT
+mkdir -p $TMP/fakebin
+cp $ROOT/shell/test/fake-cli-agent $TMP/fakebin/cli-agent
+chmod +x $TMP/fakebin/cli-agent
+
+# Keys.
+typeset -g K_TOGGLE=$'\0' K_ENTER=$'\r' K_STAB=$'\e[Z' K_ALTA=$'\ea' \
+  K_UP=$'\e[A' K_DOWN=$'\e[B' K_CTRLC=$'\x03' K_CTRLJ=$'\n' K_ESC=$'\e' \
+  K_SHOW=$'\x18s'   # Ctrl+X s: test widget printing PREDISPLAY/BUFFER/...
+
+typeset -g OUT="" RAW="" BEFORE="" REASON="" DIR="" FAKE_LOG=""
+integer -g NSTART=0 TIMEOUT=5
+
+# ---- pty driver ---------------------------------------------------------------
+
+# t_start [rc-lines-before-source] [rc-lines-after-source] [extra env assignments...]
+t_start() {
+  local before=${1-} after=${2-}; shift $(( $# < 2 ? $# : 2 ))
+  zpty -d Z 2>/dev/null
+  DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/state
+  FAKE_LOG=$DIR/fake.log
+  OUT="" RAW=""
+  cat > $DIR/.zshrc <<EOF
+PS1='PROMPT> '
+HISTFILE=$DIR/zhist HISTSIZE=100 SAVEHIST=100
+_t_show() { zle -M "SHOW PD<\$PREDISPLAY> BUF<\$BUFFER> RH<\${(j:|:)region_highlight}> HL<\${ZSH_HIGHLIGHT_HIGHLIGHTERS-unset}> AS<\${+_ZSH_AUTOSUGGEST_DISABLED}> END" }
+zle -N _t_show
+bindkey -M emacs '^Xs' _t_show; bindkey -M viins '^Xs' _t_show; bindkey -M vicmd '^Xs' _t_show
+$before
+source ${(q)PLUGIN}
+$after
+EOF
+  # zpty must run in this shell (not a subshell), so the child's environment
+  # is set with function-local exports.
+  local -x ZDOTDIR=$DIR HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
+    FAKE_LOG=$FAKE_LOG CLI_AGENT_BIN=$TMP/fakebin/cli-agent \
+    PATH=$TMP/fakebin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8
+  local -x FAKE_BACKENDS CLI_AGENT_KEY_TOGGLE CLI_AGENT_KEY_MODE CLI_AGENT_KEY_BACKEND CLI_AGENT_COLOR
+  unset FAKE_BACKENDS CLI_AGENT_KEY_TOGGLE CLI_AGENT_KEY_MODE CLI_AGENT_KEY_BACKEND CLI_AGENT_COLOR
+  local a; for a in "$@"; do local -x "$a"; done
+  zpty Z zsh -d -i
+  t_expect 'PROMPT> ' || { REASON="shell did not start: $REASON"; return 1 }
+}
+
+t_send() { zpty -w -n Z "$1" }
+t_line() { zpty -w -n Z "$1$K_ENTER" }
+
+_t_clean() {
+  local s=$1
+  s=${s//$'\e'\][^$'\a']#$'\a'/}                 # OSC ... BEL
+  s=${s//$'\e'\[[0-9;?]#[ -\/]#[@-~]/}           # CSI
+  s=${s//$'\e'[=>]/}
+  s=${s//$'\r'/}
+  while [[ $s == *[^$'\b\n']$'\b'* ]]; do s=${s//[^$'\b\n']$'\b'/}; done   # apply backspaces
+  REPLY=$s
+}
+
+# t_expect <literal> [timeout]: wait until <literal> appears in the cleaned
+# output; consume everything up to and including it. BEFORE holds what was
+# consumed before the match.
+t_expect() {
+  local lit=$1 chunk
+  local deadline=$(( EPOCHREALTIME + ${2:-$TIMEOUT} ))
+  while :; do
+    while zpty -rt Z chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
+    _t_clean $OUT
+    if [[ $REPLY == *"$lit"* ]]; then
+      BEFORE=${REPLY%%"$lit"*}
+      OUT=${REPLY#*"$lit"}
+      return 0
+    fi
+    if (( EPOCHREALTIME > deadline )); then
+      REASON="timeout waiting for ${(qqqq)lit}; output tail: ${(qqqq)${REPLY[-300,-1]}}"
+      return 1
+    fi
+    zselect -t 1
+  done
+}
+
+# Round trip to the shell: run a command and wait for its unique output, so
+# everything sent before it has been processed.
+integer -g NSYNC=0
+t_sync() {
+  (( NSYNC++ ))
+  t_line "print SYNC\$(( $NSYNC * 1000 ))"
+  t_expect "SYNC$(( NSYNC * 1000 ))"
+}
+
+# t_show: ask the test widget for the zle state, put the fields in SHOW_*.
+typeset -g SHOW_PD SHOW_BUF SHOW_RH SHOW_HL SHOW_AS
+t_show() {
+  t_send $K_SHOW
+  t_expect "SHOW PD<" || return 1
+  t_expect " END" || return 1
+  local s=$BEFORE
+  SHOW_PD=${s%%> BUF<*}
+  s=${s#*> BUF<}; SHOW_BUF=${s%%> RH<*}
+  s=${s#*> RH<};  SHOW_RH=${s%%> HL<*}
+  s=${s#*> HL<};  SHOW_HL=${s%%> AS<*}
+  s=${s#*> AS<};  SHOW_AS=${s%>}
+}
+
+# t_pd <marker>: the marker (PREDISPLAY minus its trailing space) is <marker>.
+# Checked through the widget because zle redraws only the changed characters.
+t_pd() { t_show || return 1; is "$SHOW_PD" "$1 " "PREDISPLAY" }
+
+# ---- fake log -------------------------------------------------------------------
+
+# Calls as lines with the unit separator shown as " | ".
+log_calls() {
+  reply=()
+  [[ -f $FAKE_LOG ]] || return 0
+  reply=("${(@f)$(<$FAKE_LOG)}")
+  reply=("${(@)reply//$'\x1f'/ | }")
+}
+log_has() { log_calls; (( ${reply[(Ie)$1]} )) || { REASON="fake log lacks ${(qqqq)1}; log: ${(j:; :)${(qqqq)reply}}"; return 1 } }
+log_count() { log_calls; REPLY=${#${(M)reply:#$~1}} }
+log_none() { # log_none <pattern>
+  log_calls
+  local -a m=(${(M)reply:#$~1})
+  (( $#m == 0 )) || { REASON="unexpected fake call(s) ${(j:; :)${(qqqq)m}}"; return 1 }
+}
+
+# ---- assertions -----------------------------------------------------------------
+
+is() { [[ $1 == $2 ]] || { REASON="expected ${(qqqq)2}, got ${(qqqq)1}${3:+ ($3)}"; return 1 } }
+contains() { [[ $1 == *"$2"* ]] || { REASON="expected ${(qqqq)1} to contain ${(qqqq)2}${3:+ ($3)}"; return 1 } }
+lacks() { [[ $1 != *"$2"* ]] || { REASON="expected ${(qqqq)1} not to contain ${(qqqq)2}${3:+ ($3)}"; return 1 } }
+
+typeset -g MARK_MANUAL='✦ claude [manual] ❯'
+typeset -g ASK='ask | --stdin | --backend | claude | --mode'
+
+# =================================================================================
+# Tests
+# =================================================================================
+
+test_toggle_changes_marker() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+  contains "$SHOW_RH" "fg=208" || return 1
+  contains "$SHOW_RH" "memo=cli-agent" || return 1
+  log_has "backends" || return 1
+  log_has "modes | claude" || return 1
+  # The marker colour must not leak onto typed text (zsh 5.9 extends a P
+  # region that ends at the PREDISPLAY/BUFFER boundary).
+  t_send zz; t_show || return 1
+  is "$SHOW_BUF" zz || return 1
+  lacks "$RAW" $'208mz' "typed text drawn in the marker colour" || return 1
+  t_send $'\x15'
+  t_send $K_TOGGLE
+  t_show || return 1
+  is "$SHOW_PD" "" "marker after toggle off" || return 1
+  lacks "$SHOW_RH" "cli-agent" || return 1
+  # second toggle-on reuses the cached backends and modes
+  t_send $K_TOGGLE; t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+  log_count 'backends'; is "$REPLY" 1 "backends calls" || return 1
+  log_count 'modes*'; is "$REPLY" 1 "modes calls" || return 1
+}
+
+test_marker_color_override() {
+  t_start "CLI_AGENT_COLOR=33" || return 1
+  t_send $K_TOGGLE; t_show || return 1
+  contains "$SHOW_RH" "fg=33" || return 1
+}
+
+test_toggle_key_override() {
+  t_start "CLI_AGENT_KEY_TOGGLE='^G'" || return 1
+  t_send $'\a'; t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+  t_send $'\a'; t_show || return 1
+  is "$SHOW_PD" "" || return 1
+}
+
+test_ask_in_agent_mode() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  log_has "$ASK | manual | msg=hello" || return 1
+  log_none 'ask*last=*' || return 1
+  # The typed line stays on screen above the reply, which starts on its own line
+  # and does not staircase (each \n reaches the terminal as \r\n).
+  contains "$RAW" $'REPLY:hello\r\nLINE2\r\n' "raw output" || return 1
+  _t_clean $RAW
+  contains "$REPLY" "$MARK_MANUAL hello"$'\n'"REPLY:hello" || return 1
+  # Still in agent mode, line editor still in raw mode (Shift+Tab acts at once).
+  t_send $K_STAB
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_show || return 1
+  is "$SHOW_BUF" "" || return 1
+}
+
+test_message_with_shell_metacharacters() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line 'what is "$HOME"; `id` "q" '"'s'"' *'
+  t_expect 'REPLY:what is "$HOME"' || return 1
+  t_expect "PROMPT> " || return 1
+  log_has "$ASK | manual | msg="'what is "$HOME"; `id` "q" '"'s'"' *' || return 1
+}
+
+test_multiline_message() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_send line1; t_send $K_CTRLJ; t_line line2
+  t_expect "LINE2" || return 1
+  t_expect "PROMPT> " || return 1
+  log_has "$ASK | manual | msg=line1\\nline2" || return 1
+}
+
+test_off_runs_shell_command() {
+  t_start || return 1
+  t_line 'echo h$((0))i'
+  t_expect "h0i" || return 1
+  t_sync || return 1
+  log_none '*' || return 1
+}
+
+test_empty_line_does_nothing() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line '   '
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+  log_none 'ask*' || return 1
+  log_none 'reset*' || return 1
+}
+
+test_shift_tab_cycles_modes() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  local m
+  for m in acceptEdits plan auto manual; do
+    t_send $K_STAB
+    t_pd "✦ claude [$m] ❯" || return 1
+  done
+  log_count 'modes*'; is "$REPLY" 1 "modes calls" || return 1
+  t_send $K_STAB; t_send $K_STAB   # -> plan
+  t_line hi
+  t_expect "REPLY:hi" || return 1
+  log_has "$ASK | plan | msg=hi" || return 1
+}
+
+test_shift_tab_off_keeps_original() {
+  t_start '_t_orig() { zle -M ORIG-STAB-$((6*7)) }; zle -N _t_orig; bindkey "^[[Z" _t_orig' || return 1
+  t_send $K_STAB
+  t_expect "ORIG-STAB-42" || return 1
+  # also after a toggle on/off round trip
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_show || return 1
+  is "$SHOW_PD" "" || return 1
+  t_send $K_STAB
+  t_expect "ORIG-STAB-42" || return 1
+}
+
+test_shift_tab_off_does_not_call_fake() {
+  t_start || return 1
+  t_send $K_STAB
+  t_sync || return 1
+  log_none '*' || return 1
+}
+
+test_alt_a_single_backend() {
+  t_start '_t_orig() { zle -M ORIG-ALTA-$((6*7)) }; zle -N _t_orig; bindkey "^[a" _t_orig' || return 1
+  t_send $K_ALTA
+  t_expect "ORIG-ALTA-42" || return 1
+  t_send $K_TOGGLE
+  t_send $K_ALTA
+  t_expect "only claude installed" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+}
+
+test_alt_a_cycles_installed_backends() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\ngemini\tmissing\n' || return 1
+  t_send $K_TOGGLE
+  t_send $K_STAB   # claude: acceptEdits
+  t_send $K_ALTA
+  t_pd "✦ codex [suggest] ❯" || return 1
+  t_send $K_ALTA
+  t_pd "$MARK_MANUAL" || return 1   # switching backend resets to its default mode
+  log_none 'modes | gemini' || return 1
+}
+
+test_slash_new_resets() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line /new
+  t_expect "new conversation" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  log_has "reset | --backend | claude" || return 1
+  log_none 'ask*' || return 1
+}
+
+test_slash_exit_leaves() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line /exit
+  t_show || return 1
+  is "$SHOW_PD" "" || return 1
+  t_line 'echo h$((0))i'
+  t_expect "h0i" || return 1
+  log_none 'ask*' || return 1
+}
+
+test_slash_agent_and_mode() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\ngemini\tmissing\n' || return 1
+  t_send $K_TOGGLE
+  t_line '/agent codex'
+  t_pd "✦ codex [suggest] ❯" || return 1
+  t_line '/agent gemini'
+  t_expect "gemini is not installed" || return 1
+  t_line '/agent bogus'
+  t_expect "unknown backend: bogus" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "✦ codex [suggest] ❯ " || return 1
+  t_line '/mode full-auto'
+  t_pd "✦ codex [full-auto] ❯" || return 1
+  t_line '/mode plan'
+  t_expect "unknown mode for codex: plan" || return 1
+  t_line '/mode'
+  t_expect "modes: suggest auto-edit full-auto" || return 1
+  t_line '/agent'
+  t_expect "backends: claude codex" || return 1
+  t_line '/agent claude'
+  t_pd "$MARK_MANUAL" || return 1
+  log_none 'ask*' || return 1
+}
+
+test_slash_help() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line /help
+  t_expect "Shift+Tab" || return 1
+  t_expect "/new" || return 1
+  log_none 'ask*' || return 1
+}
+
+test_unknown_slash_goes_to_ai() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line '/review this'
+  t_expect "REPLY:/review this" || return 1
+  log_has "$ASK | manual | msg=/review this" || return 1
+}
+
+test_bang_runs_shell_command() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line '!echo x$((1+1))'
+  t_expect "x2" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " "still in agent mode" || return 1
+  log_none 'ask*' || return 1
+}
+
+test_status_preserved() {
+  t_start || return 1
+  t_line false
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line hi
+  t_expect "REPLY:hi" || return 1
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line 'echo ST=$?'
+  t_expect "ST=1" || return 1
+}
+
+test_history_kept_apart() {
+  t_start || return 1
+  t_line 'echo f$((0))irst'
+  t_expect "f0irst" || return 1
+  t_send $K_TOGGLE
+  t_line zqhello
+  t_expect "REPLY:zqhello" || return 1
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line 'fc -l; echo D$((0))ONE'
+  t_expect "D0ONE" || return 1
+  contains "$BEFORE" 'echo f$((0))irst' "fc -l output" || return 1
+  lacks "$BEFORE" zqhello "fc -l output" || return 1
+  local hf=$DIR/state/cli-agent/history
+  [[ -f $hf ]] || { REASON="no agent history file $hf"; return 1 }
+  is "$(<$hf)" zqhello "history file" || return 1
+  is "$(zstat -o +mode $hf)" "0100600" "history file mode" || return 1
+  t_line 'exit'
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while [[ ! -s $DIR/zhist ]] && (( EPOCHREALTIME < deadline )); do zselect -t 2; done
+  [[ -s $DIR/zhist ]] || { REASON='$HISTFILE was not written on exit'; return 1 }
+  contains "$(<$DIR/zhist)" 'fc -l' '$HISTFILE' || return 1
+  lacks "$(<$DIR/zhist)" zqhello '$HISTFILE' || return 1
+}
+
+test_history_capped_at_1000() {
+  t_start || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -l old{1..1005} > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_line newest
+  t_expect "REPLY:newest" || return 1
+  t_expect "PROMPT> " || return 1
+  local -a lines=("${(@f)$(<$DIR/state/cli-agent/history)}")
+  is "$#lines" 1000 "history lines" || return 1
+  is "$lines[1]" old7 || return 1
+  is "$lines[-1]" newest || return 1
+}
+
+test_up_down_recall_agent_history() {
+  t_start 'print -s "echo shellhist"' || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -rl old1 'old2\nsecond line' > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_send draft
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" $'old2\nsecond line' || return 1
+  t_send $K_UP; t_show || return 1     # cursor is at the end: moves up a line first
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old1 || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old1 "at the oldest entry" || return 1
+  t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" $'old2\nsecond line' || return 1
+  t_send $K_DOWN; t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" draft || return 1
+  # Off: Up is the shell's own history again.
+  t_send $'\x15'   # Ctrl+U clears the line
+  t_send $K_TOGGLE
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" "echo shellhist" || return 1
+}
+
+test_vi_mode() {
+  t_start "" "bindkey -v; KEYTIMEOUT=1" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> " || return 1
+  log_has "$ASK | manual | msg=hello" || return 1
+  # Enter from the command keymap
+  t_send vimsg; t_send $K_ESC; zselect -t 20
+  t_send $K_ENTER
+  t_expect "REPLY:vimsg" || return 1
+  t_expect "PROMPT> " || return 1
+  # like a normal accept-line, the next line starts in insert mode
+  t_send abc; t_show || return 1
+  is "$SHOW_BUF" abc "typed after a turn sent from vicmd" || return 1
+  t_send $'\x15'
+  # Shift+Tab in insert mode and in command mode
+  t_send $K_STAB
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_send $K_ESC; zselect -t 20
+  t_send $K_STAB
+  t_pd "✦ claude [plan] ❯" || return 1
+  t_send $K_TOGGLE; t_show || return 1     # toggle from vicmd
+  is "$SHOW_PD" "" || return 1
+  t_send i; t_line 'echo v$((0))i'
+  t_expect "v0i" || return 1
+}
+
+test_last_command_passed_once() {
+  t_start || return 1
+  t_line true
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  t_line m2
+  t_expect "REPLY:m2" || return 1
+  t_expect "PROMPT> " || return 1
+  log_has "$ASK | manual | last=true:0 | msg=m1" || return 1
+  log_has "$ASK | manual | msg=m2" || return 1
+  t_send $K_TOGGLE
+  t_line 'false'
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line m3
+  t_expect "REPLY:m3" || return 1
+  log_has "$ASK | manual | last=false:1 | msg=m3" || return 1
+  # !cmd counts as a command
+  t_line '!true'
+  t_expect "PROMPT> " || return 1
+  t_line m4
+  t_expect "REPLY:m4" || return 1
+  log_has "$ASK | manual | last=true:0 | msg=m4" || return 1
+}
+
+test_ctrl_c_stops_reply() {
+  t_start || return 1
+  t_line false
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line slow
+  t_expect "WAITING" || return 1
+  t_send $K_CTRLC
+  t_expect "INTERRUPTED" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " "still in agent mode" || return 1
+  is "$SHOW_BUF" "" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  _t_clean $RAW
+  lacks "$REPLY" NOT-INTERRUPTED || return 1
+  t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE
+  t_line 'echo ST=$?'
+  t_expect "ST=1" || return 1
+}
+
+test_missing_binary() {
+  t_start "" "" "CLI_AGENT_BIN=$TMP/nonexistent/cli-agent" || return 1
+  t_send $K_TOGGLE
+  t_expect "cli-agent: cannot run" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "" || return 1
+  t_line 'echo h$((0))i'
+  t_expect "h0i" || return 1
+}
+
+test_no_spawn_at_source() {
+  t_start || return 1
+  t_sync || return 1
+  log_none '*' || return 1
+  # Sourcing in a plain shell without cli-agent anywhere works, silently.
+  local out
+  out=$(cd $TMP && env -i HOME=$TMP PATH=/usr/bin:/bin zsh -f -c "source ${(q)PLUGIN} && print sourced-ok" 2>&1)
+  is "$out" sourced-ok "plain zsh -f -c source" || return 1
+  # Interactively, no fork/exec happens while the plugin is sourced.
+  if (( $+commands[strace] )); then
+    local d=$TMP/strace; mkdir -p $d
+    print -r -- ": > $d/before; source ${(q)PLUGIN}; : > $d/after; exit" > $d/.zshrc
+    ZDOTDIR=$d HOME=$d TERM=xterm-256color zpty S strace -f -o $d/trace -e trace=execve,fork,vfork,clone,clone3,openat zsh -d -i
+    local deadline=$(( EPOCHREALTIME + 5 ))
+    while [[ ! -f $d/after ]] && (( EPOCHREALTIME < deadline )); do zselect -t 2; done
+    zselect -t 20; zpty -d S 2>/dev/null
+    local trace="$(<$d/trace)"
+    if [[ $trace == *"$d/before"*"$d/after"* ]]; then
+      local mid=${${trace#*"$d/before"}%%"$d/after"*}
+      local -a spawns=(${(M)${(f)mid}:#*(execve|fork|clone)*})
+      (( $#spawns == 0 )) || { REASON="process spawned while sourcing: ${(j:; :)spawns}"; return 1 }
+    elif [[ $trace == *"Operation not permitted"* || -z $trace ]]; then
+      print -- "     (strace unavailable here, skipped the fork check)"
+    else
+      REASON="strace trace lacks markers"; return 1
+    fi
+  fi
+}
+
+test_binary_resolution() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin zsh -f -c "source ${(q)PLUGIN}; CLI_AGENT_BIN=/x/y _cli_agent_bin; print -r -- \$REPLY")
+  is "$out" /x/y "CLI_AGENT_BIN" || return 1
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin zsh -f -c "source ${(q)PLUGIN}; _cli_agent_bin; print -r -- \$REPLY")
+  if [[ -x $ROOT/bin/cli-agent ]]; then is "$out" $ROOT/bin/cli-agent "dev binary" || return 1
+  else is "$out" cli-agent "PATH lookup" || return 1; fi
+}
+
+test_real_plugin_stack() {
+  local omz=$REAL_HOME/.oh-my-zsh/custom/plugins
+  if [[ ! -r $omz/zsh-autosuggestions/zsh-autosuggestions.zsh || ! -r $omz/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+    print -- "     (zsh-autosuggestions/zsh-syntax-highlighting not installed, skipped)"
+    return 0
+  fi
+  t_start "source ${(q)omz}/zsh-autosuggestions/zsh-autosuggestions.zsh" \
+    "source ${(q)omz}/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh; bindkey -v; KEYTIMEOUT=1" || return 1
+  t_line 'echo h$((0))i'
+  t_expect "h0i" || return 1
+  t_expect "PROMPT> " || return 1
+  t_show || return 1
+  is "$SHOW_HL" main "highlighters before" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_HL" "" "highlighters muted" || return 1
+  is "$SHOW_AS" 1 "autosuggestions disabled" || return 1
+  contains "$SHOW_RH" "memo=cli-agent" || return 1
+  t_send hello; t_show || return 1
+  contains "$SHOW_RH" "memo=cli-agent" "marker highlight survives z-sy-h redraw" || return 1
+  t_send $K_ENTER
+  t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> " || return 1
+  log_has "$ASK | manual | last=echo h\$((0))i:0 | msg=hello" || return 1
+  t_send $K_STAB
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_send $K_TOGGLE; t_show || return 1
+  is "$SHOW_PD" "" || return 1
+  is "$SHOW_HL" main "highlighters restored" || return 1
+  is "$SHOW_AS" 0 "autosuggestions re-enabled" || return 1
+  t_line 'echo b$((0))ye'
+  t_expect "b0ye" || return 1
+  log_none 'ask*bye*' || return 1
+}
+
+# ---- runner ---------------------------------------------------------------------
+
+integer pass=0 fail=0
+local t
+for t in ${(ok)functions[(I)test_*]}; do
+  [[ -n ${1-} && $t != *$1* ]] && continue
+  REASON=""
+  if $t; then (( pass++ )); print -r -- "ok   ${t#test_}"
+  else (( fail++ )); print -r -- "FAIL ${t#test_}: $REASON"; fi
+  zpty -d Z 2>/dev/null
+done
+print -r -- "zsh: $pass passed, $fail failed"
+(( fail == 0 ))

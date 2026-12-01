@@ -1,0 +1,44 @@
+#!/usr/bin/env zsh
+# Fake `cli-agent` for shell/test/run.zsh.
+#
+# Logs one line per call to $FAKE_LOG: the argv joined by the unit separator
+# (\x1f). For `ask` it appends `last=<CLI_AGENT_LAST_CMD>:<CLI_AGENT_LAST_EXIT>`
+# when those env vars are set, and `msg=<stdin>` when --stdin is given
+# (newlines in the message are logged as a literal \n). Prints canned output.
+emulate -R zsh
+zmodload zsh/zselect
+
+local -a fields=("$@")
+local msg=""
+if [[ $1 == ask ]]; then
+  (( ${+CLI_AGENT_LAST_CMD} )) && fields+=("last=$CLI_AGENT_LAST_CMD:${CLI_AGENT_LAST_EXIT-}")
+  if (( ${@[(Ie)--stdin]} )); then
+    msg=$(cat; print x); msg=${msg%x}
+    fields+=("msg=${msg//$'\n'/\\n}")
+  fi
+fi
+print -r -- ${(pj:\x1f:)fields} >> ${FAKE_LOG:?}
+
+case $1 in
+  backends)
+    if [[ -n ${FAKE_BACKENDS-} ]]; then print -rn -- ${(g::)FAKE_BACKENDS}
+    else print -r -- $'claude\tinstalled'; fi ;;
+  modes)
+    case $2 in
+      claude) print -l manual acceptEdits plan auto ;;
+      codex)  print -l suggest auto-edit full-auto ;;
+      *) print -u2 "cli-agent: unknown backend $2"; exit 2 ;;
+    esac ;;
+  reset) print -r -- "✦ new conversation for ~/proj" ;;
+  ask)
+    if [[ $msg == slow ]]; then
+      trap 'print -r -- INTERRUPTED; exit 130' INT
+      print -r -- WAITING
+      zselect -t 3000
+      print -r -- NOT-INTERRUPTED
+      exit 0
+    fi
+    print -r -- "REPLY:$msg"
+    print -r -- "LINE2" ;;
+  *) print -u2 "fake: unknown command $1"; exit 2 ;;
+esac
