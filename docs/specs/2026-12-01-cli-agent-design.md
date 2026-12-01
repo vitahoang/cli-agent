@@ -191,6 +191,7 @@ All **[builder]** unless marked otherwise.
     - Streamed text is printed as-is. Markdown is not converted, except that code fences are dimmed.
     - Tool calls appear as one-liners; tool output isn't shown. Thinking and cost aren't shown either.
     - `NO_COLOR` and non-TTY output drop the ANSI codes.
+    - **Terminal control sequences from the model are stripped** (ESC/CSI/OSC sequences, C0 except `\n` `\t` `\r`, C1) from text, tool lines, errors and denied names, so echoed file or web content can't write the clipboard (OSC 52), retitle or clear the terminal. "As-is" above means no Markdown conversion, not raw bytes. Added after the T3–T4 review.
 
 **Terminal context**
 
