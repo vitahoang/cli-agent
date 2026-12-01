@@ -1,0 +1,73 @@
+// Package cli holds the subcommand dispatcher and the commands themselves.
+// Commands never call os.Exit; they return an exit code that main maps.
+package cli
+
+import (
+	"fmt"
+	"io"
+	"sort"
+)
+
+// Env is everything a command may touch outside its arguments, injected so
+// commands are testable.
+type Env struct {
+	Stdout io.Writer
+	Stderr io.Writer
+	Getenv func(string) string
+}
+
+// Command is one subcommand. Run receives the arguments after the name.
+type Command struct {
+	Name    string
+	Summary string
+	Run     func(env Env, args []string) int
+}
+
+// Root is the subcommand dispatcher.
+type Root struct {
+	version string
+	cmds    map[string]Command
+}
+
+// NewRoot builds a dispatcher with the built-in commands registered.
+func NewRoot(version string) *Root {
+	r := &Root{version: version, cmds: map[string]Command{}}
+	r.Register(Command{Name: "version", Summary: "print the version", Run: r.runVersion})
+	return r
+}
+
+// Register adds (or replaces) a subcommand.
+func (r *Root) Register(c Command) { r.cmds[c.Name] = c }
+
+// Run dispatches args (without the program name) and returns the exit code.
+func (r *Root) Run(args []string, env Env) int {
+	if len(args) == 0 {
+		r.usage(env.Stderr)
+		return 2
+	}
+	c, ok := r.cmds[args[0]]
+	if !ok {
+		fmt.Fprintf(env.Stderr, "cli-agent: unknown command %q\n", args[0])
+		r.usage(env.Stderr)
+		return 2
+	}
+	return c.Run(env, args[1:])
+}
+
+func (r *Root) usage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: cli-agent <command> [args]")
+	fmt.Fprintln(w, "\nCommands:")
+	names := make([]string, 0, len(r.cmds))
+	for n := range r.cmds {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(w, "  %-10s %s\n", n, r.cmds[n].Summary)
+	}
+}
+
+func (r *Root) runVersion(env Env, args []string) int {
+	fmt.Fprintf(env.Stdout, "cli-agent %s\n", r.version)
+	return 0
+}
