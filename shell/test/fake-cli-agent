@@ -31,7 +31,15 @@ case $1 in
     esac ;;
   reset) print -r -- "✦ new conversation for ~/proj" ;;
   ask)
-    if [[ $msg == slow ]]; then
+    # fail2/fail3: exit 2 or 3 with a message on stderr, like the real core.
+    if [[ $msg == fail<2-3> ]]; then
+      print -u2 -r -- "cli-agent: failure ${msg#fail} on stderr"
+      exit ${msg#fail}
+    fi
+    # slow: wait for Ctrl+C. Like the real core, it ignores the job-control
+    # stop signals (Ctrl+Z); slowstop does not.
+    if [[ $msg == slow* ]]; then
+      [[ $msg == slow ]] && trap '' TSTP TTIN TTOU
       trap 'print -r -- INTERRUPTED; exit 130' INT
       print -r -- WAITING
       zselect -t 3000

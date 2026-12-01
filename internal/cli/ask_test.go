@@ -22,6 +22,12 @@ import (
 // CLI_AGENT_FAKE_BACKEND is set it logs its argv/stdin, replays a fixture and
 // exits instead of running tests.
 func TestMain(m *testing.M) {
+	if os.Getenv("CLI_AGENT_TEST_RUN_CLI") != "" {
+		// runs the real command line (used where a signal must hit a
+		// separate process); children are fake backends, not this again
+		os.Unsetenv("CLI_AGENT_TEST_RUN_CLI")
+		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
+	}
 	if os.Getenv("CLI_AGENT_FAKE_BACKEND") != "" {
 		fakeBackend()
 		return

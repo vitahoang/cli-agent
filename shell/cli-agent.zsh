@@ -5,7 +5,9 @@
 #   Alt+A        agent mode: next installed backend    (off: unchanged)
 #   Up / Down    agent mode: agent-mode history        (off: unchanged)
 #   Ctrl+J       agent mode: insert a newline          (off: unchanged)
-#   Enter        agent mode: send the line to the AI
+#   Alt+Enter    agent mode: insert a newline          (off: unchanged)
+#   Enter        agent mode: send the line to the AI (so do the other keys
+#                that run a line, e.g. Ctrl+O and Alt+Shift+A in emacs mode)
 #
 # In agent mode: /new, /exit, /agent [name], /mode [name], /help, !cmd runs cmd.
 #
@@ -20,35 +22,54 @@
 # Load it before zsh-syntax-highlighting so that plugin can wrap these widgets.
 #
 # Sourcing spawns no process: the binary is called only when agent mode is
-# first turned on (backends, modes) and when a line is sent.
+# first turned on (backends, modes) and when a line is sent. Sourcing it again
+# (`source ~/.zshrc`) keeps the current state, agent mode included.
+#
+# Function bodies avoid option-dependent syntax (they are parsed with the
+# user's options) and start with `emulate -L zsh` where they run code.
 
 typeset -g _cli_agent_root=${${${(%):-%x}:-$0}:A:h:h}
 
 # ---- state --------------------------------------------------------------------
 
-typeset -gi _cli_agent_on=0 _cli_agent_loaded=0
-typeset -g  _cli_agent_backend="" _cli_agent_mode="" _cli_agent_default=""
-typeset -ga _cli_agent_backends=() _cli_agent_known=()   # installed / all
-typeset -gA _cli_agent_modes=()                          # backend -> "m1 m2 ..."
-# last command (preexec/precmd)
-typeset -g  _cli_agent_last_cmd="" _cli_agent_last_exit=""
-typeset -gi _cli_agent_pending=0 _cli_agent_ran=0
-# agent-mode history
-typeset -ga _cli_agent_hist=()
-typeset -gi _cli_agent_hist_idx=1
-typeset -g  _cli_agent_hist_draft=""
-# keys bound only while agent mode is on: saved `bindkey -L` lines to restore
-typeset -ga _cli_agent_saved_keys=()
-typeset -g  _cli_agent_key_mode=${CLI_AGENT_KEY_MODE:-'^[[Z'}
-typeset -g  _cli_agent_key_backend=${CLI_AGENT_KEY_BACKEND:-'^[a'}
-# region_highlight memo needs zsh >= 5.9
-typeset -gi _cli_agent_memo=0
-[[ $ZSH_VERSION == (5.<9->|<6->)* ]] && _cli_agent_memo=1
-typeset -g  _cli_agent_hl=""
+# Every variable is created only if missing, so re-sourcing keeps the state.
+() {
+  emulate -L zsh
+  (( ${+_cli_agent_on} ))       || typeset -gi _cli_agent_on=0
+  (( ${+_cli_agent_loaded} ))   || typeset -gi _cli_agent_loaded=0
+  (( ${+_cli_agent_backend} ))  || typeset -g  _cli_agent_backend=""
+  (( ${+_cli_agent_mode} ))     || typeset -g  _cli_agent_mode=""
+  (( ${+_cli_agent_default} ))  || typeset -g  _cli_agent_default=""
+  (( ${+_cli_agent_backends} )) || typeset -ga _cli_agent_backends=()   # installed
+  (( ${+_cli_agent_known} ))    || typeset -ga _cli_agent_known=()      # all
+  (( ${+_cli_agent_modes} ))    || typeset -gA _cli_agent_modes=()      # backend -> "m1 m2 ..."
+  # last command (preexec/precmd)
+  (( ${+_cli_agent_last_cmd} ))  || typeset -g  _cli_agent_last_cmd=""
+  (( ${+_cli_agent_last_exit} )) || typeset -g  _cli_agent_last_exit=""
+  (( ${+_cli_agent_pending} ))   || typeset -gi _cli_agent_pending=0
+  (( ${+_cli_agent_ran} ))       || typeset -gi _cli_agent_ran=0
+  # set by precmd, cleared by the first line-init/redraw/widget of the new line
+  (( ${+_cli_agent_fresh} ))     || typeset -gi _cli_agent_fresh=0
+  # agent-mode history
+  (( ${+_cli_agent_hist} ))       || typeset -ga _cli_agent_hist=()
+  (( ${+_cli_agent_hist_idx} ))   || typeset -gi _cli_agent_hist_idx=1
+  (( ${+_cli_agent_hist_draft} )) || typeset -g  _cli_agent_hist_draft=""
+  # keys bound only while agent mode is on: saved `bindkey -L` lines to restore
+  (( ${+_cli_agent_saved_keys} ))  || typeset -ga _cli_agent_saved_keys=()
+  (( ${+_cli_agent_key_mode} ))    || typeset -g  _cli_agent_key_mode=${CLI_AGENT_KEY_MODE:-'^[[Z'}
+  (( ${+_cli_agent_key_backend} )) || typeset -g  _cli_agent_key_backend=${CLI_AGENT_KEY_BACKEND:-'^[a'}
+  # region_highlight memo needs zsh >= 5.9
+  if (( ! ${+_cli_agent_memo} )); then
+    local -a v=("${(@s:.:)ZSH_VERSION}")
+    typeset -gi _cli_agent_memo=$(( v[1] > 5 || (v[1] == 5 && v[2] >= 9) ))
+  fi
+  (( ${+_cli_agent_hl} )) || typeset -g _cli_agent_hl=""
+}
 
 # ---- helpers (no zle needed) ----------------------------------------------------
 
 # The binary: $CLI_AGENT_BIN, else the repo's bin/cli-agent (dev), else PATH.
+# Callers keep REPLY local (`local REPLY`) where they can.
 _cli_agent_bin() {
   if [[ -n ${CLI_AGENT_BIN-} ]]; then REPLY=$CLI_AGENT_BIN
   elif [[ -x $_cli_agent_root/bin/cli-agent ]]; then REPLY=$_cli_agent_root/bin/cli-agent
@@ -61,6 +82,7 @@ _cli_agent_hist_file() { REPLY=${XDG_STATE_HOME:-$HOME/.local/state}/cli-agent/h
 # One entry per line; backslashes and newlines escaped as \\ and \n.
 _cli_agent_hist_load() {
   emulate -L zsh
+  local REPLY
   _cli_agent_hist_file
   _cli_agent_hist=()
   if [[ -r $REPLY ]]; then
@@ -73,7 +95,7 @@ _cli_agent_hist_load() {
 
 _cli_agent_hist_add() {
   emulate -L zsh
-  local msg=$1 file dir
+  local msg=$1 file dir REPLY
   _cli_agent_hist+=("$msg")
   _cli_agent_hist_file; file=$REPLY; dir=${file:h}
   zmodload -F zsh/files b:zf_mkdir b:zf_chmod b:zf_mv 2>/dev/null
@@ -105,12 +127,17 @@ _cli_agent_precmd() {
     _cli_agent_pending=0
     _cli_agent_ran=1
   fi
+  _cli_agent_fresh=1
+  (( ${+functions[_cli_agent_hook_check]} )) && _cli_agent_hook_check
   return $st
 }
 
-autoload -Uz add-zsh-hook
-add-zsh-hook preexec _cli_agent_preexec
-precmd_functions=(_cli_agent_precmd ${precmd_functions:#_cli_agent_precmd})
+() {
+  emulate -L zsh
+  autoload -Uz add-zsh-hook
+  add-zsh-hook preexec _cli_agent_preexec
+  precmd_functions=(_cli_agent_precmd ${precmd_functions:#_cli_agent_precmd})
+}
 
 [[ -o zle ]] || return 0
 
@@ -119,7 +146,7 @@ precmd_functions=(_cli_agent_precmd ${precmd_functions:#_cli_agent_precmd})
 _cli_agent_load_backends() {
   emulate -L zsh
   (( _cli_agent_loaded )) && return 0
-  local bin out line
+  local bin out line REPLY
   _cli_agent_bin; bin=$REPLY
   if ! out=$("$bin" backends 2>/dev/null) || [[ -z $out ]]; then
     zle -M "cli-agent: cannot run '$bin backends' (is cli-agent installed? set CLI_AGENT_BIN)"
@@ -137,7 +164,7 @@ _cli_agent_load_backends() {
 _cli_agent_load_modes() { # backend
   emulate -L zsh
   [[ -n ${_cli_agent_modes[$1]-} ]] && return 0
-  local bin out
+  local bin out REPLY
   _cli_agent_bin; bin=$REPLY
   if ! out=$("$bin" modes "$1" 2>/dev/null) || [[ -z $out ]]; then
     zle -M "cli-agent: cannot list the modes of $1"
@@ -148,6 +175,7 @@ _cli_agent_load_modes() { # backend
 
 # Switch backend; its mode starts at the backend's default (first listed).
 _cli_agent_set_backend() { # backend
+  emulate -L zsh
   _cli_agent_load_modes $1 || return 1
   _cli_agent_backend=$1
   _cli_agent_mode=${${=_cli_agent_modes[$1]}[1]}
@@ -183,6 +211,8 @@ _cli_agent_marker() {
 # Re-assert the marker before each redraw (other plugins may reset
 # region_highlight or define their own line-init).
 _cli_agent_pre_redraw() {
+  emulate -L zsh
+  _cli_agent_fresh_line
   (( _cli_agent_on )) || return 0
   if [[ $PREDISPLAY != "✦ $_cli_agent_backend [$_cli_agent_mode] ❯ " ]] ||
      { (( _cli_agent_memo )) && [[ -z ${(M)region_highlight:#*memo=cli-agent} ]] }; then
@@ -190,15 +220,44 @@ _cli_agent_pre_redraw() {
   fi
 }
 
-_cli_agent_line_init() {
+# Start of a new line: marker on, history index back to the newest entry.
+# Normally run by the line-init hook; when a plugin loaded later has replaced
+# zle-line-init (oh-my-zsh vi-mode does `zle -N zle-line-init`), precmd
+# re-registers the hook (_cli_agent_hook_check), and as a last resort the
+# flag set by precmd makes the first redraw or agent widget of the line run it.
+_cli_agent_fresh_line() {
+  (( _cli_agent_fresh )) || return 0
+  _cli_agent_fresh=0
   (( _cli_agent_on )) || return 0
   _cli_agent_hist_idx=$(( $#_cli_agent_hist + 1 ))
   _cli_agent_hist_draft=""
+  # zsh-syntax-highlighting re-sourced while muted turns itself back on
+  (( ${+_cli_agent_saved_hl} && ${#ZSH_HIGHLIGHT_HIGHLIGHTERS} )) && ZSH_HIGHLIGHT_HIGHLIGHTERS=()
   _cli_agent_marker
+}
+
+_cli_agent_line_init() {
+  emulate -L zsh
+  _cli_agent_fresh=1
+  _cli_agent_fresh_line
+}
+
+# Run before each prompt: if zle-line-init is no longer the add-zle-hook-widget
+# dispatcher with our hook in it, hook in again. add-zle-hook-widget keeps the
+# widget that replaced the dispatcher as the first hook, so it still runs.
+_cli_agent_hook_check() {
+  emulate -L zsh
+  local -a hooks
+  zstyle -g hooks zle-line-init widgets
+  [[ ${widgets[zle-line-init]-} == user:azhw:zle-line-init &&
+     -n ${(M)hooks:#*:_cli_agent_line_init} ]] && return 0
+  add-zle-hook-widget -d line-init _cli_agent_line_init
+  add-zle-hook-widget line-init _cli_agent_line_init
 }
 
 # English isn't shell: mute zsh-syntax-highlighting and zsh-autosuggestions.
 _cli_agent_mute() {
+  emulate -L zsh
   if (( ${+ZSH_HIGHLIGHT_HIGHLIGHTERS} && ! ${+_cli_agent_saved_hl} )); then
     typeset -ga _cli_agent_saved_hl=("${(@)ZSH_HIGHLIGHT_HIGHLIGHTERS}")
     ZSH_HIGHLIGHT_HIGHLIGHTERS=()
@@ -209,6 +268,7 @@ _cli_agent_mute() {
   fi
 }
 _cli_agent_unmute() {
+  emulate -L zsh
   if (( ${+_cli_agent_saved_hl} )); then
     ZSH_HIGHLIGHT_HIGHLIGHTERS=("${(@)_cli_agent_saved_hl}")
     unset _cli_agent_saved_hl
@@ -221,7 +281,9 @@ _cli_agent_unmute() {
 # ---- keys bound only while agent mode is on ----------------------------------------
 
 # (keymap key widget) triples. Off, these keys keep whatever they were bound to.
+# Sets reply: callers keep it local.
 _cli_agent_on_keys() {
+  emulate -L zsh
   local km
   reply=()
   for km in emacs viins vicmd; do
@@ -231,18 +293,23 @@ _cli_agent_on_keys() {
             $km '^[[B' cli-agent-history-down $km '^[OB' cli-agent-history-down)
   done
   reply+=(emacs '^J' cli-agent-newline viins '^J' cli-agent-newline
+          emacs '^[^M' cli-agent-newline viins '^[^M' cli-agent-newline
           vicmd k cli-agent-history-up vicmd j cli-agent-history-down)
 }
 
+# Save the current bindings (once: also called again when the plugin is
+# re-sourced while on, after the rc file may have rebound keys), bind ours.
 _cli_agent_bind_on() {
   emulate -L zsh
-  (( $#_cli_agent_saved_keys )) && return 0
-  _cli_agent_on_keys
-  local -a t=("${(@)reply}")
+  local -a reply t
   local i out
-  # Save the current bindings (one subshell for all of them), then bind ours.
-  out=$(for (( i = 1; i <= $#t; i += 3 )); do bindkey -L -M $t[i] -- $t[i+1]; done)
-  _cli_agent_saved_keys=("${(@f)out}")
+  _cli_agent_on_keys
+  t=("${(@)reply}")
+  if (( ! $#_cli_agent_saved_keys )); then
+    # one subshell for all of them
+    out=$(for (( i = 1; i <= $#t; i += 3 )); do bindkey -L -M $t[i] -- $t[i+1]; done)
+    _cli_agent_saved_keys=("${(@f)out}")
+  fi
   for (( i = 1; i <= $#t; i += 3 )); do bindkey -M $t[i] -- $t[i+1] $t[i+2]; done
 }
 
@@ -250,7 +317,12 @@ _cli_agent_bind_off() {
   emulate -L zsh
   local line
   for line in "${(@)_cli_agent_saved_keys}"; do
-    [[ $line == bindkey\ * ]] && eval "$line"
+    [[ $line == bindkey\ * ]] || continue
+    # A key that was unbound is removed again (an undefined-key binding would
+    # still make it a prefix, e.g. delay Esc in vi insert mode).
+    if [[ $line == *\ undefined-key ]]; then eval "bindkey -r ${${line#bindkey }% undefined-key}"
+    else eval "$line"
+    fi
   done
   _cli_agent_saved_keys=()
 }
@@ -258,6 +330,7 @@ _cli_agent_bind_off() {
 # ---- widgets --------------------------------------------------------------------
 
 _cli_agent_turn_on() {
+  emulate -L zsh
   _cli_agent_load_backends || return 1
   if [[ -z $_cli_agent_backend ]]; then
     _cli_agent_set_backend $_cli_agent_default || return 1
@@ -269,6 +342,7 @@ _cli_agent_turn_on() {
 }
 
 _cli_agent_turn_off() {
+  emulate -L zsh
   _cli_agent_on=0
   _cli_agent_bind_off
   _cli_agent_unmute
@@ -305,6 +379,7 @@ cli-agent-cycle-backend() {
 
 cli-agent-history-up() {
   emulate -L zsh
+  _cli_agent_fresh_line
   (( _cli_agent_on )) || return 0
   if [[ $LBUFFER == *$'\n'* ]]; then zle .up-line; return; fi
   (( _cli_agent_hist_idx > 1 )) || return 0
@@ -316,6 +391,7 @@ cli-agent-history-up() {
 
 cli-agent-history-down() {
   emulate -L zsh
+  _cli_agent_fresh_line
   (( _cli_agent_on )) || return 0
   if [[ $RBUFFER == *$'\n'* ]]; then zle .down-line; return; fi
   (( _cli_agent_hist_idx <= $#_cli_agent_hist )) || return 0
@@ -332,16 +408,21 @@ cli-agent-newline() {
 }
 
 # Run `cli-agent <args>` below the typed line, then give back a fresh,
-# empty agent-mode line. Input for the command comes from $_cli_agent_stdin.
+# empty agent-mode line. Input for `ask` comes from $_cli_agent_stdin, a local
+# of the caller (_cli_agent_accept).
 _cli_agent_run() {
-  local bin
+  emulate -L zsh   # includes local_traps: the INT trap below ends with us
+  local bin REPLY
   _cli_agent_bin; bin=$REPLY
   CURSOR=$#BUFFER
   zle -I   # leave the line on screen, move below it, restore the tty modes
+  # Empty the line now (zle -I has drawn it): if the command is stopped
+  # (Ctrl+Z), zsh leaves the widget early and would run the line (spec §4).
+  BUFFER=""
   {
-    # Ctrl+C reaches cli-agent (it stops the backend and exits 130). A trap
-    # keeps zsh from aborting the widget before cli-agent has finished.
-    setopt local_traps
+    # Ctrl+C reaches cli-agent (it stops the backend and exits 130). The trap
+    # keeps zsh from aborting the widget on SIGINT, so the clean-up below
+    # still runs, even if cli-agent dies of the SIGINT instead of handling it.
     trap ':' INT
     if (( _cli_agent_ran )) && [[ $1 == ask ]]; then
       print -rn -- "$_cli_agent_stdin" |
@@ -353,7 +434,6 @@ _cli_agent_run() {
       "$bin" "$@" </dev/null
     fi
   }
-  BUFFER=""
   _cli_agent_hist_idx=$(( $#_cli_agent_hist + 1 ))
   _cli_agent_hist_draft=""
   # A new line starts in the main keymap (vi insert mode), as after accept-line.
@@ -395,9 +475,12 @@ _cli_agent_slash_mode() { # name
   fi
 }
 
-_cli_agent_accept_line() {
+# Every accept widget: on, the line goes to the agent; off, the widget's
+# previous definition runs.
+_cli_agent_accept() { # orig-widget [args]
+  local orig=$1; shift
   if (( ! _cli_agent_on )); then
-    zle _cli_agent_orig_accept_line -- "$@"
+    zle $orig -- "$@"
     return
   fi
   emulate -L zsh -o extended_glob
@@ -417,11 +500,14 @@ _cli_agent_accept_line() {
       BUFFER=${line#\!}
       zle _cli_agent_orig_accept_line ;;
     *)
-      typeset -g _cli_agent_stdin=$msg
-      _cli_agent_run ask --stdin --backend $_cli_agent_backend --mode $_cli_agent_mode
-      unset _cli_agent_stdin ;;
+      local _cli_agent_stdin=$msg   # read by _cli_agent_run (dynamic scope)
+      _cli_agent_run ask --stdin --backend $_cli_agent_backend --mode $_cli_agent_mode ;;
   esac
 }
+_cli_agent_accept_line()                   { _cli_agent_accept _cli_agent_orig_accept_line "$@" }
+_cli_agent_accept_and_hold()               { _cli_agent_accept _cli_agent_orig_accept_and_hold "$@" }
+_cli_agent_accept_line_and_down_history()  { _cli_agent_accept _cli_agent_orig_accept_line_and_down_history "$@" }
+_cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_accept_and_infer_next_history "$@" }
 
 # ---- registration ---------------------------------------------------------------
 
@@ -432,16 +518,26 @@ _cli_agent_accept_line() {
            cli-agent-history-up cli-agent-history-down cli-agent-newline; do
     zle -N $w
   done
-  # Take over accept-line (so every key bound to it works), keeping the
-  # previous definition for when agent mode is off.
-  if [[ ${widgets[accept-line]-} != user:_cli_agent_accept_line ]]; then
-    zle -A accept-line _cli_agent_orig_accept_line
-    zle -N accept-line _cli_agent_accept_line
-  fi
+  # Take over the widgets that run the line (so every key bound to them
+  # works), keeping the previous definitions for when agent mode is off.
+  # (accept-search only leaves incremental search: not taken over.) Done once:
+  # when re-sourced, other plugins may have wrapped ours, and wrapping again
+  # would make the off path call itself.
+  local u
+  for w in accept-line accept-and-hold accept-line-and-down-history \
+           accept-and-infer-next-history; do
+    u=${w//-/_}
+    (( ${+widgets[_cli_agent_orig_$u]} )) && continue
+    zle -A $w _cli_agent_orig_$u
+    zle -N $w _cli_agent_$u
+  done
   autoload -Uz add-zle-hook-widget
   add-zle-hook-widget line-init _cli_agent_line_init
   add-zle-hook-widget line-pre-redraw _cli_agent_pre_redraw
   for km in emacs viins vicmd; do
     bindkey -M $km -- ${CLI_AGENT_KEY_TOGGLE:-'^@'} cli-agent-toggle
   done
+  # Re-sourced while on: the rc file may have rebound our keys.
+  (( _cli_agent_on )) && _cli_agent_bind_on
+  return 0
 }

@@ -26,7 +26,7 @@ typeset -g K_TOGGLE=$'\0' K_ENTER=$'\r' K_STAB=$'\e[Z' K_ALTA=$'\ea' \
   K_UP=$'\e[A' K_DOWN=$'\e[B' K_CTRLC=$'\x03' K_CTRLJ=$'\n' K_ESC=$'\e' \
   K_SHOW=$'\x18s'   # Ctrl+X s: test widget printing PREDISPLAY/BUFFER/...
 
-typeset -g OUT="" RAW="" BEFORE="" REASON="" DIR="" FAKE_LOG=""
+typeset -g OUT="" RAW="" BEFORE="" REASON="" DIR="" FAKE_LOG="" CMDOUT=""
 integer -g NSTART=0 TIMEOUT=5
 
 # ---- pty driver ---------------------------------------------------------------
@@ -615,6 +615,246 @@ test_real_plugin_stack() {
   t_line 'echo b$((0))ye'
   t_expect "b0ye" || return 1
   log_none 'ask*bye*' || return 1
+}
+
+# ---- review findings ------------------------------------------------------------
+
+typeset -g K_CTRLZ=$'\x1a' K_CTRLO=$'\x0f' K_ALTSHIFTA=$'\eA' K_ALTENTER=$'\e\r'
+
+# t_cmd <command>: in agent mode, run <command> through !cmd and set CMDOUT to
+# its output.
+integer -g NCMD=0
+t_cmd() {
+  (( NCMD++ ))
+  t_line "!$1; print CMD\$(( $NCMD * 1000 ))END"
+  t_expect "CMD$(( NCMD * 1000 ))END" || return 1
+  CMDOUT=$BEFORE
+}
+
+# Ctrl+Z during a reply must not run the typed line as a command (spec §4).
+test_ctrl_z_during_reply() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line slow
+  t_expect "WAITING" || return 1
+  t_send $K_CTRLZ
+  zselect -t 50
+  t_send $K_CTRLC
+  t_expect "INTERRUPTED" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_cmd 'jobs; print JOBS=$#jobstates' || return 1
+  contains "$CMDOUT" "JOBS=0" "no stopped job" || return 1
+  _t_clean $RAW
+  lacks "$REPLY" "command not found" || return 1
+  log_count 'ask*'; is "$REPLY" 1 "ask calls" || return 1
+}
+
+# Even when the binary does get stopped (an old core), the line is not run.
+test_ctrl_z_stopped_binary_runs_nothing() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_line slowstop
+  t_expect "WAITING" || return 1
+  t_send $K_CTRLZ
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_BUF" "" || return 1
+  t_cmd 'print ALIVE' || return 1
+  _t_clean $RAW
+  lacks "$REPLY" "command not found" || return 1
+  log_count 'ask*'; is "$REPLY" 1 "ask calls" || return 1
+}
+
+# accept-and-hold (Alt+Shift+A), accept-line-and-down-history (Ctrl+O) and
+# accept-and-infer-next-history go to the agent when on, run the line when off.
+test_other_accept_widgets() {
+  t_start "" "bindkey -e; bindkey '^Xi' accept-and-infer-next-history" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  local k n=0
+  for k in $K_CTRLO $K_ALTSHIFTA $'\x18i'; do
+    (( n++ ))
+    t_send "echo PW\$((1+$n))NED$k"
+    t_expect "REPLY:echo PW\$((1+$n))NED" || return 1
+    t_expect "PROMPT> $MARK_MANUAL" || return 1
+    log_has "$ASK | manual | msg=echo PW\$((1+$n))NED" || return 1
+  done
+  t_show || return 1
+  is "$SHOW_BUF" "" "line after a widget-sent turn" || return 1
+  _t_clean $RAW
+  lacks "$REPLY" PW2NED || return 1
+  lacks "$REPLY" PW3NED || return 1
+  lacks "$REPLY" PW4NED || return 1
+  # off: the original widgets
+  t_send $K_TOGGLE; t_show || return 1
+  is "$SHOW_PD" "" || return 1
+  t_send "echo OF\$((1+1))F$K_ALTSHIFTA"
+  t_expect "OF2F" || return 1
+  t_show || return 1
+  is "$SHOW_BUF" 'echo OF$((1+1))F' "accept-and-hold keeps the line" || return 1
+  log_none 'ask*OF*' || return 1
+}
+
+# Another plugin redefining zle-line-init after this one (oh-my-zsh vi-mode
+# does) must not lose the marker or the history reset on a new line.
+_t_line_init_clobbered() { # rc-after-source
+  local newest='!print X$((1+1))X'
+  t_start "" "$1" || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -l a1 a2 a3 > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line '!print X$((1+1))X'
+  t_expect "X2X" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_send typed; t_show || return 1
+  t_send $K_CTRLC
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  # (synchronise before Ctrl+C: the tty discards unread input on SIGINT)
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" "$newest" || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" a3 || return 1
+  t_send $K_CTRLC
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" "$newest" "Up,Up,Ctrl+C,Up recalls the newest entry" || return 1
+}
+test_line_init_clobbered_after_source() {
+  _t_line_init_clobbered '_t_other_line_init() { : }; zle -N zle-line-init _t_other_line_init'
+}
+test_line_init_clobbered_by_omz_vi_mode() {
+  local vm=$REAL_HOME/.oh-my-zsh/plugins/vi-mode/vi-mode.plugin.zsh
+  if [[ ! -r $vm ]]; then print -- "     (oh-my-zsh vi-mode not installed, skipped)"; return 0; fi
+  _t_line_init_clobbered "source ${(q)vm}; KEYTIMEOUT=1; RPS1="
+}
+# Clobbered again at every prompt, after this plugin's precmd: the history
+# index is still reset and the marker comes back with the first redraw.
+test_line_init_clobbered_every_prompt() {
+  t_start "" '_t_other_line_init() { : }; _t_clobber() { zle -N zle-line-init _t_other_line_init }; precmd_functions+=(_t_clobber)' || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -l a1 a2 a3 > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  # (synchronise before Ctrl+C: the tty discards unread input on SIGINT)
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" a3 || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" a2 || return 1
+  t_send $K_CTRLC
+  t_expect "PROMPT> " || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" a3 "Up,Up,Ctrl+C,Up recalls the newest entry" || return 1
+  t_send $'\x15'
+  t_line '!print Y$((1+1))Y'
+  t_expect "Y2Y" || return 1
+  t_send q; zselect -t 20; t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " "marker after the first redraw" || return 1
+}
+
+# Re-sourcing the plugin (source ~/.zshrc) while on keeps the state.
+test_resource_while_on() {
+  t_start '_t_orig() { zle -M ORIG-STAB-$((6*7)) }; zle -N _t_orig; bindkey "^[[Z" _t_orig' \
+    '_t_wrap() { zle _t_orig_al -- "$@" }; zle -A accept-line _t_orig_al; zle -N accept-line _t_wrap' || return 1
+  t_send $K_TOGGLE
+  t_send $K_STAB
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_line "!source ${(q)PLUGIN}"
+  t_expect "PROMPT> ✦ claude [acceptEdits] ❯" || return 1
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_send $K_STAB
+  t_pd "✦ claude [plan] ❯" || return 1
+  t_line hi
+  t_expect "REPLY:hi" || return 1
+  log_has "$ASK | plan | last=source $PLUGIN:0 | msg=hi" || return 1
+  local round
+  for round in 1 2; do
+    t_send $K_TOGGLE; t_show || return 1
+    is "$SHOW_PD" "" "off (round $round)" || return 1
+    t_send $K_STAB
+    t_expect "ORIG-STAB-42" || return 1
+    t_send $K_UP; t_show || return 1
+    local want="source "; (( round == 2 )) && want='echo o$((0))k'
+    contains "$SHOW_BUF" "$want" "Up is shell history (round $round)" || return 1
+    t_send $'\x15'
+    t_line 'echo o$((0))k'
+    t_expect "o0k" || return 1
+    t_send $K_TOGGLE; t_show || return 1
+    is "$SHOW_PD" "✦ claude [plan] ❯ " "on (round $round)" || return 1
+  done
+  log_count 'backends'; is "$REPLY" 1 "backends calls" || return 1
+}
+
+# Alt+Enter inserts a newline while on (emacs and vi insert), not when off.
+test_alt_enter_newline() {
+  local km
+  for km in -e -v; do
+    t_start "" "bindkey $km; KEYTIMEOUT=1" || return 1
+    t_send $K_TOGGLE
+    t_expect "$MARK_MANUAL" || return 1
+    t_send a; t_send $K_ALTENTER; t_send b; t_show || return 1
+    is "$SHOW_BUF" $'a\nb' "Alt+Enter ($km)" || return 1
+    log_none 'ask*' || return 1
+    t_send $'\x15'; t_send $'\x15'
+    t_send $K_TOGGLE
+    t_line "bindkey -M emacs '^[^M'; bindkey -M viins '^[^M'; print BK\$((1))"
+    t_expect "BK1" || return 1
+    lacks "$BEFORE" cli-agent "bindings off ($km)" || return 1
+  done
+}
+
+# ask failing (exit 2: usage, 3: backend error) shows its stderr; mode stays on.
+test_ask_failure_shown() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  local n
+  for n in 2 3; do
+    t_line fail$n
+    t_expect "cli-agent: failure $n on stderr" || return 1
+    t_expect "PROMPT> $MARK_MANUAL" || return 1
+    t_pd "$MARK_MANUAL" || return 1
+  done
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+}
+
+# Ctrl+C on an edited line: a fresh line, still in agent mode, marker shown.
+test_ctrl_c_on_edited_line() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send 'half typed'; t_show || return 1
+  is "$SHOW_BUF" 'half typed' || return 1
+  t_send $K_CTRLC
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " || return 1
+  is "$SHOW_BUF" "" || return 1
+  log_none 'ask*' || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+}
+
+# Parsing and setup do not depend on the user's options.
+test_user_options() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin zsh -f -c "setopt sh_glob ksh_glob ksh_arrays no_extended_glob; source ${(q)PLUGIN} && print -r -- memo=\$_cli_agent_memo" 2>&1)
+  is "$out" "memo=1" "source under sh_glob ksh_glob ksh_arrays" || return 1
+  # (not sh_glob here: zsh's own add-zle-hook-widget dispatcher breaks under it)
+  t_start "setopt ksh_glob ksh_arrays sh_word_split no_extended_glob" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line 'hello there'
+  t_expect "REPLY:hello there" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $K_STAB
+  t_pd "✦ claude [acceptEdits] ❯" || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" 'hello there' || return 1
 }
 
 # ---- runner ---------------------------------------------------------------------

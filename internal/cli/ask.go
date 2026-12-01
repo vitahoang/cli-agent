@@ -139,6 +139,7 @@ func runAsk(env Env, args []string) int {
 	if !ok {
 		return exitUsage
 	}
+	ignoreStopSignals()
 	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
 	ctx := context.Background()
 

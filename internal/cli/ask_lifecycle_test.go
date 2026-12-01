@@ -4,6 +4,7 @@ package cli
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -174,5 +175,56 @@ func TestAskGrandchildHoldingStdoutDoesNotHang(t *testing.T) {
 	}
 	if !gone(t, sleeper) {
 		t.Fatal("grandchild survived; the process group should be killed")
+	}
+}
+
+// Ctrl+Z (SIGTSTP) and background tty access (SIGTTIN/SIGTTOU) must not stop
+// ask: a stopped ask would hold the conversation lock, and the shell would
+// get a suspended job instead of its prompt back.
+func TestAskIgnoresJobControlStops(t *testing.T) {
+	a := newAskEnv(t)
+	ready, _ := a.fakeFiles(t)
+	t.Setenv("FAKE_SLEEP", "1s")
+	fx, _ := filepath.Abs(fixDir + "text.jsonl")
+	t.Setenv("FAKE_FIXTURES", fx)
+	t.Setenv("CLI_AGENT_CONFIG", a.cfg)
+	t.Setenv("HOME", a.home)
+	t.Setenv("XDG_STATE_HOME", a.state)
+	out, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cmd := exec.Command(os.Args[0], "ask", "--", "hi")
+	cmd.Env = append(os.Environ(), "CLI_AGENT_TEST_RUN_CLI=1")
+	cmd.Dir = a.cwd
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	defer syscall.Kill(pid, syscall.SIGKILL)
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, s := range []syscall.Signal{syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU} {
+		if err := syscall.Kill(pid, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ws syscall.WaitStatus
+	if _, err := syscall.Wait4(pid, &ws, syscall.WUNTRACED, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ws.Stopped() {
+		syscall.Kill(pid, syscall.SIGCONT)
+		t.Fatalf("ask was stopped by signal %d", int(ws.StopSignal()))
+	}
+	b, _ := os.ReadFile(out.Name())
+	if !ws.Exited() || ws.ExitStatus() != 0 || !strings.Contains(string(b), "hello from claude") {
+		t.Fatalf("status %v, output %q", ws, b)
 	}
 }

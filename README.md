@@ -19,6 +19,7 @@ handles API keys.
 | `Shift+Tab` | unchanged | next permission mode (`manual` → `acceptEdits` → `plan` → `auto`) |
 | `Alt+A` | unchanged | next installed backend |
 | `Up` / `Down` | unchanged | agent-mode history |
+| `Ctrl+J` / `Alt+Enter` | unchanged | insert a newline |
 | `Enter` | run the command | send the line to the AI |
 
 In agent mode: `/new` starts a fresh conversation for this folder, `/exit`
