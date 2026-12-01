@@ -58,7 +58,7 @@ func TestGolden(t *testing.T) {
 		{"single trailing newline", false, texts("a\n"), "a\n"},
 		{"empty", false, nil, ""},
 		{"truncate runes", false, []event.Event{event.Tool{Name: "T", Summary: strings.Repeat("é", 130)}},
-			"  ⚙ T " + strings.Repeat("é", 120) + "…\n"},
+			"  ⚙ T " + strings.Repeat("é", 119) + "…\n"},
 		{"no truncate at 120", false, []event.Event{event.Tool{Name: "T", Summary: strings.Repeat("世", 120)}},
 			"  ⚙ T " + strings.Repeat("世", 120) + "\n"},
 	}

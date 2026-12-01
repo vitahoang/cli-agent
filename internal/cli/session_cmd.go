@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -19,11 +20,13 @@ func sessionTarget(env Env, name string, args []string) (st *session.Store, key,
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	backend := fs.String("backend", "", "backend name")
+	fromCfg := false
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		fmt.Fprintf(env.Stderr, "Usage: cli-agent %s [--backend B]\n", name)
 		return nil, "", "", 2
 	}
 	if *backend == "" {
+		fromCfg = true
 		path, err := config.Path(env.Getenv)
 		if err == nil {
 			var cfg config.Config
@@ -36,13 +39,21 @@ func sessionTarget(env Env, name string, args []string) (st *session.Store, key,
 			return nil, "", "", 1
 		}
 	}
+	if err := session.ValidBackend(*backend); err != nil {
+		src := "--backend"
+		if fromCfg {
+			src = "default_backend"
+		}
+		fmt.Fprintf(env.Stderr, "cli-agent: invalid backend (%s): %v\n", src, err)
+		return nil, "", "", 2
+	}
 	getwd := env.Getwd
 	if getwd == nil {
-		getwd = os.Getwd
+		getwd = session.Getwd
 	}
 	cwd, err := getwd()
 	if err == nil {
-		folder, err = session.Folder(cwd)
+		folder, err = session.Folder(cwd, homeDir(env))
 	}
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
@@ -81,6 +92,12 @@ func runReset(env Env, args []string) int {
 	if st == nil {
 		return rc
 	}
+	unlock, err := st.Lock(context.Background(), key, resetLockTimeout)
+	if err != nil {
+		fmt.Fprintln(env.Stderr, "cli-agent:", err) // ErrBusy: "conversation busy in another shell"
+		return 1
+	}
+	defer unlock()
 	if err := st.Delete(key); err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return 1
@@ -89,11 +106,16 @@ func runReset(env Env, args []string) int {
 	return 0
 }
 
-// tildeHome shows a leading $HOME as "~".
+// tildeHome shows a leading $HOME as "~". home is resolved (symlinks, Clean)
+// first because folders are physical paths.
 func tildeHome(p, home string) string {
 	if home == "" {
 		return p
 	}
+	if h, err := filepath.EvalSymlinks(home); err == nil {
+		home = h
+	}
+	home = filepath.Clean(home)
 	if p == home {
 		return "~"
 	}
@@ -102,3 +124,6 @@ func tildeHome(p, home string) string {
 	}
 	return p
 }
+
+// resetLockTimeout is how long reset waits for the conversation lock.
+var resetLockTimeout = session.DefaultLockTimeout
