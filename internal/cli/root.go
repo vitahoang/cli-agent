@@ -17,6 +17,8 @@ type Env struct {
 	// Exec runs an external program attached to the terminal (used by `config edit`).
 	// Nil means the default implementation.
 	Exec func(name string, args ...string) error
+	// Getwd returns the working directory. Nil means os.Getwd.
+	Getwd func() (string, error)
 }
 
 // Command is one subcommand. Run receives the arguments after the name.
@@ -37,6 +39,8 @@ func NewRoot(version string) *Root {
 	r := &Root{version: version, cmds: map[string]Command{}}
 	r.Register(Command{Name: "version", Summary: "print the version", Run: r.runVersion})
 	r.Register(Command{Name: "config", Summary: "read and write the config (get K | set K V | path | edit)", Run: runConfig})
+	r.Register(Command{Name: "session", Summary: "print this folder's conversation id, if any", Run: runSession})
+	r.Register(Command{Name: "reset", Summary: "forget this folder's conversation", Run: runReset})
 	return r
 }
 
