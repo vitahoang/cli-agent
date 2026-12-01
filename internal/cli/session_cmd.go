@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/cli-agent/cli-agent/internal/config"
 	"github.com/cli-agent/cli-agent/internal/session"
 )
 
@@ -27,17 +26,12 @@ func sessionTarget(env Env, name string, args []string) (st *session.Store, key,
 	}
 	if *backend == "" {
 		fromCfg = true
-		path, err := config.Path(env.Getenv)
-		if err == nil {
-			var cfg config.Config
-			if cfg, err = config.Load(path); err == nil {
-				*backend = cfg.DefaultBackend
-			}
-		}
+		cfg, err := loadConfigFor(env)
 		if err != nil {
 			fmt.Fprintln(env.Stderr, "cli-agent:", err)
 			return nil, "", "", 1
 		}
+		*backend = cfg.DefaultBackend
 	}
 	if err := session.ValidBackend(*backend); err != nil {
 		src := "--backend"
@@ -47,6 +41,12 @@ func sessionTarget(env Env, name string, args []string) (st *session.Store, key,
 		fmt.Fprintf(env.Stderr, "cli-agent: invalid backend (%s): %v\n", src, err)
 		return nil, "", "", 2
 	}
+	return sessionFor(env, *backend)
+}
+
+// sessionFor opens the session store and returns the key of the conversation
+// for the current folder and the (already validated) backend name.
+func sessionFor(env Env, backendName string) (st *session.Store, key, folder string, rc int) {
 	getwd := env.Getwd
 	if getwd == nil {
 		getwd = session.Getwd
@@ -60,7 +60,7 @@ func sessionTarget(env Env, name string, args []string) (st *session.Store, key,
 		return nil, "", "", 1
 	}
 	st = session.New(session.DefaultDir(env.Getenv, runtime.GOOS, homeDir(env)))
-	return st, session.Key(folder, *backend), folder, 0
+	return st, session.Key(folder, backendName), folder, 0
 }
 
 func homeDir(env Env) string {

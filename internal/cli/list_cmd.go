@@ -18,18 +18,24 @@ func loadConfigFor(env Env) (config.Config, error) {
 	return config.Load(path)
 }
 
-// installed reports whether b's binary is on PATH. A path through
-// /copilot-shim/ is VS Code's shim, not a real install.
-func installed(env Env, b backend.Backend) bool {
+// findBinary locates b's binary on PATH. A path through /copilot-shim/ is
+// VS Code's shim, not a real install.
+func findBinary(env Env, b backend.Backend) (string, bool) {
 	look := env.LookPath
 	if look == nil {
 		look = exec.LookPath
 	}
 	p, err := look(b.Binary())
-	if err != nil {
-		return false
+	if err != nil || strings.Contains(strings.ReplaceAll(p, "\\", "/"), "/copilot-shim/") {
+		return "", false
 	}
-	return !strings.Contains(strings.ReplaceAll(p, "\\", "/"), "/copilot-shim/")
+	return p, true
+}
+
+// installed reports whether b's binary is on PATH.
+func installed(env Env, b backend.Backend) bool {
+	_, ok := findBinary(env, b)
+	return ok
 }
 
 func runBackends(env Env, args []string) int {
@@ -39,8 +45,9 @@ func runBackends(env Env, args []string) int {
 	}
 	cfg, err := loadConfigFor(env)
 	if err != nil {
-		fmt.Fprintln(env.Stderr, "cli-agent:", err)
-		return 1
+		// Listing must work even when the config is broken: use the defaults.
+		fmt.Fprintln(env.Stderr, "cli-agent: warning:", err, "(using defaults)")
+		cfg = config.Defaults()
 	}
 	all := backend.All() // sorted by name
 	ordered := make([]backend.Backend, 0, len(all))

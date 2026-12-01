@@ -134,10 +134,23 @@ func Load(path string) (Config, error) {
 	if _, err := toml.Decode(string(data), &c); err != nil {
 		return Defaults(), parseErr(path, err)
 	}
+	if err := c.validate(path); err != nil {
+		return Defaults(), err
+	}
 	if c.DefaultMode == nil {
 		c.DefaultMode = map[string]string{}
 	}
 	return c, nil
+}
+
+func (c Config) validate(path string) error {
+	if c.Context.MaxLines < 1 {
+		return fmt.Errorf("%s: context.max_lines must be at least 1, got %d", path, c.Context.MaxLines)
+	}
+	if c.Context.MaxBytes < 1 {
+		return fmt.Errorf("%s: context.max_bytes must be at least 1, got %d", path, c.Context.MaxBytes)
+	}
+	return nil
 }
 
 func splitKey(key string) ([]string, error) {
@@ -239,8 +252,8 @@ func typed(key string, parts []string, value string, file map[string]any) (any, 
 		if err != nil {
 			return nil, &ValueError{fmt.Sprintf("%s must be an integer, got %q", key, value)}
 		}
-		if n < 0 && (key == "context.max_lines" || key == "context.max_bytes") {
-			return nil, &ValueError{fmt.Sprintf("%s must not be negative, got %q", key, value)}
+		if n < 1 && (key == "context.max_lines" || key == "context.max_bytes") {
+			return nil, &ValueError{fmt.Sprintf("%s must be at least 1, got %q", key, value)}
 		}
 		return n, nil
 	}

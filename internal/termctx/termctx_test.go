@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -139,5 +140,55 @@ func TestWrap(t *testing.T) {
 	want = "Terminal context (recent output, may be truncated):\n````\na\n```\nb\n````\n\nhi"
 	if got != want {
 		t.Errorf("got %q", got)
+	}
+}
+
+func tmuxEnv(vals map[string]string) func(string) string {
+	return func(k string) string { return vals[k] }
+}
+
+func TestTmuxSourceUsesPane(t *testing.T) {
+	var gotArgs []string
+	run := func(_ context.Context, _ string, args ...string) (string, error) { gotArgs = args; return "x", nil }
+	s := TmuxSource{Getenv: tmuxEnv(map[string]string{"TMUX": "s", "TMUX_PANE": "%7"}), Run: run}
+	if _, _, err := s.Capture(context.Background(), 50); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(gotArgs, " "); got != "capture-pane -p -J -t %7 -S -50" {
+		t.Errorf("args = %q", got)
+	}
+}
+
+func TestTmuxSourceRespectsContext(t *testing.T) {
+	s := TmuxSource{Getenv: tmuxEnv(map[string]string{"TMUX": "s"}),
+		Run: func(ctx context.Context, _ string, _ ...string) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, ok, err := s.Capture(ctx, 5); ok || err == nil || time.Since(start) > time.Second {
+		t.Errorf("ok=%v err=%v after %v", ok, err, time.Since(start))
+	}
+}
+
+func TestTmuxSourceDropsTypedLine(t *testing.T) {
+	tests := []struct{ name, pane, msg, want string }{
+		{"single", "out1\nout2\n$ ai why did it fail\n\n", "why did it fail", "out1\nout2"},
+		{"not last line", "$ ai why did it fail\nout2\n", "why did it fail", "$ ai why did it fail\nout2"},
+		{"no match", "out1\nout2\n", "why", "out1\nout2"},
+		{"multi line", "out1\n$ ai first line\nsecond line\n", "first line\nsecond line", "out1"},
+		{"empty msg", "out1\n$ ai\n", "", "out1\n$ ai"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := TmuxSource{Getenv: tmuxEnv(map[string]string{"TMUX": "s"}), Message: tc.msg,
+				Run: func(context.Context, string, ...string) (string, error) { return tc.pane, nil }}
+			got, ok, err := s.Capture(context.Background(), 50)
+			if err != nil || !ok || got != tc.want {
+				t.Errorf("got %q ok=%v err=%v want %q", got, ok, err, tc.want)
+			}
+		})
 	}
 }

@@ -315,3 +315,17 @@ func TestNegativeContextLimitsRejected(t *testing.T) {
 		t.Fatal("file written")
 	}
 }
+
+func TestZeroContextLimitsRejected(t *testing.T) {
+	p := write(t, "")
+	isValueErr(t, Set(p, "context.max_lines", "0"))
+	isValueErr(t, Set(p, "context.max_bytes", "0"))
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("file written")
+	}
+	for _, body := range []string{"[context]\nmax_lines = 0\n", "[context]\nmax_bytes = 0\n", "[context]\nmax_lines = -3\n"} {
+		if _, err := Load(write(t, body)); err == nil || !strings.Contains(err.Error(), "context.max_") {
+			t.Errorf("Load(%q) err = %v", body, err)
+		}
+	}
+}

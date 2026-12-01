@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -23,14 +24,19 @@ type Runner func(ctx context.Context, name string, args ...string) (string, erro
 
 // ExecRunner is the real Runner backed by os/exec.
 func ExecRunner(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second // a grandchild holding the pipe must not hang us
+	out, err := cmd.Output()
 	return string(out), err
 }
 
 // TmuxSource reads the current pane's scrollback via tmux capture-pane.
+// Message is the text being sent: the line the user is typing contains it and
+// is dropped from the capture.
 type TmuxSource struct {
-	Getenv func(string) string
-	Run    Runner
+	Getenv  func(string) string
+	Run     Runner
+	Message string
 }
 
 func (TmuxSource) Name() string { return "tmux" }
@@ -43,11 +49,40 @@ func (s TmuxSource) Capture(ctx context.Context, maxLines int) (string, bool, er
 	if run == nil {
 		run = ExecRunner
 	}
-	out, err := run(ctx, "tmux", "capture-pane", "-p", "-J", "-S", "-"+strconv.Itoa(maxLines))
+	args := []string{"capture-pane", "-p", "-J"}
+	if pane := s.Getenv("TMUX_PANE"); pane != "" {
+		args = append(args, "-t", pane)
+	}
+	args = append(args, "-S", "-"+strconv.Itoa(maxLines))
+	out, err := run(ctx, "tmux", args...)
 	if err != nil {
 		return "", false, fmt.Errorf("tmux capture-pane: %w", err)
 	}
-	return strings.TrimRight(out, " \t\r\n"), true, nil
+	return dropTyped(strings.TrimRight(out, " \t\r\n"), s.Message), true, nil
+}
+
+// dropTyped removes the trailing lines of pane that hold the message being
+// sent (the command line the user just typed). Each line of the message must
+// be found, from the last, in the matching trailing line.
+func dropTyped(pane, msg string) string {
+	var want []string
+	for _, l := range strings.Split(msg, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			want = append(want, l)
+		}
+	}
+	lines := strings.Split(pane, "\n")
+	n := len(lines)
+	for j := len(want) - 1; j >= 0; j-- {
+		if n == 0 || !strings.Contains(lines[n-1], want[j]) {
+			break
+		}
+		n--
+	}
+	if n == len(lines) {
+		return pane
+	}
+	return strings.TrimRight(strings.Join(lines[:n], "\n"), " \t\r\n")
 }
 
 // LastCommandSource uses the last command and exit code recorded by the shell hook.

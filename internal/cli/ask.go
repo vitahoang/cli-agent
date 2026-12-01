@@ -1,3 +1,16 @@
+// ask: sending a message to the backend.
+//
+// Output split. Conversation output goes to stdout: the reply, backend
+// errors, the "previous conversation unavailable" retry notice, the login
+// hint and the "<backend> exited with status N" crash message. Local problems
+// (usage errors, backend not installed, conversation busy, config or session
+// store failures) go to stderr. A caller can therefore capture or page stdout
+// as "what the AI said" and still see local failures on the terminal.
+//
+// Privacy. The message may be read from stdin (--stdin) and the last command
+// from the environment (CLI_AGENT_LAST_CMD / CLI_AGENT_LAST_EXIT) so a shell
+// integration never puts them in argv, where `ps` shows them.
+
 package cli
 
 import (
@@ -11,13 +24,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/cli-agent/cli-agent/internal/backend"
-	_ "github.com/cli-agent/cli-agent/internal/backend/claude" // registers itself
-	"github.com/cli-agent/cli-agent/internal/config"
 	"github.com/cli-agent/cli-agent/internal/event"
 	"github.com/cli-agent/cli-agent/internal/proc"
 	"github.com/cli-agent/cli-agent/internal/render"
@@ -35,11 +47,17 @@ const (
 )
 
 const (
-	killGrace   = 2 * time.Second
-	stderrLimit = 8 << 10
-	ansiDim     = "\x1b[2m"
-	ansiReset   = "\x1b[0m"
+	killGrace      = 2 * time.Second
+	waitDelay      = 2 * time.Second // how long a grandchild may hold our pipes after the child exits
+	contextTimeout = time.Second     // terminal context capture
+	stderrLimit    = 8 << 10
+	ansiDim        = "\x1b[2m"
+	ansiReset      = "\x1b[0m"
 )
+
+// askSignals are the signals ask treats as an interrupt request: Ctrl+C,
+// termination and terminal hangup.
+var askSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 type askOpts struct {
 	backend, mode string
@@ -49,32 +67,72 @@ type askOpts struct {
 	msg           string
 }
 
+const askUsage = `Usage: cli-agent ask [--backend B] [--mode M] [--last-cmd S] [--last-exit N] (--stdin | -- MSG...)
+  --stdin   read the whole message from standard input (not visible in ps)
+  --last-cmd / --last-exit default to the environment variables
+  CLI_AGENT_LAST_CMD / CLI_AGENT_LAST_EXIT (flags win)`
+
 func parseAsk(env Env, args []string) (askOpts, bool) {
 	var o askOpts
+	var useStdin bool
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&o.backend, "backend", "", "backend name")
 	fs.StringVar(&o.mode, "mode", "", "permission mode")
 	fs.StringVar(&o.lastCmd, "last-cmd", "", "last command line (context)")
 	fs.IntVar(&o.lastExit, "last-exit", 0, "exit status of the last command")
-	if err := fs.Parse(args); err != nil {
-		fmt.Fprintf(env.Stderr, "cli-agent: %v\n%s\n", err, askUsage)
+	fs.BoolVar(&useStdin, "stdin", false, "read the message from stdin")
+	usage := func(format string, a ...any) (askOpts, bool) {
+		fmt.Fprintf(env.Stderr, "cli-agent: "+format+"\n%s\n", append(a, askUsage)...)
 		return o, false
 	}
+	if err := fs.Parse(args); err != nil {
+		return usage("%v", err)
+	}
+	hasExit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "last-cmd" {
+		switch f.Name {
+		case "last-cmd":
 			o.hasLastCmd = true
+		case "last-exit":
+			hasExit = true
 		}
 	})
-	o.msg = strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if o.msg == "" {
-		fmt.Fprintf(env.Stderr, "cli-agent: empty message\n%s\n", askUsage)
-		return o, false
+	if !o.hasLastCmd {
+		if v := env.Getenv("CLI_AGENT_LAST_CMD"); v != "" {
+			o.lastCmd, o.hasLastCmd = v, true
+		}
+	}
+	if !hasExit {
+		if v := env.Getenv("CLI_AGENT_LAST_EXIT"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return usage("CLI_AGENT_LAST_EXIT must be an integer, got %q", v)
+			}
+			o.lastExit = n
+		}
+	}
+	if useStdin {
+		if fs.NArg() > 0 {
+			return usage("--stdin and a positional message are mutually exclusive")
+		}
+		in := env.Stdin
+		if in == nil {
+			in = os.Stdin
+		}
+		b, err := io.ReadAll(in)
+		if err != nil {
+			return usage("reading the message from stdin: %v", err)
+		}
+		o.msg = strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+	} else {
+		o.msg = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(o.msg) == "" {
+		return usage("empty message")
 	}
 	return o, true
 }
-
-const askUsage = "Usage: cli-agent ask [--backend B] [--mode M] [--last-cmd S --last-exit N] -- MSG..."
 
 func runAsk(env Env, args []string) int {
 	o, ok := parseAsk(env, args)
@@ -82,12 +140,9 @@ func runAsk(env Env, args []string) int {
 		return exitUsage
 	}
 	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
+	ctx := context.Background()
 
-	path, err := config.Path(env.Getenv)
-	var cfg config.Config
-	if err == nil {
-		cfg, err = config.Load(path)
-	}
+	cfg, err := loadConfigFor(env)
 	if err != nil {
 		errf("cli-agent: %v", err)
 		return exitBackendErr
@@ -128,17 +183,13 @@ func runAsk(env Env, args []string) int {
 		return exitUsage
 	}
 
-	lookPath := env.LookPath
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	bin, err := lookPath(be.Binary())
-	if err != nil {
+	bin, ok := findBinary(env, be)
+	if !ok {
 		errf("✗ %s is not installed — %s", name, be.InstallHint())
 		return exitUnavailable
 	}
 
-	st, key, _, rc := sessionTarget(env, "ask", []string{"--backend", name})
+	st, key, _, rc := sessionFor(env, name)
 	if st == nil {
 		return rc
 	}
@@ -146,7 +197,7 @@ func runAsk(env Env, args []string) int {
 	if timeout == 0 {
 		timeout = session.DefaultLockTimeout
 	}
-	unlock, err := st.Lock(context.Background(), key, timeout)
+	unlock, err := st.Lock(ctx, key, timeout)
 	if err != nil {
 		errf("cli-agent: %v", err) // ErrBusy: "conversation busy in another shell"
 		return exitBackendErr
@@ -156,19 +207,21 @@ func runAsk(env Env, args []string) int {
 	prompt := o.msg
 	if cfg.Context.Enabled {
 		sources := []termctx.Source{
-			termctx.TmuxSource{Getenv: env.Getenv},
+			termctx.TmuxSource{Getenv: env.Getenv, Message: o.msg},
 			termctx.LastCommandSource{Cmd: o.lastCmd, Exit: o.lastExit, Has: o.hasLastCmd},
 		}
-		c := termctx.Build(context.Background(), sources, termctx.Options{
+		cctx, cancel := context.WithTimeout(ctx, contextTimeout)
+		c := termctx.Build(cctx, sources, termctx.Options{
 			Enabled: true, MaxLines: cfg.Context.MaxLines, MaxBytes: cfg.Context.MaxBytes,
 		})
+		cancel()
 		prompt = termctx.Wrap(c, prompt)
 	}
 
 	sigs := env.Signals
 	if sigs == nil {
 		ch := make(chan os.Signal, 2)
-		signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(ch, askSignals...)
 		defer signal.Stop(ch)
 		sigs = ch
 	}
@@ -199,6 +252,8 @@ func runAsk(env Env, args []string) int {
 
 	req := backend.Request{Prompt: prompt, Mode: mode}
 	if hasStored {
+		// TODO(M3): honour ModeChangeOnResume (start a new session when the
+		// backend cannot change mode on resume and the mode differs).
 		req.SessionID, req.Resume = stored, true
 	}
 	for attempt := 0; ; attempt++ {
@@ -221,25 +276,25 @@ func runAsk(env Env, args []string) int {
 		argv := append([]string{bin}, inv.Argv[1:]...)
 		res := runTurn(be, argv, inv.Stdin, r, sigs, req.Resume)
 
-		// Remember the id whenever one is known and the turn is not a failure,
-		// or the user interrupted (a follow-up can then resume).
-		// A Preset backend uses the id we sent; otherwise the stream reports it.
-		known := res.sessionID
-		if be.SessionStyle() == backend.Preset {
-			known = req.SessionID
-		}
+		// Which id to remember: the one the stream reported (the backend's own
+		// truth). Only a successful turn may fall back to the id we preset;
+		// after Ctrl+C nothing is stored unless the stream reported one.
+		id := res.sessionID
 		switch {
 		case res.startErr != nil:
 			errf("cli-agent: %v", res.startErr)
 			return exitBackendErr
 		case res.interrupted:
-			if known != "" && !req.Resume {
-				_ = st.Put(key, known)
+			if id != "" && (!req.Resume || id != stored) {
+				_ = st.Put(key, id)
 			}
 			return exitInterrupted
 		case res.term == termDone && res.exit == 0:
-			if known != "" && (!req.Resume || known != stored) {
-				if err := st.Put(key, known); err != nil {
+			if id == "" && !req.Resume && be.SessionStyle() == backend.Preset {
+				id = req.SessionID
+			}
+			if id != "" && (!req.Resume || id != stored) {
+				if err := st.Put(key, id); err != nil {
 					errf("cli-agent: %v", err)
 				}
 			}
@@ -288,27 +343,39 @@ type turnResult struct {
 // runTurn starts the backend, renders its events and waits for it to end.
 // An unknown-session Error on a resumed turn is not rendered (the caller
 // retries). Interrupt requests on sigs are forwarded to the child's process
-// group, escalating to SIGKILL after killGrace; the output is still drained.
+// group, escalating to SIGKILL after killGrace (or at once on a second
+// request); the output is still drained.
+//
+// Stdout goes through an io.Pipe that is closed as soon as Wait returns, and
+// cmd.WaitDelay bounds how long a grandchild that inherited our pipes can
+// keep us waiting. Once the child has been waited for, its whole process
+// group is killed so no stray grandchild outlives the turn.
 func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer, sigs <-chan os.Signal, resumed bool) turnResult {
 	var res turnResult
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var tail tailBuffer
 	cmd.Stderr = &tail
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		res.startErr = err
-		return res
-	}
+	pr, pw := io.Pipe()
+	cmd.Stdout = pw
+	cmd.WaitDelay = waitDelay
 	if err := proc.Start(cmd); err != nil {
+		pw.Close()
 		res.startErr = err
 		return res
 	}
+	waitc := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = proc.Kill(cmd.Process) // leftovers of the child's process group
+		pw.Close()
+		waitc <- err
+	}()
 
 	events := make(chan event.Event, 16)
 	go func() {
-		_ = be.Parse(stdout, events)
-		_, _ = io.Copy(io.Discard, stdout)
+		_ = be.Parse(pr, events)
+		_, _ = io.Copy(io.Discard, pr)
 		close(events)
 	}()
 
@@ -352,10 +419,10 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 			r.Handle(e)
 		}
 	}
-	waitErr := cmd.Wait()
+	waitErr := <-waitc
 	var ee *exec.ExitError
 	switch {
-	case waitErr == nil:
+	case waitErr == nil, errors.Is(waitErr, exec.ErrWaitDelay): // exited 0, pipes abandoned
 	case errors.As(waitErr, &ee):
 		res.exit = ee.ExitCode()
 		if res.exit < 0 { // killed by a signal

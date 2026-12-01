@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -65,6 +67,25 @@ func fakeBackend() {
 			os.Exit(99)
 		}
 		os.Stdout.Write(b)
+	}
+	if pf := os.Getenv("FAKE_PID"); pf != "" {
+		os.WriteFile(pf, []byte(strconv.Itoa(os.Getpid())), 0o644)
+	}
+	if os.Getenv("FAKE_IGNORE_INT") != "" {
+		signal.Ignore(syscall.SIGINT)
+	}
+	if pf := os.Getenv("FAKE_BG_SLEEPER"); pf != "" {
+		// a grandchild that keeps our stdout and stderr open after we exit
+		bg := exec.Command("/bin/sleep", "30")
+		bg.Stdout, bg.Stderr = os.Stdout, os.Stderr
+		if err := bg.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(98)
+		}
+		os.WriteFile(pf, []byte(strconv.Itoa(bg.Process.Pid)), 0o644)
+	}
+	if rf := os.Getenv("FAKE_READY"); rf != "" {
+		os.WriteFile(rf, []byte("1"), 0o644)
 	}
 	if d := os.Getenv("FAKE_SLEEP"); d != "" {
 		dur, _ := time.ParseDuration(d)
@@ -171,8 +192,9 @@ func TestAskPresetsIDThenResumes(t *testing.T) {
 			t.Fatalf("prompt leaked into argv: %v", c[0].Argv)
 		}
 	}
-	if got, ok, _ := a.store().Get(a.key()); !ok || got != id {
-		t.Fatalf("stored %q ok=%v want %q", got, ok, id)
+	// the stream reports its own id (text.jsonl init); that one is stored
+	if got, ok, _ := a.store().Get(a.key()); !ok || got != reportedID {
+		t.Fatalf("stored %q ok=%v want reported %q", got, ok, reportedID)
 	}
 	if a.out.Len() == 0 {
 		t.Fatal("nothing rendered")
@@ -181,8 +203,24 @@ func TestAskPresetsIDThenResumes(t *testing.T) {
 		t.Fatalf("rc=%d err=%s", rc, a.err.String())
 	}
 	c = a.calls(t)
-	if len(c) != 2 || argAfter(c[1].Argv, "--resume") != id {
-		t.Fatalf("second call should resume %s: %v", id, c)
+	if len(c) != 2 || argAfter(c[1].Argv, "--resume") != reportedID {
+		t.Fatalf("second call should resume %s: %v", reportedID, c)
+	}
+}
+
+const reportedID = "8cacf842-1565-4067-b0bb-e76415f96dc4" // session_id in testdata/text.jsonl
+
+func TestAskFallsBackToPresetIDWhenStreamReportsNone(t *testing.T) {
+	a := newAskEnv(t)
+	fx := filepath.Join(t.TempDir(), "noinit.jsonl")
+	os.WriteFile(fx, []byte(`{"type":"result","subtype":"success","is_error":false,"result":"ok"}`+"\n"), 0o644)
+	t.Setenv("FAKE_FIXTURES", fx)
+	if rc := a.run("ask", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	id := argAfter(a.calls(t)[0].Argv, "--session-id")
+	if got, ok, _ := a.store().Get(a.key()); !ok || got != id {
+		t.Fatalf("stored %q ok=%v want preset %q", got, ok, id)
 	}
 }
 
@@ -221,7 +259,7 @@ func TestAskUnknownSessionRetriesOnce(t *testing.T) {
 		t.Fatalf("unknown-session error rendered: %q", all)
 	}
 	got, _, _ := a.store().Get(a.key())
-	if got != argAfter(c[1].Argv, "--session-id") {
+	if got != reportedID { // the new session's id as the stream reported it
 		t.Fatalf("stored %q", got)
 	}
 }
@@ -362,31 +400,162 @@ func TestAskCrashWithoutResult(t *testing.T) {
 	}
 }
 
-func TestAskCtrlC(t *testing.T) {
+// --- message on stdin, last command via env (keeps them out of argv / ps)
+
+func TestAskStdinMessage(t *testing.T) {
 	a := newAskEnv(t)
-	t.Setenv("FAKE_FIXTURES", "-")
-	t.Setenv("FAKE_SLEEP", "30s")
-	go func() {
-		// wait until the child has started (it logs its argv first)
-		for i := 0; i < 500; i++ {
-			if b, _ := os.ReadFile(a.log); len(b) > 0 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(50 * time.Millisecond)
-		a.sigs <- syscall.SIGINT
-	}()
-	start := time.Now()
-	rc := a.run("ask", "--", "hi")
-	if rc != 130 {
+	a.env.Stdin = strings.NewReader("line one\nline two\n\n")
+	if rc := a.run("ask", "--stdin", "--mode", "manual"); rc != 0 {
 		t.Fatalf("rc=%d err=%q", rc, a.err.String())
 	}
-	if time.Since(start) > 10*time.Second {
-		t.Fatal("child not killed")
+	c := a.calls(t)[0]
+	if !strings.Contains(c.Stdin, "line one\nline two\n") || strings.HasSuffix(c.Stdin, "\n\n\n") {
+		t.Fatalf("stdin=%q", c.Stdin)
 	}
-	id := argAfter(a.calls(t)[0].Argv, "--session-id")
-	if got, ok, _ := a.store().Get(a.key()); !ok || got != id {
-		t.Fatalf("stored %q ok=%v want %q", got, ok, id)
+}
+
+func TestAskStdinTrimsOneTrailingNewline(t *testing.T) {
+	a := newAskEnv(t)
+	a.env.Stdin = strings.NewReader("hi there\r\n")
+	os.WriteFile(a.cfg, []byte("[context]\nenabled = false\n"), 0o644)
+	if rc := a.run("ask", "--stdin"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if got := a.calls(t)[0].Stdin; got != "hi there" {
+		t.Fatalf("stdin=%q", got)
+	}
+}
+
+func TestAskStdinAndPositionalIsUsageError(t *testing.T) {
+	a := newAskEnv(t)
+	a.env.Stdin = strings.NewReader("x\n")
+	if rc := a.run("ask", "--stdin", "--", "also this"); rc != 2 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if len(a.calls(t)) != 0 {
+		t.Fatal("backend was run")
+	}
+}
+
+func TestAskStdinEmptyIsUsageError(t *testing.T) {
+	a := newAskEnv(t)
+	a.env.Stdin = strings.NewReader("\n")
+	if rc := a.run("ask", "--stdin"); rc != 2 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+}
+
+func (a *askEnv) setEnv(kv map[string]string) {
+	base := a.env.Getenv
+	a.env.Getenv = func(k string) string {
+		if v, ok := kv[k]; ok {
+			return v
+		}
+		return base(k)
+	}
+}
+
+func TestAskLastCmdFromEnv(t *testing.T) {
+	a := newAskEnv(t)
+	a.setEnv(map[string]string{"CLI_AGENT_LAST_CMD": "ls /nope", "CLI_AGENT_LAST_EXIT": "2"})
+	if rc := a.run("ask", "--", "why?"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if in := a.calls(t)[0].Stdin; !strings.Contains(in, "$ ls /nope  (exit 2)") {
+		t.Fatalf("stdin=%q", in)
+	}
+}
+
+func TestAskFlagsBeatEnv(t *testing.T) {
+	a := newAskEnv(t)
+	a.setEnv(map[string]string{"CLI_AGENT_LAST_CMD": "from env", "CLI_AGENT_LAST_EXIT": "9"})
+	if rc := a.run("ask", "--last-cmd", "from flag", "--last-exit", "3", "--", "why?"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if in := a.calls(t)[0].Stdin; !strings.Contains(in, "$ from flag  (exit 3)") || strings.Contains(in, "from env") {
+		t.Fatalf("stdin=%q", in)
+	}
+}
+
+func TestAskBadEnvExitIsUsageError(t *testing.T) {
+	a := newAskEnv(t)
+	a.setEnv(map[string]string{"CLI_AGENT_LAST_CMD": "x", "CLI_AGENT_LAST_EXIT": "abc"})
+	if rc := a.run("ask", "--", "hi"); rc != 2 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+}
+
+func TestAskUsageMentionsStdinAndEnv(t *testing.T) {
+	a := newAskEnv(t)
+	a.run("ask")
+	for _, w := range []string{"--stdin", "CLI_AGENT_LAST_CMD", "CLI_AGENT_LAST_EXIT"} {
+		if !strings.Contains(a.err.String(), w) {
+			t.Errorf("usage lacks %s: %q", w, a.err.String())
+		}
+	}
+}
+
+// --- tmux context
+
+func (a *askEnv) fakeTmux(t *testing.T, script string) {
+	t.Helper()
+	bin := filepath.Dir(mustLook(t, "claude"))
+	os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\n"+script+"\n"), 0o755)
+}
+
+func mustLook(t *testing.T, name string) string {
+	p, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestAskTmuxContextTimesOut(t *testing.T) {
+	a := newAskEnv(t)
+	a.fakeTmux(t, "exec /bin/sleep 10")
+	a.setEnv(map[string]string{"TMUX": "x"})
+	start := time.Now()
+	if rc := a.run("ask", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if d := time.Since(start); d > 4*time.Second {
+		t.Fatalf("took %v; tmux capture should be limited to 1s", d)
+	}
+}
+
+func TestAskTmuxContextDropsTypedLineAndUsesPane(t *testing.T) {
+	a := newAskEnv(t)
+	argLog := filepath.Join(t.TempDir(), "tmuxargs")
+	a.fakeTmux(t, `echo "$@" > `+argLog+`; printf 'earlier output\n$ ai what now\n'`)
+	a.setEnv(map[string]string{"TMUX": "x", "TMUX_PANE": "%4"})
+	if rc := a.run("ask", "--", "what now"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	in := a.calls(t)[0].Stdin
+	if !strings.Contains(in, "earlier output") || strings.Count(in, "what now") != 1 {
+		t.Fatalf("stdin=%q", in)
+	}
+	if b, _ := os.ReadFile(argLog); !strings.Contains(string(b), "-t %4") {
+		t.Fatalf("tmux args=%q", b)
+	}
+}
+
+// --- backends with a broken config
+
+func TestBackendsListsDespiteBrokenConfig(t *testing.T) {
+	s := newSessEnv(t)
+	cfg := filepath.Join(s.home, "bad.toml")
+	os.WriteFile(cfg, []byte("this is = = not toml\n"), 0o644)
+	base := s.env.Getenv
+	s.env.Getenv = func(k string) string {
+		if k == "CLI_AGENT_CONFIG" {
+			return cfg
+		}
+		return base(k)
+	}
+	rc := s.run("backends")
+	if rc != 0 || !strings.Contains(s.out.String(), "claude") || !strings.Contains(s.err.String(), "bad.toml") {
+		t.Fatalf("rc=%d out=%q err=%q", rc, s.out.String(), s.err.String())
 	}
 }

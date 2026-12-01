@@ -16,6 +16,7 @@ func Start(cmd *exec.Cmd) error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
+	platformAttrs(cmd.SysProcAttr)
 	return cmd.Start()
 }
 

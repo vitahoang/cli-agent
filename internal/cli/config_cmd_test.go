@@ -83,6 +83,15 @@ func TestConfigSetBadValueExits2(t *testing.T) {
 	}
 }
 
+func TestConfigSetZeroContextLimitExits2(t *testing.T) {
+	c := newCfgEnv(t, "", nil)
+	for _, k := range []string{"context.max_lines", "context.max_bytes"} {
+		if code := c.run("set", k, "0"); code != 2 || !strings.Contains(c.err.String(), "at least 1") {
+			t.Fatalf("%s: code=%d err=%q", k, code, c.err.String())
+		}
+	}
+}
+
 func TestConfigUsageErrorsExit2(t *testing.T) {
 	c := newCfgEnv(t, "", nil)
 	for _, a := range [][]string{{}, {"bogus"}, {"get"}, {"set", "k"}, {"get", "a", "b"}, {"path", "x"}} {
