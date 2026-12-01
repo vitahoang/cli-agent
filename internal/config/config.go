@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -39,25 +40,61 @@ func Defaults() Config {
 	}
 }
 
-// keyTypes lists the keys whose value type is not string.
-var keyTypes = map[string]string{
-	"allow_dangerous_modes": "bool",
-	"context.enabled":       "bool",
-	"context.max_lines":     "int",
-	"context.max_bytes":     "int",
+// Path returns the config file path: $CLI_AGENT_CONFIG, else
+// $XDG_CONFIG_HOME/cli-agent/config.toml, else ~/.config/cli-agent/config.toml
+// (Linux and macOS); on Windows %APPDATA%\cli-agent\config.toml. The
+// environment is read only through getenv.
+func Path(getenv func(string) string) (string, error) {
+	return pathFor(runtime.GOOS, getenv)
 }
 
-// Path returns the config file path: $CLI_AGENT_CONFIG, else
-// os.UserConfigDir()/cli-agent/config.toml.
-func Path(getenv func(string) string) (string, error) {
+func pathFor(goos string, getenv func(string) string) (string, error) {
 	if p := getenv("CLI_AGENT_CONFIG"); p != "" {
 		return p, nil
 	}
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
+	if goos == "windows" {
+		appdata := getenv("APPDATA")
+		if appdata == "" {
+			return "", errors.New("cannot locate config: %APPDATA% is not set (set CLI_AGENT_CONFIG)")
+		}
+		return filepath.Join(appdata, "cli-agent", "config.toml"), nil
 	}
-	return filepath.Join(dir, "cli-agent", "config.toml"), nil
+	if x := getenv("XDG_CONFIG_HOME"); x != "" {
+		return filepath.Join(x, "cli-agent", "config.toml"), nil
+	}
+	home := getenv("HOME")
+	if home == "" {
+		return "", errors.New("cannot locate config: neither XDG_CONFIG_HOME nor HOME is set (set CLI_AGENT_CONFIG)")
+	}
+	return filepath.Join(home, ".config", "cli-agent", "config.toml"), nil
+}
+
+// defaultsMap is Defaults() as a generic map, the single source of truth for
+// Get and for the types of known keys.
+func defaultsMap() map[string]any {
+	var b bytes.Buffer
+	if err := toml.NewEncoder(&b).Encode(Defaults()); err != nil {
+		panic(err) // Defaults() is a fixed, encodable value
+	}
+	m := map[string]any{}
+	if _, err := toml.Decode(b.String(), &m); err != nil {
+		panic(err)
+	}
+	return m
+}
+
+// merge overlays over onto base (tables recursively) and returns base.
+func merge(base, over map[string]any) map[string]any {
+	for k, v := range over {
+		if ot, ok := v.(map[string]any); ok {
+			if bt, ok := base[k].(map[string]any); ok {
+				base[k] = merge(bt, ot)
+				continue
+			}
+		}
+		base[k] = v
+	}
+	return base
 }
 
 // readMap reads the file as a generic map; a missing file yields an empty map.
@@ -107,7 +144,7 @@ func splitKey(key string) ([]string, error) {
 	parts := strings.Split(key, ".")
 	for _, p := range parts {
 		if p == "" {
-			return nil, fmt.Errorf("invalid key %q", key)
+			return nil, &ValueError{fmt.Sprintf("invalid key %q", key)}
 		}
 	}
 	return parts, nil
@@ -137,13 +174,20 @@ func format(v any) (string, error) {
 			return "", err
 		}
 		return strings.TrimRight(b.String(), "\n"), nil
+	case []any, []map[string]any:
+		// Encode under a throwaway key to get TOML syntax, then strip the key.
+		var b bytes.Buffer
+		if err := toml.NewEncoder(&b).Encode(map[string]any{"v": t}); err != nil {
+			return "", err
+		}
+		return strings.TrimPrefix(strings.TrimRight(b.String(), "\n"), "v = "), nil
 	default:
 		return fmt.Sprint(t), nil
 	}
 }
 
-// Get returns the value for a dotted key, from the file or else the defaults.
-// ok is false when neither has it.
+// Get returns the value for a dotted key, from the file merged over the
+// defaults. ok is false when neither has it.
 func Get(path, key string) (value string, ok bool, err error) {
 	parts, err := splitKey(key)
 	if err != nil {
@@ -153,19 +197,9 @@ func Get(path, key string) (value string, ok bool, err error) {
 	if err != nil {
 		return "", false, err
 	}
-	v, found := lookup(m, parts)
+	v, found := lookup(merge(defaultsMap(), m), parts)
 	if !found {
-		d := Defaults()
-		dm := map[string]any{
-			"default_backend":       d.DefaultBackend,
-			"allow_dangerous_modes": d.AllowDangerousModes,
-			"context": map[string]any{
-				"enabled": d.Context.Enabled, "max_lines": d.Context.MaxLines, "max_bytes": d.Context.MaxBytes,
-			},
-		}
-		if v, found = lookup(dm, parts); !found {
-			return "", false, nil
-		}
+		return "", false, nil
 	}
 	s, err := format(v)
 	return s, err == nil, err
@@ -182,18 +216,31 @@ func IsValueError(err error) bool {
 	return errors.As(err, &ve)
 }
 
-func typed(key, value string) (any, error) {
-	switch keyTypes[key] {
-	case "bool":
-		b, err := strconv.ParseBool(value)
-		if err != nil {
-			return nil, &ValueError{fmt.Sprintf("%s must be true or false, got %q", key, value)}
+// typed converts value to the type of the key: taken from the defaults, else
+// from the existing value in the file, else string.
+func typed(key string, parts []string, value string, file map[string]any) (any, error) {
+	ref, ok := lookup(defaultsMap(), parts)
+	if !ok {
+		ref, _ = lookup(file, parts)
+	}
+	switch ref.(type) {
+	case map[string]any:
+		return nil, &ValueError{fmt.Sprintf("%s is a table; set one of its keys (e.g. %s.<name>)", key, key)}
+	case bool:
+		switch value {
+		case "true":
+			return true, nil
+		case "false":
+			return false, nil
 		}
-		return b, nil
-	case "int":
+		return nil, &ValueError{fmt.Sprintf("%s must be true or false, got %q", key, value)}
+	case int64:
 		n, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			return nil, &ValueError{fmt.Sprintf("%s must be an integer, got %q", key, value)}
+		}
+		if n < 0 && (key == "context.max_lines" || key == "context.max_bytes") {
+			return nil, &ValueError{fmt.Sprintf("%s must not be negative, got %q", key, value)}
 		}
 		return n, nil
 	}
@@ -201,17 +248,18 @@ func typed(key, value string) (any, error) {
 }
 
 // Set writes value at the dotted key, preserving every other key. Comments and
-// formatting are not preserved (the file is rewritten from a generic map).
+// formatting are not preserved (the file is rewritten from a generic map). It
+// never writes a file that Load would reject.
 func Set(path, key, value string) error {
 	parts, err := splitKey(key)
 	if err != nil {
 		return err
 	}
-	v, err := typed(key, value)
+	m, err := readMap(path)
 	if err != nil {
 		return err
 	}
-	m, err := readMap(path)
+	v, err := typed(key, parts, value, m)
 	if err != nil {
 		return err
 	}
@@ -226,7 +274,7 @@ func Set(path, key, value string) error {
 		}
 		t, ok := next.(map[string]any)
 		if !ok {
-			return fmt.Errorf("cannot set %s: %q is not a table", key, p)
+			return &ValueError{fmt.Sprintf("cannot set %s: %q is not a table", key, p)}
 		}
 		cur = t
 	}
@@ -234,6 +282,26 @@ func Set(path, key, value string) error {
 
 	var b bytes.Buffer
 	if err := toml.NewEncoder(&b).Encode(m); err != nil {
+		return err
+	}
+	probe := Defaults()
+	if _, err := toml.Decode(b.String(), &probe); err != nil {
+		return &ValueError{fmt.Sprintf("cannot set %s to %q: result would be an invalid config (%v)", key, value, err)}
+	}
+	return writeAtomic(path, b.Bytes())
+}
+
+// writeAtomic replaces the file through a temp file in the same directory. A
+// symlinked path is resolved so the link survives; an existing file's mode is
+// kept (new files get 0600).
+func writeAtomic(path string, data []byte) error {
+	mode := os.FileMode(0o600)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+		if fi, err := os.Stat(path); err == nil {
+			mode = fi.Mode().Perm()
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -244,11 +312,15 @@ func Set(path, key, value string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(b.Bytes()); err != nil {
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		return err
 	}

@@ -14,9 +14,12 @@ type Env struct {
 	Stdout io.Writer
 	Stderr io.Writer
 	Getenv func(string) string
-	// Exec runs an external program attached to the terminal (used by `config edit`).
+	// RunInteractive runs an interactive program (an editor) attached to the
+	// terminal. Not for non-interactive subprocesses.
 	// Nil means the default implementation.
-	Exec func(name string, args ...string) error
+	RunInteractive func(name string, args ...string) error
+	// Stdin is the terminal input handed to interactive programs. Nil means os.Stdin.
+	Stdin io.Reader
 	// Getwd returns the working directory. Nil means os.Getwd.
 	Getwd func() (string, error)
 }
@@ -53,6 +56,11 @@ func (r *Root) Run(args []string, env Env) int {
 		r.usage(env.Stderr)
 		return 2
 	}
+	switch args[0] {
+	case "-h", "--help", "help":
+		r.usage(env.Stdout)
+		return 0
+	}
 	c, ok := r.cmds[args[0]]
 	if !ok {
 		fmt.Fprintf(env.Stderr, "cli-agent: unknown command %q\n", args[0])
@@ -76,6 +84,10 @@ func (r *Root) usage(w io.Writer) {
 }
 
 func (r *Root) runVersion(env Env, args []string) int {
+	if len(args) != 0 {
+		fmt.Fprintln(env.Stderr, "Usage: cli-agent version")
+		return 2
+	}
 	fmt.Fprintf(env.Stdout, "cli-agent %s\n", r.version)
 	return 0
 }

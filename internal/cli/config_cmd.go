@@ -5,39 +5,48 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/cli-agent/cli-agent/internal/config"
 )
 
-const configUsage = "Usage: cli-agent config get K | set K V | path | edit"
+const configUsage = "Usage: cli-agent config get K | set K V | path | edit\n" +
+	"  set rewrites the file; comments are not preserved"
 
 // runConfig exit codes: 0 ok, 1 runtime failure (I/O, malformed file),
-// 2 usage error, bad value or missing key.
+// 2 usage error, bad key, bad value or missing key.
 func runConfig(env Env, args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(env.Stderr, configUsage)
 		return 2
+	}
+	rest := args[1:]
+	want := map[string]int{"path": 0, "get": 1, "set": 2, "edit": 0}
+	n, known := want[args[0]]
+	if !known {
+		fmt.Fprintf(env.Stderr, "cli-agent: unknown config subcommand %q\n%s\n", args[0], configUsage)
+		return 2
+	}
+	if len(rest) != n {
+		return configUsageErr(env)
 	}
 	path, err := config.Path(env.Getenv)
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return 1
 	}
-	rest := args[1:]
 	switch args[0] {
 	case "path":
-		if len(rest) != 0 {
-			return configUsageErr(env)
-		}
 		fmt.Fprintln(env.Stdout, path)
 		return 0
 	case "get":
-		if len(rest) != 1 {
-			return configUsageErr(env)
-		}
 		v, ok, err := config.Get(path, rest[0])
 		if err != nil {
 			fmt.Fprintln(env.Stderr, "cli-agent:", err)
+			if config.IsValueError(err) {
+				return 2
+			}
 			return 1
 		}
 		if !ok {
@@ -47,9 +56,6 @@ func runConfig(env Env, args []string) int {
 		fmt.Fprintln(env.Stdout, v)
 		return 0
 	case "set":
-		if len(rest) != 2 {
-			return configUsageErr(env)
-		}
 		if err := config.Set(path, rest[0], rest[1]); err != nil {
 			fmt.Fprintln(env.Stderr, "cli-agent:", err)
 			if config.IsValueError(err) {
@@ -58,14 +64,8 @@ func runConfig(env Env, args []string) int {
 			return 1
 		}
 		return 0
-	case "edit":
-		if len(rest) != 0 {
-			return configUsageErr(env)
-		}
-		return configEdit(env, path)
 	}
-	fmt.Fprintf(env.Stderr, "cli-agent: unknown config subcommand %q\n%s\n", args[0], configUsage)
-	return 2
+	return configEdit(env, path)
 }
 
 func configUsageErr(env Env) int {
@@ -73,27 +73,45 @@ func configUsageErr(env Env) int {
 	return 2
 }
 
-func configEdit(env Env, path string) int {
-	editor := env.Getenv("EDITOR")
-	if editor == "" {
-		editor = env.Getenv("VISUAL")
+// editorCommand builds the program and argv that open path in editor, which
+// may carry arguments ("code -w"). On unix the shell does the splitting (as
+// git does); on Windows the editor string is split on whitespace.
+func editorCommand(goos, editor, path string) (string, []string) {
+	if goos == "windows" {
+		f := strings.Fields(editor)
+		return f[0], append(f[1:], path)
 	}
+	return "sh", []string{"-c", editor + ` "$1"`, "sh", path}
+}
+
+func configEdit(env Env, path string) int {
+	editor := env.Getenv("VISUAL")
 	if editor == "" {
+		editor = env.Getenv("EDITOR")
+	}
+	if strings.TrimSpace(editor) == "" {
 		editor = "vi"
+		if runtime.GOOS == "windows" {
+			editor = "notepad"
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return 1
 	}
-	run := env.Exec
+	run := env.RunInteractive
 	if run == nil {
 		run = func(name string, args ...string) error {
 			c := exec.Command(name, args...)
-			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+			c.Stdin, c.Stdout, c.Stderr = env.Stdin, env.Stdout, env.Stderr
+			if c.Stdin == nil {
+				c.Stdin = os.Stdin
+			}
 			return c.Run()
 		}
 	}
-	if err := run(editor, path); err != nil {
+	name, args := editorCommand(runtime.GOOS, editor, path)
+	if err := run(name, args...); err != nil {
 		fmt.Fprintf(env.Stderr, "cli-agent: editor %q failed: %v\n", editor, err)
 		return 1
 	}

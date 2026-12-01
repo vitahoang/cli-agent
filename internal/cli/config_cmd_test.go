@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -30,7 +31,7 @@ func newCfgEnv(t *testing.T, body string, extra map[string]string) *cfgEnv {
 			}
 			return extra[k]
 		},
-		Exec: func(name string, args ...string) error { c.ran = append([]string{name}, args...); return nil },
+		RunInteractive: func(name string, args ...string) error { c.ran = append([]string{name}, args...); return nil },
 	}
 	return c
 }
@@ -98,17 +99,99 @@ func TestConfigMalformedFileExit1NamesFile(t *testing.T) {
 	}
 }
 
-func TestConfigEditRunsEditor(t *testing.T) {
+func skipWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix editor invocation")
+	}
+}
+
+func TestConfigEditRunsEditorViaShell(t *testing.T) {
+	skipWindows(t)
 	c := newCfgEnv(t, "", map[string]string{"EDITOR": "myed"})
-	if code := c.run("edit"); code != 0 || len(c.ran) != 2 || c.ran[0] != "myed" || c.ran[1] != c.path {
-		t.Fatalf("code=%d ran=%v", code, c.ran)
+	want := []string{"sh", "-c", `myed "$1"`, "sh", c.path}
+	if code := c.run("edit"); code != 0 || strings.Join(c.ran, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("code=%d ran=%q", code, c.ran)
+	}
+}
+
+func TestConfigEditEditorWithArgs(t *testing.T) {
+	skipWindows(t)
+	c := newCfgEnv(t, "", map[string]string{"EDITOR": "code -w"})
+	c.run("edit")
+	want := []string{"sh", "-c", `code -w "$1"`, "sh", c.path}
+	if strings.Join(c.ran, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("ran=%q", c.ran)
+	}
+}
+
+func TestConfigEditPrefersVisualOverEditor(t *testing.T) {
+	skipWindows(t)
+	c := newCfgEnv(t, "", map[string]string{"EDITOR": "ed1", "VISUAL": "vis"})
+	c.run("edit")
+	if len(c.ran) < 3 || c.ran[2] != `vis "$1"` {
+		t.Fatalf("ran=%q", c.ran)
 	}
 }
 
 func TestConfigEditWithoutEditorFallsBackToVi(t *testing.T) {
+	skipWindows(t)
 	c := newCfgEnv(t, "", nil)
 	c.run("edit")
-	if len(c.ran) == 0 || c.ran[0] != "vi" {
-		t.Fatalf("ran=%v", c.ran)
+	if len(c.ran) < 3 || c.ran[2] != `vi "$1"` {
+		t.Fatalf("ran=%q", c.ran)
+	}
+}
+
+func TestEditorCommandWindowsSplitsFields(t *testing.T) {
+	name, args := editorCommand("windows", "code  -w", `C:\c.toml`)
+	if name != "code" || strings.Join(args, "|") != `-w|C:\c.toml` {
+		t.Fatalf("%q %q", name, args)
+	}
+	if n, a := editorCommand("windows", "notepad", "p"); n != "notepad" || len(a) != 1 {
+		t.Fatalf("%q %q", n, a)
+	}
+}
+
+func TestDefaultEditorRunnerUsesEnvStdin(t *testing.T) {
+	skipWindows(t)
+	c := newCfgEnv(t, "", map[string]string{"EDITOR": "cat #"})
+	c.env.RunInteractive = nil
+	c.env.Stdin = strings.NewReader("from-stdin")
+	if code := c.run("edit"); code != 0 || c.out.String() != "from-stdin" {
+		t.Fatalf("code=%d out=%q err=%q", code, c.out.String(), c.err.String())
+	}
+}
+
+func TestConfigBogusSubcommandExits2WithoutResolvablePath(t *testing.T) {
+	var out, errb bytes.Buffer
+	env := Env{Stdout: &out, Stderr: &errb, Getenv: func(string) string { return "" }}
+	for _, a := range [][]string{{"bogus"}, {"get"}, {"get", "a", "b"}} {
+		if code := NewRoot("dev").Run(append([]string{"config"}, a...), env); code != 2 {
+			t.Errorf("%v: code=%d", a, code)
+		}
+	}
+}
+
+func TestConfigMalformedKeyExits2(t *testing.T) {
+	c := newCfgEnv(t, "", nil)
+	for _, a := range [][]string{{"get", "a..b"}, {"set", ".x", "1"}, {"set", "default_backend.x", "1"}, {"set", "context", "foo"}} {
+		if code := c.run(a...); code != 2 {
+			t.Errorf("%v: code=%d err=%q", a, code, c.err.String())
+		}
+	}
+}
+
+func TestConfigGetDefaultModeExits0(t *testing.T) {
+	c := newCfgEnv(t, "", nil)
+	if code := c.run("get", "default_mode"); code != 0 {
+		t.Fatalf("code=%d err=%q", code, c.err.String())
+	}
+}
+
+func TestConfigSetUsageNotesRewrite(t *testing.T) {
+	c := newCfgEnv(t, "", nil)
+	c.run("set")
+	if !strings.Contains(c.err.String(), "rewrites the file; comments are not preserved") {
+		t.Fatalf("%q", c.err.String())
 	}
 }

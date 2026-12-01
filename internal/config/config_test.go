@@ -33,11 +33,28 @@ func TestPathHonoursEnv(t *testing.T) {
 	}
 }
 
-func TestPathDefaultsToUserConfigDir(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", "/xdg")
-	p, err := Path(func(string) string { return "" })
-	if err != nil || p != "/xdg/cli-agent/config.toml" {
-		t.Fatalf("p=%q err=%v", p, err)
+func TestPathFor(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	cases := []struct {
+		name, goos string
+		env        map[string]string
+		want       string
+		wantErr    bool
+	}{
+		{"override", "linux", map[string]string{"CLI_AGENT_CONFIG": "/x/c.toml", "HOME": "/h"}, "/x/c.toml", false},
+		{"linux xdg", "linux", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/h"}, "/xdg/cli-agent/config.toml", false},
+		{"linux home", "linux", map[string]string{"HOME": "/h"}, "/h/.config/cli-agent/config.toml", false},
+		{"darwin home uses .config", "darwin", map[string]string{"HOME": "/Users/u"}, "/Users/u/.config/cli-agent/config.toml", false},
+		{"darwin xdg", "darwin", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/Users/u"}, "/xdg/cli-agent/config.toml", false},
+		{"windows appdata", "windows", map[string]string{"APPDATA": `C:\Users\u\AppData\Roaming`}, filepath.Join(`C:\Users\u\AppData\Roaming`, "cli-agent", "config.toml"), false},
+		{"windows no appdata", "windows", map[string]string{}, "", true},
+		{"linux no home", "linux", map[string]string{}, "", true},
+	}
+	for _, c := range cases {
+		got, err := pathFor(c.goos, env(c.env))
+		if (err != nil) != c.wantErr || got != c.want {
+			t.Errorf("%s: got %q err=%v want %q wantErr=%v", c.name, got, err, c.want, c.wantErr)
+		}
 	}
 }
 
@@ -159,5 +176,142 @@ func TestSetOnMalformedFileErrors(t *testing.T) {
 	p := write(t, "= =\n")
 	if err := Set(p, "default_backend", "codex"); err == nil || !strings.Contains(err.Error(), p) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func isValueErr(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !IsValueError(err) {
+		t.Fatalf("want ValueError, got %v", err)
+	}
+}
+
+func TestSetNeverWritesSchemaInvalidFile(t *testing.T) {
+	for _, kv := range [][2]string{{"context", "foo"}, {"default_mode", "x"}} {
+		body := "default_backend = \"codex\"\n"
+		p := write(t, body)
+		isValueErr(t, Set(p, kv[0], kv[1]))
+		if b, _ := os.ReadFile(p); string(b) != body {
+			t.Errorf("%s: file changed: %q", kv[0], b)
+		}
+	}
+}
+
+func TestSetPreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.toml")
+	link := filepath.Join(dir, "link.toml")
+	os.WriteFile(target, []byte("a = 'b'\n"), 0o600)
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := Set(link, "default_backend", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink was replaced")
+	}
+	if b, _ := os.ReadFile(target); !strings.Contains(string(b), "codex") {
+		t.Fatalf("target not updated: %s", b)
+	}
+}
+
+func TestSetPreservesModeAndNewFileIs0600(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old.toml")
+	os.WriteFile(old, []byte("a = 'b'\n"), 0o600)
+	if err := Set(old, "default_backend", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(old); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	nw := filepath.Join(dir, "new", "c.toml")
+	if err := Set(nw, "default_backend", "codex"); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(nw); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("new mode %v", fi.Mode().Perm())
+	}
+	// a 0644 file stays 0644
+	o2 := write(t, "a = 'b'\n")
+	Set(o2, "default_backend", "codex")
+	if fi, _ := os.Stat(o2); fi.Mode().Perm() != 0o644 {
+		t.Fatalf("0644 became %v", fi.Mode().Perm())
+	}
+}
+
+func TestMalformedKeysAreValueErrors(t *testing.T) {
+	p := write(t, "default_backend='claude'\n")
+	for _, k := range []string{"a..b", ".x", "x.", ""} {
+		_, _, err := Get(p, k)
+		isValueErr(t, err)
+		isValueErr(t, Set(p, k, "v"))
+	}
+	isValueErr(t, Set(p, "default_backend.x", "1"))
+}
+
+func TestGetDefaultModeIsEmptyTable(t *testing.T) {
+	v, ok, err := Get(write(t, ""), "default_mode")
+	if err != nil || !ok || v != "" {
+		t.Fatalf("v=%q ok=%v err=%v", v, ok, err)
+	}
+}
+
+func TestGetContextMergesDefaultsWithPartialTable(t *testing.T) {
+	p := write(t, "[context]\nmax_lines = 10\n")
+	v, ok, err := Get(p, "context.max_bytes")
+	if err != nil || !ok || v != "8192" {
+		t.Fatalf("v=%q ok=%v err=%v", v, ok, err)
+	}
+	v, _, _ = Get(p, "context")
+	for _, w := range []string{"max_lines = 10", "max_bytes = 8192", "enabled = true"} {
+		if !strings.Contains(v, w) {
+			t.Errorf("context missing %q: %s", w, v)
+		}
+	}
+}
+
+func TestGetFormatsArraysTOMLStyle(t *testing.T) {
+	v, ok, err := Get(write(t, "tags = ['a', 'b']\nnums = [1, 2]\n"), "tags")
+	if err != nil || !ok || v != `["a", "b"]` {
+		t.Fatalf("v=%q err=%v", v, err)
+	}
+	if v, _, _ := Get(write(t, "nums = [1, 2]\n"), "nums"); v != "[1, 2]" {
+		t.Fatalf("nums=%q", v)
+	}
+}
+
+func TestSetUnknownKeyKeepsExistingIntAndBoolType(t *testing.T) {
+	p := write(t, "n = 3\nflag = false\n")
+	if err := Set(p, "n", "4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(p, "flag", "true"); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), "n = 4") || !strings.Contains(string(b), "flag = true") {
+		t.Fatalf("%s", b)
+	}
+	isValueErr(t, Set(p, "n", "four"))
+}
+
+func TestBoolParsingStrict(t *testing.T) {
+	p := write(t, "")
+	for _, v := range []string{"1", "t", "T", "TRUE", "True", "yes", ""} {
+		isValueErr(t, Set(p, "allow_dangerous_modes", v))
+	}
+	if err := Set(p, "allow_dangerous_modes", "false"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNegativeContextLimitsRejected(t *testing.T) {
+	p := write(t, "")
+	isValueErr(t, Set(p, "context.max_lines", "-1"))
+	isValueErr(t, Set(p, "context.max_bytes", "-5"))
+	if _, err := os.Stat(p); err == nil {
+		t.Fatal("file written")
 	}
 }

@@ -40,3 +40,19 @@ func TestUsageListsRegisteredCommands(t *testing.T) {
 		t.Fatalf("usage lacks version: %q", errs)
 	}
 }
+
+func TestHelpFlagsPrintUsageToStdoutExit0(t *testing.T) {
+	for _, a := range []string{"-h", "--help", "help"} {
+		code, out, errs := run(t, "dev", a)
+		if code != 0 || !strings.Contains(out, "Usage:") || errs != "" {
+			t.Errorf("%s: code=%d out=%q err=%q", a, code, out, errs)
+		}
+	}
+}
+
+func TestVersionWithExtraArgsExits2(t *testing.T) {
+	code, out, _ := run(t, "dev", "version", "extra")
+	if code != 2 || out != "" {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
