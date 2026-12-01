@@ -120,3 +120,7 @@ func (z *sanitizer) step(r rune, out *strings.Builder) {
 		}
 	}
 }
+
+// Sanitize strips terminal control sequences from s (see sanitizer). Use it
+// for any text not authored by cli-agent itself, such as a child's stderr.
+func Sanitize(s string) string { return clean(s) }

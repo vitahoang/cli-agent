@@ -5,7 +5,9 @@ package cli
 import (
 	"fmt"
 	"io"
+	"os"
 	"sort"
+	"time"
 )
 
 // Env is everything a command may touch outside its arguments, injected so
@@ -22,6 +24,14 @@ type Env struct {
 	Stdin io.Reader
 	// Getwd returns the working directory. Nil means os.Getwd.
 	Getwd func() (string, error)
+	// LookPath finds an executable on PATH. Nil means exec.LookPath.
+	LookPath func(string) (string, error)
+	// LockTimeout is how long ask waits for the conversation lock. Zero means
+	// session.DefaultLockTimeout.
+	LockTimeout time.Duration
+	// Signals delivers interrupt requests (Ctrl+C) to ask. Nil means
+	// SIGINT/SIGTERM from the operating system.
+	Signals <-chan os.Signal
 }
 
 // Command is one subcommand. Run receives the arguments after the name.
@@ -44,6 +54,7 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "config", Summary: "read and write the config (get K | set K V | path | edit)", Run: runConfig})
 	r.Register(Command{Name: "session", Summary: "print this folder's conversation id, if any", Run: runSession})
 	r.Register(Command{Name: "reset", Summary: "forget this folder's conversation", Run: runReset})
+	r.Register(Command{Name: "ask", Summary: "send a message to the AI backend (ask [--backend B] [--mode M] -- MSG)", Run: runAsk})
 	return r
 }
 
