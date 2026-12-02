@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/config"
 	"github.com/vitahoang/cli-agent/internal/event"
 	"github.com/vitahoang/cli-agent/internal/proc"
 	"github.com/vitahoang/cli-agent/internal/render"
@@ -135,32 +136,40 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 	return o, true
 }
 
-func runAsk(env Env, args []string) int {
-	o, ok := parseAsk(env, args)
-	if !ok {
-		return exitUsage
-	}
-	ignoreStopSignals()
-	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
-	ctx := context.Background()
+// askTarget is what ask and warm share: the resolved config, backend, mode
+// and conversation.
+type askTarget struct {
+	cfg  config.Config
+	name string
+	be   backend.Backend
+	mode string
+	bin  string
+	st   *session.Store
+	key  string
+}
 
+// resolveTarget loads the config and resolves backend, mode (checking
+// dangerous ones against the config) and the folder's conversation key. On
+// failure it has printed the error and returns the exit code.
+func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
+	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
 	cfg, err := loadConfigFor(env)
 	if err != nil {
 		errf("cli-agent: %v", err)
-		return exitBackendErr
+		return nil, exitBackendErr
 	}
 
-	name := o.backend
+	name := backendFlag
 	if name == "" {
 		name = cfg.DefaultBackend
 	}
 	be, found := backend.Get(name)
 	if !found {
 		errf("cli-agent: unknown backend %q", name)
-		return exitUsage
+		return nil, exitUsage
 	}
 
-	mode := o.mode
+	mode := modeFlag
 	if mode == "" {
 		mode = cfg.DefaultMode[name]
 	}
@@ -178,23 +187,41 @@ func runAsk(env Env, args []string) int {
 	}
 	if picked == nil {
 		errf("cli-agent: invalid mode %q for %s (modes: %s)", mode, name, strings.Join(names, ", "))
-		return exitUsage
+		return nil, exitUsage
 	}
 	if picked.Dangerous && !cfg.AllowDangerousModes {
 		errf("cli-agent: mode %q is dangerous; set allow_dangerous_modes = true in the config to use it", mode)
-		return exitUsage
+		return nil, exitUsage
 	}
 
 	bin, ok := findBinary(env, be)
 	if !ok {
 		errf("✗ %s is not installed — %s", name, be.InstallHint())
-		return exitUnavailable
+		return nil, exitUnavailable
 	}
 
 	st, key, _, rc := sessionFor(env, name)
 	if st == nil {
+		return nil, rc
+	}
+	return &askTarget{cfg: cfg, name: name, be: be, mode: mode, bin: bin, st: st, key: key}, 0
+}
+
+func runAsk(env Env, args []string) int {
+	o, ok := parseAsk(env, args)
+	if !ok {
+		return exitUsage
+	}
+	ignoreStopSignals()
+	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
+	ctx := context.Background()
+
+	tg, rc := resolveTarget(env, o.backend, o.mode)
+	if tg == nil {
 		return rc
 	}
+	cfg, name, be, mode, bin, st, key := tg.cfg, tg.name, tg.be, tg.mode, tg.bin, tg.st, tg.key
+	var err error
 	timeout := env.LockTimeout
 	if timeout == 0 {
 		timeout = session.DefaultLockTimeout
@@ -255,17 +282,40 @@ func runAsk(env Env, args []string) int {
 	}
 
 	req := backend.Request{Prompt: prompt, Mode: mode}
+	req.Model, req.NoMCP = modelAndMCP(cfg, name)
+	pendingID := ""
 	if hasStored {
 		// TODO(M3): honour ModeChangeOnResume (start a new session when the
 		// backend cannot change mode on resume and the mode differs).
 		req.SessionID, req.Resume = stored, true
+	} else if be.SessionStyle() == backend.Preset {
+		// an id `warm` preset for this conversation (a new session)
+		pendingID, _, _ = st.Get(pendingKey(key))
 	}
+	// remember stores id as the conversation's and clears any pending id.
+	remember := func(id string) error {
+		err := st.Put(key, id)
+		_ = st.Delete(pendingKey(key))
+		return err
+	}
+
+	if useDaemon(env, be) {
+		wa := &warmAsk{env: env, tg: tg, req: req, stored: stored, hasStored: hasStored, pendingID: pendingID,
+			r: r, out: out, status: status, color: color, sigs: sigs, note: note, remember: remember}
+		if rc, fallback := wa.run(); !fallback {
+			return rc
+		}
+	}
+
 	for attempt := 0; ; attempt++ {
 		if !req.Resume {
-			id, err := newUUID()
-			if err != nil {
-				errf("cli-agent: %v", err)
-				return exitBackendErr
+			id := pendingID
+			if attempt > 0 || id == "" {
+				var err error
+				if id, err = newUUID(); err != nil {
+					errf("cli-agent: %v", err)
+					return exitBackendErr
+				}
 			}
 			if be.SessionStyle() == backend.Preset {
 				req.SessionID = id
@@ -290,7 +340,7 @@ func runAsk(env Env, args []string) int {
 			return exitBackendErr
 		case res.interrupted:
 			if id != "" && (!req.Resume || id != stored) {
-				_ = st.Put(key, id)
+				_ = remember(id)
 			}
 			return exitInterrupted
 		case res.term == termDone && res.exit == 0:
@@ -298,7 +348,7 @@ func runAsk(env Env, args []string) int {
 				id = req.SessionID
 			}
 			if id != "" && (!req.Resume || id != stored) {
-				if err := st.Put(key, id); err != nil {
+				if err := remember(id); err != nil {
 					errf("cli-agent: %v", err)
 				}
 			}
@@ -306,6 +356,7 @@ func runAsk(env Env, args []string) int {
 		case res.term == termUnknownSession && req.Resume && attempt == 0:
 			note("previous conversation unavailable, starting a new one")
 			_ = st.Delete(key)
+			_ = st.Delete(pendingKey(key))
 			req.Resume, req.SessionID = false, ""
 			continue
 		case res.term == termNotLoggedIn:

@@ -1,0 +1,481 @@
+//go:build !windows
+
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/vitahoang/cli-agent/internal/daemon"
+	"github.com/vitahoang/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/session"
+)
+
+// fixture session id reported by warm_two_turns.jsonl
+const fixSID = "be6e4af9-1eaf-4869-870e-f278f0bcb6fa"
+
+type warmEnv struct {
+	*sessEnv
+	sigs               chan os.Signal
+	sock, cfg          string
+	spawnLog, stdinLog string
+	noDaemon           string
+}
+
+// newWarmEnv sets up a fake warm `claude` on PATH and a private daemon
+// socket; the daemon is auto-spawned from the test binary itself.
+func newWarmEnv(t *testing.T, turns string) *warmEnv {
+	t.Helper()
+	w := &warmEnv{sessEnv: newSessEnv(t)}
+	bin := t.TempDir()
+	if err := os.Symlink(os.Args[0], filepath.Join(bin, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("CLI_AGENT_FAKE_WARM", "1")
+	abs, _ := filepath.Abs(fixDir)
+	t.Setenv("FAKE_FIXDIR", abs)
+	t.Setenv("FAKE_WARM_TURNS", turns)
+	logs := t.TempDir()
+	w.spawnLog, w.stdinLog = filepath.Join(logs, "spawn"), filepath.Join(logs, "stdin")
+	t.Setenv("FAKE_SPAWN_LOG", w.spawnLog)
+	t.Setenv("FAKE_STDIN_LOG", w.stdinLog)
+	rt, err := os.MkdirTemp("", "ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.sock = filepath.Join(rt, "cli-agent", "daemon.sock")
+	w.cfg = filepath.Join(w.home, "cfg.toml")
+	w.sigs = make(chan os.Signal, 2)
+	w.env.Signals = w.sigs
+	w.env.LockTimeout = 100 * time.Millisecond
+	w.env.Getenv = func(k string) string {
+		switch k {
+		case "HOME":
+			return w.home
+		case "XDG_STATE_HOME":
+			return w.state
+		case "XDG_RUNTIME_DIR":
+			return rt
+		case "CLI_AGENT_CONFIG":
+			return w.cfg
+		case "CLI_AGENT_NO_DAEMON":
+			return w.noDaemon
+		}
+		return ""
+	}
+	t.Cleanup(func() {
+		_ = daemon.Client{Socket: w.sock}.Stop()
+		for i := 0; i < 200; i++ { // wait for the daemon to remove its socket
+			if _, err := os.Stat(w.sock); err != nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		os.RemoveAll(rt)
+	})
+	return w
+}
+
+func (w *warmEnv) key() string { return session.Key(w.cwd, "claude") }
+
+func (w *warmEnv) spawns() []fakeCall {
+	b, _ := os.ReadFile(w.spawnLog)
+	var out []fakeCall
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l == "" {
+			continue
+		}
+		var m struct {
+			Argv []string `json:"argv"`
+		}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			panic(err)
+		}
+		out = append(out, fakeCall{Argv: m.Argv})
+	}
+	return out
+}
+
+func (w *warmEnv) stdinHas(s string) bool {
+	b, _ := os.ReadFile(w.stdinLog)
+	return strings.Contains(string(b), s)
+}
+
+func (w *warmEnv) pending() (string, bool) {
+	id, ok, _ := w.store().Get(w.key() + ".pending")
+	return id, ok
+}
+
+func TestAskViaDaemonReusesWarmProcess(t *testing.T) {
+	w := newWarmEnv(t, "t1,t2")
+	if rc := w.run("ask", "--mode", "manual", "--", "one"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if !strings.Contains(w.out.String(), "Got it: plum.") {
+		t.Fatalf("out=%q", w.out.String())
+	}
+	if id, ok, _ := w.store().Get(w.key()); !ok || id != fixSID {
+		t.Fatalf("stored %q %v", id, ok)
+	}
+	if rc := w.run("ask", "--mode", "manual", "--", "two"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if !strings.Contains(w.out.String(), "Plum") {
+		t.Fatalf("out=%q", w.out.String())
+	}
+	sp := w.spawns()
+	if len(sp) != 1 {
+		t.Fatalf("spawns=%d, want 1", len(sp))
+	}
+	if !uuidRe.MatchString(argAfter(sp[0].Argv, "--session-id")) {
+		t.Fatalf("first spawn should preset a uuid: %v", sp[0].Argv)
+	}
+}
+
+func TestWarmThenAskUsesPendingID(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("warm", "--mode", "manual"); rc != 0 || w.out.String() != "" || w.err.String() != "" {
+		t.Fatalf("rc=%d out=%q err=%q", rc, w.out.String(), w.err.String())
+	}
+	pend, ok := w.pending()
+	if !ok || !uuidRe.MatchString(pend) {
+		t.Fatalf("pending %q %v", pend, ok)
+	}
+	if _, ok, _ := w.store().Get(w.key()); ok {
+		t.Fatal("warm must not store a session id")
+	}
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	sp := w.spawns()
+	if len(sp) != 1 || argAfter(sp[0].Argv, "--session-id") != pend {
+		t.Fatalf("spawns=%v want one with id %s", sp, pend)
+	}
+	if _, ok := w.pending(); ok {
+		t.Fatal("pending should be promoted away")
+	}
+	if id, ok, _ := w.store().Get(w.key()); !ok || id != fixSID {
+		t.Fatalf("stored %q %v", id, ok)
+	}
+}
+
+func TestAskFallsBackColdWhenDaemonUnavailable(t *testing.T) {
+	a := newAskEnv(t) // cold fake claude
+	rt := t.TempDir()
+	if err := os.Chmod(rt, 0o500); err != nil { // cannot create rt/cli-agent
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(rt, 0o700) })
+	if f, err := os.Create(filepath.Join(rt, "probe")); err == nil {
+		f.Close()
+		t.Skip("directory permissions not enforced (root?)")
+	}
+	base := a.env.Getenv
+	a.env.Getenv = func(k string) string {
+		switch k {
+		case "CLI_AGENT_NO_DAEMON":
+			return ""
+		case "XDG_RUNTIME_DIR":
+			return rt
+		}
+		return base(k)
+	}
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	if !strings.Contains(a.err.String(), "(warm session unavailable: ") {
+		t.Fatalf("stderr=%q", a.err.String())
+	}
+	if strings.Count(a.err.String(), "\n") != 1 {
+		t.Fatalf("want one notice line, stderr=%q", a.err.String())
+	}
+	if len(a.calls(t)) != 1 || a.out.Len() == 0 {
+		t.Fatalf("cold run missing: calls=%d out=%q", len(a.calls(t)), a.out.String())
+	}
+}
+
+func TestAskViaDaemonUnknownSessionRetriesOnce(t *testing.T) {
+	w := newWarmEnv(t, "unknown;t1")
+	w.store().Put(w.key(), "old-id")
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s out=%s", rc, w.err.String(), w.out.String())
+	}
+	if !strings.Contains(w.out.String(), "previous conversation unavailable") || !strings.Contains(w.out.String(), "Got it: plum.") {
+		t.Fatalf("out=%q", w.out.String())
+	}
+	sp := w.spawns()
+	if len(sp) != 2 || argAfter(sp[0].Argv, "--resume") != "old-id" || !uuidRe.MatchString(argAfter(sp[1].Argv, "--session-id")) {
+		t.Fatalf("spawns=%v", sp)
+	}
+	if id, _, _ := w.store().Get(w.key()); id != fixSID {
+		t.Fatalf("stored %q", id)
+	}
+}
+
+func TestAskBusyInDaemon(t *testing.T) {
+	w := newWarmEnv(t, "slow")
+	ready := filepath.Join(t.TempDir(), "ready")
+	t.Setenv("FAKE_READY", ready)
+	if rc := w.run("warm", "--mode", "manual"); rc != 0 {
+		t.Fatalf("warm rc=%d err=%s", rc, w.err.String())
+	}
+	pend, _ := w.pending()
+	cl := daemon.Client{Socket: w.sock}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { // a turn running outside the per-conversation lock
+		defer wg.Done()
+		cl.Ask(context.Background(), daemon.Request{V: daemon.Version, Op: daemon.OpAsk, Key: w.key(), Backend: "claude",
+			Mode: "manual", SessionID: pend, Cwd: w.cwd, Prompt: "long"}, func(event.Event) {})
+	}()
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rc := w.run("ask", "--mode", "manual", "--", "second")
+	cl.Interrupt(w.key())
+	wg.Wait()
+	if rc != 1 || !strings.Contains(w.err.String(), "conversation busy in another shell") {
+		t.Fatalf("rc=%d err=%q", rc, w.err.String())
+	}
+}
+
+func TestAskCtrlCInterruptsViaSecondConnection(t *testing.T) {
+	w := newWarmEnv(t, "slow")
+	ready := filepath.Join(t.TempDir(), "ready")
+	t.Setenv("FAKE_READY", ready)
+	go func() {
+		for i := 0; i < 500; i++ {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.sigs <- syscall.SIGINT
+	}()
+	start := time.Now()
+	if rc := w.run("ask", "--mode", "manual", "--", "long one"); rc != 130 {
+		t.Fatalf("rc=%d err=%s out=%s", rc, w.err.String(), w.out.String())
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Fatal("took too long")
+	}
+	if !w.stdinHas(`"subtype":"interrupt"`) {
+		t.Fatal("the backend never got an interrupt control")
+	}
+	if len(w.spawns()) != 1 {
+		t.Fatalf("spawns=%d", len(w.spawns()))
+	}
+}
+
+func TestAskVersionMismatchStopsAndRestarts(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	ln, err := daemon.Listen(w.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldV := "" // no "v": an older daemon than ours
+	var mu sync.Mutex
+	versions, stops := 0, 0
+	go func() { // an "old daemon"
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			mu.Lock()
+			if strings.Contains(line, `"op":"stop"`) {
+				stops++
+				c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+				c.Close()
+				ln.Close()
+				mu.Unlock()
+				return
+			}
+			if strings.Contains(line, `"op":"ask"`) { // not Ensure's bare connect probe
+				versions++
+			}
+			c.Write([]byte(`{"end":{"ok":false,"reason":"version"` + oldV + `}}` + "\n"))
+			c.Close()
+			mu.Unlock()
+		}
+	}()
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if versions != 1 || stops != 1 || len(w.spawns()) != 1 || !strings.Contains(w.out.String(), "Got it: plum.") {
+		t.Fatalf("versions=%d stops=%d spawns=%d out=%q err=%q", versions, stops, len(w.spawns()), w.out.String(), w.err.String())
+	}
+}
+
+func TestModelAndNoMCPReachWarmArgv(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	os.WriteFile(w.cfg, []byte("[backends.claude]\nmcp = false\nmodel = \"haiku\"\n"), 0o600)
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	sp := w.spawns()
+	if len(sp) != 1 || argAfter(sp[0].Argv, "--model") != "haiku" || !contains(sp[0].Argv, "--strict-mcp-config") {
+		t.Fatalf("argv=%v", sp)
+	}
+}
+
+func TestModelAndNoMCPReachColdArgv(t *testing.T) {
+	a := newAskEnv(t)
+	os.WriteFile(a.cfg, []byte("[backends.claude]\nmcp = false\nmodel = \"haiku\"\n"), 0o600)
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	c := a.calls(t)
+	if len(c) != 1 || argAfter(c[0].Argv, "--model") != "haiku" || !contains(c[0].Argv, "--strict-mcp-config") {
+		t.Fatalf("argv=%v", c)
+	}
+}
+
+func TestDefaultsHaveNoModelAndMCPOn(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if a := w.spawns()[0].Argv; contains(a, "--model") || contains(a, "--strict-mcp-config") {
+		t.Fatalf("argv=%v", a)
+	}
+}
+
+func contains(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDaemonStatusAndStop(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("daemon", "status"); rc != 0 || !strings.Contains(w.out.String(), "not running") {
+		t.Fatalf("rc=%d out=%q", rc, w.out.String())
+	}
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if rc := w.run("daemon", "status"); rc != 0 ||
+		!strings.Contains(w.out.String(), "claude") || !strings.Contains(w.out.String(), "manual") || !strings.Contains(w.out.String(), fixSID) {
+		t.Fatalf("rc=%d out=%q err=%q", rc, w.out.String(), w.err.String())
+	}
+	if rc := w.run("daemon", "stop"); rc != 0 {
+		t.Fatalf("stop rc=%d err=%s", rc, w.err.String())
+	}
+	for i := 0; i < 300; i++ {
+		if _, err := os.Stat(w.sock); err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rc := w.run("daemon", "status"); rc != 0 || !strings.Contains(w.out.String(), "not running") {
+		t.Fatalf("after stop rc=%d out=%q", rc, w.out.String())
+	}
+}
+
+func TestNoDaemonEnvForcesCold(t *testing.T) {
+	a := newAskEnv(t) // NO_DAEMON already forced by newAskEnv
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	if len(a.calls(t)) != 1 || strings.Contains(a.err.String(), "warm session") {
+		t.Fatalf("calls=%d err=%q", len(a.calls(t)), a.err.String())
+	}
+}
+
+func TestResetForgetsPending(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("warm", "--mode", "manual"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if rc := w.run("reset"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if _, ok := w.pending(); ok {
+		t.Fatal("reset left a pending id")
+	}
+}
+
+func TestAskNewerDaemonFallsBackCold(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	t.Setenv("CLI_AGENT_FAKE_WARM", "") // the cold fake
+	t.Setenv("CLI_AGENT_FAKE_BACKEND", "1")
+	t.Setenv("FAKE_FIXTURES", fixDir+"text.jsonl")
+	t.Setenv("FAKE_EXITS", "0")
+	ln, err := daemon.Listen(w.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var ops []string
+	go func() { // a newer daemon (v:2) that also learns "drop"
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			mu.Lock()
+			for _, op := range []string{"ask", "stop", "drop"} {
+				if strings.Contains(line, `"op":"`+op+`"`) {
+					ops = append(ops, op)
+				}
+			}
+			mu.Unlock()
+			c.Write([]byte(`{"end":{"ok":false,"reason":"version","v":2}}` + "\n"))
+			c.Close()
+		}
+	}()
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(ops, ",") != "ask,drop" || len(w.spawns()) != 0 || w.out.Len() == 0 ||
+		!strings.Contains(w.err.String(), "(warm session unavailable: ") {
+		t.Fatalf("ops=%v spawns=%d out=%q err=%q", ops, len(w.spawns()), w.out.String(), w.err.String())
+	}
+}
+
+func TestAskNoFallbackAfterEventsStreamed(t *testing.T) {
+	w := newWarmEnv(t, "die") // half a turn, then the process dies
+	rc := w.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 1 || strings.Contains(w.err.String(), "warm session unavailable") || !strings.Contains(w.out.String(), "exited with status 3") {
+		t.Fatalf("rc=%d out=%q err=%q", rc, w.out.String(), w.err.String())
+	}
+	if len(w.spawns()) != 1 {
+		t.Fatalf("spawns=%d", len(w.spawns()))
+	}
+}
+
+func TestDangerousModeRefusedBeforeDaemon(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	for _, args := range [][]string{{"ask", "--mode", "bypassPermissions", "--", "hi"}, {"warm", "--mode", "bypassPermissions"}} {
+		if rc := w.run(args...); rc != 2 || !strings.Contains(w.err.String(), "dangerous") {
+			t.Fatalf("%v: rc=%d err=%q", args, rc, w.err.String())
+		}
+	}
+	if _, err := os.Stat(w.sock); err == nil {
+		t.Fatal("the daemon was contacted/started")
+	}
+}

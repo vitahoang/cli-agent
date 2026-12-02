@@ -1,0 +1,375 @@
+// ask through the warm-session daemon (spec §11). The cold path in ask.go is
+// the fallback whenever the daemon cannot be used before any output was shown.
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/config"
+	"github.com/vitahoang/cli-agent/internal/daemon"
+	"github.com/vitahoang/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/render"
+	"github.com/vitahoang/cli-agent/internal/session"
+)
+
+const (
+	pendingSuffix = ".pending"
+	// abandonWait is how long ask keeps waiting for the turn to end after the
+	// user's second interrupt before giving up with exit 130.
+	abandonWait = 2 * time.Second
+	// stopWait bounds how long a version-mismatch restart waits for the old
+	// daemon's socket to go away.
+	stopWait = 3 * time.Second
+)
+
+// pendingKey is the session-store key of the id `warm` chose for a
+// conversation that has no stored id yet: ask uses it as a new session and
+// promotes it to the stored id once a turn succeeded.
+func pendingKey(key string) string { return key + pendingSuffix }
+
+// modelAndMCP maps the config onto Request.Model/NoMCP (claude only).
+func modelAndMCP(cfg config.Config, name string) (model string, noMCP bool) {
+	if name != "claude" {
+		return "", false
+	}
+	return cfg.Backends.Claude.Model, !cfg.Backends.Claude.MCP
+}
+
+// useDaemon reports whether ask should go through the warm-session daemon.
+func useDaemon(env Env, be backend.Backend) bool {
+	if !daemonSupported() || env.Getenv("CLI_AGENT_NO_DAEMON") != "" {
+		return false
+	}
+	_, ok := be.(backend.Warmer)
+	return ok
+}
+
+// daemonSupported: warm sessions exist on linux and darwin only.
+func daemonSupported() bool { return runtime.GOOS == "linux" || runtime.GOOS == "darwin" }
+
+// maxReason bounds the backend stderr tail echoed in the fallback notice.
+const maxReason = 500
+
+func socketFor(env Env) string { return daemon.SocketPath(env.Getenv, runtime.GOOS) }
+
+// workDir is the absolute folder the user is in.
+func workDir(env Env) (string, error) {
+	getwd := env.Getwd
+	if getwd == nil {
+		getwd = session.Getwd
+	}
+	cwd, err := getwd()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(cwd)
+}
+
+type warmAsk struct {
+	env       Env
+	tg        *askTarget
+	req       backend.Request
+	stored    string
+	hasStored bool
+	pendingID string
+	r         *render.Renderer
+	out       io.Writer
+	status    bool
+	color     bool
+	sigs      <-chan os.Signal
+	note      func(string)
+	remember  func(id string) error
+	cl        daemon.Client
+}
+
+func (w *warmAsk) errf(format string, a ...any) { fmt.Fprintf(w.env.Stderr, format+"\n", a...) }
+
+// fallback prints the one dim notice and tells the caller to run cold.
+// A stale warm process for this conversation is dropped first, so it is not
+// reused after the cold run diverged from it.
+func (w *warmAsk) fallback(reason string) (int, bool) {
+	w.r.Close()
+	_, _ = w.cl.Drop(w.tg.key) // best effort; an old daemon answers bad_request
+	reason = strings.Join(strings.Fields(render.Sanitize(reason)), " ")
+	if len(reason) > maxReason {
+		reason = strings.ToValidUTF8(reason[:maxReason], "") + "…"
+	}
+	s := "(warm session unavailable: " + reason + ")"
+	if w.color {
+		s = ansiDim + s + ansiReset
+	}
+	fmt.Fprintln(w.env.Stderr, s)
+	return 0, true
+}
+
+// run performs the turn; fallback=true means nothing was shown and the cold
+// path should run instead.
+func (w *warmAsk) run() (rc int, fallback bool) {
+	cwd, err := workDir(w.env)
+	if err != nil {
+		return w.fallback(err.Error())
+	}
+	cl := daemon.Client{Socket: socketFor(w.env), Env: os.Environ()}
+	w.cl = cl
+	spawn := func() error { return spawnDaemon(w.env) }
+	be, key := w.tg.be, w.tg.key
+
+	req := w.req
+	if !req.Resume && w.pendingID != "" {
+		req.SessionID = w.pendingID
+	}
+	versionRetried, restarted := false, false
+	for attempt := 0; ; attempt++ {
+		if !req.Resume && (req.SessionID == "" || attempt > 0) {
+			id, err := newUUID()
+			if err != nil {
+				w.errf("cli-agent: %v", err)
+				return exitBackendErr, false
+			}
+			if be.SessionStyle() == backend.Preset {
+				req.SessionID = id
+			}
+		}
+		if err := daemon.Ensure(context.Background(), cl.Socket, spawn); err != nil {
+			return w.fallback(err.Error())
+		}
+		dreq := daemon.Request{Op: daemon.OpAsk, Key: key, Backend: w.tg.name, Mode: req.Mode,
+			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt}
+		res := w.turn(cl, dreq)
+
+		switch {
+		case res.err != nil && res.abandoned:
+			return exitInterrupted, false
+		case res.err != nil && !res.streamed:
+			// connect error, ECONNREFUSED/ENOENT or EOF before any frame: one
+			// restart of the daemon, then cold
+			if !restarted {
+				restarted = true
+				if err := restartDaemon(cl, spawn); err == nil {
+					attempt--
+					continue
+				}
+			}
+			return w.fallback(res.err.Error())
+		case res.err != nil:
+			w.crash("connection to the warm session lost")
+			return exitBackendErr, false
+		}
+		end := res.end
+		if !end.OK {
+			reason := end.Reason
+			switch {
+			case reason == daemon.ReasonVersion && end.V > daemon.Version:
+				return w.fallback(fmt.Sprintf("the running daemon is newer (protocol v%d)", end.V))
+			case reason == daemon.ReasonVersion && !versionRetried:
+				versionRetried = true
+				if err := restartDaemon(cl, spawn); err != nil {
+					return w.fallback(err.Error())
+				}
+				attempt-- // the retry is not a new-session attempt
+				continue
+			case reason == daemon.ReasonBusy:
+				w.errf("cli-agent: %v", session.ErrBusy)
+				return exitBackendErr, false
+			case reason == daemon.ReasonUnknownSession && req.Resume && attempt == 0:
+				w.note("previous conversation unavailable, starting a new one")
+				_ = w.tg.st.Delete(key)
+				_ = w.tg.st.Delete(pendingKey(key))
+				req.Resume, req.SessionID = false, ""
+				continue
+			case strings.HasPrefix(reason, "interrupted"):
+				if id := res.sessionID; id != "" && (!req.Resume || id != w.stored) {
+					_ = w.remember(id)
+				}
+				return exitInterrupted, false
+			case res.streamed:
+				// tools may already have run: never run the turn again
+				w.crash(reason)
+				return exitBackendErr, false
+			case reason == daemon.ReasonShuttingDown && !restarted:
+				restarted = true
+				if err := restartDaemon(cl, spawn); err != nil {
+					return w.fallback(err.Error())
+				}
+				attempt--
+				continue
+			case strings.HasPrefix(reason, daemon.ReasonSpawn), reason == daemon.ReasonForbidden, reason == daemon.ReasonNotWarmable,
+				reason == daemon.ReasonShuttingDown, reason == daemon.ReasonVersion,
+				strings.HasPrefix(reason, daemon.ReasonExited),
+				strings.HasPrefix(reason, daemon.ReasonBadRequest) && strings.Contains(reason, "i/o timeout"):
+				return w.fallback(reason)
+			default:
+				w.errf("cli-agent: warm session: %s", reason)
+				return exitBackendErr, false
+			}
+		}
+		switch res.term {
+		case termDone:
+			id := end.SessionID
+			if id == "" {
+				id = res.sessionID // the Session event, as ends of killed/exited turns carry none
+			}
+			if id == "" {
+				id = req.SessionID
+			}
+			if id != "" && (!req.Resume || id != w.stored) {
+				if err := w.remember(id); err != nil {
+					w.errf("cli-agent: %v", err)
+				}
+			}
+			return exitOK, false
+		case termInterrupted:
+			if id := res.sessionID; id != "" && (!req.Resume || id != w.stored) {
+				_ = w.remember(id)
+			}
+			return exitInterrupted, false
+		case termNotLoggedIn:
+			w.note("run: " + be.LoginHint())
+			return exitUnavailable, false
+		default:
+			return exitBackendErr, false
+		}
+	}
+}
+
+// crash prints a dead warm process like the cold path prints a crash:
+// "✗ claude exited with status 3" and the stderr tail underneath.
+func (w *warmAsk) crash(reason string) {
+	msg := "✗ " + w.tg.name + ": " + reason
+	if rest, ok := strings.CutPrefix(reason, daemon.ReasonExited); ok {
+		head, tail, _ := strings.Cut(rest, ": ") // " with status 3", "boom"
+		if strings.HasPrefix(rest, ": ") {
+			head, tail = "", rest[2:]
+		}
+		msg = "✗ " + w.tg.name + " exited" + head
+		if tail = strings.TrimSpace(render.Sanitize(tail)); tail != "" {
+			msg += "\n" + tail
+		}
+	}
+	w.r.Close()
+	fmt.Fprintln(w.out, msg)
+}
+
+const termInterrupted termKind = 100
+
+type warmResult struct {
+	end       daemon.End
+	err       error
+	term      termKind
+	sessionID string
+	streamed  bool // any event arrived: the turn may have had effects, never rerun it
+	abandoned bool // we stopped waiting after the second interrupt
+}
+
+// turn sends one ask and renders its events as they arrive. The first
+// interrupt request opens a second connection with an interrupt op (the ask
+// connection is never closed or half-closed, which the daemon would treat as
+// a disconnect); the second one repeats it and gives the turn abandonWait to
+// end before giving up.
+func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
+	var res warmResult
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var tick <-chan time.Time
+	if w.status {
+		w.r.Handle(event.Status{Phase: event.Connecting})
+		tk := time.NewTicker(statusInterval)
+		defer tk.Stop()
+		tick = tk.C
+	}
+
+	type outcome struct {
+		end daemon.End
+		err error
+	}
+	evc := make(chan event.Event) // unbuffered: every event is handled before Ask returns
+	done := make(chan outcome, 1)
+	go func() {
+		end, err := cl.Ask(ctx, dreq, func(e event.Event) { evc <- e })
+		done <- outcome{end, err}
+	}()
+
+	interrupts := 0
+	var abandon <-chan time.Time
+	var abandonTimer *time.Timer
+	defer func() {
+		if abandonTimer != nil {
+			abandonTimer.Stop()
+		}
+	}()
+	sendInterrupt := func() { go func() { _, _ = cl.Interrupt(dreq.Key) }() }
+	for {
+		select {
+		case now := <-tick:
+			w.r.Tick(now)
+		case <-w.sigs:
+			interrupts++
+			sendInterrupt()
+			if interrupts == 2 {
+				abandonTimer = time.NewTimer(abandonWait)
+				abandon = abandonTimer.C
+			}
+		case <-abandon:
+			res.abandoned = true
+			cancel() // closes the ask connection; the daemon interrupts the turn
+			abandon = nil
+		case e := <-evc:
+			switch e := e.(type) {
+			case event.Session:
+				res.sessionID = e.ID
+			case event.Done:
+				res.term = termDone
+			case event.Error:
+				switch e.Kind {
+				case event.ErrNotLoggedIn:
+					res.term = termNotLoggedIn
+				case event.ErrInterrupted:
+					res.term = termInterrupted
+				default:
+					res.term = termError
+				}
+			}
+			res.streamed = true
+			w.r.Handle(e)
+		case o := <-done:
+			res.end, res.err = o.end, o.err
+			if res.err != nil && errors.Is(res.err, context.Canceled) {
+				res.abandoned = true
+			}
+			if interrupts > 0 && res.err == nil && res.end.OK && res.term == termError {
+				res.term = termInterrupted
+			}
+			return res
+		}
+	}
+}
+
+// restartDaemon stops a daemon speaking another protocol version, waits for
+// its socket to go away and starts a new one.
+func restartDaemon(cl daemon.Client, spawn func() error) error {
+	_ = cl.Stop()
+	deadline := time.Now().Add(stopWait)
+	for {
+		c, err := daemon.Dial(cl.Socket)
+		if err != nil {
+			break
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			return errors.New("old daemon did not stop")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return daemon.Ensure(context.Background(), cl.Socket, spawn)
+}

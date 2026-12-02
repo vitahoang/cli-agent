@@ -102,6 +102,7 @@ func runReset(env Env, args []string) int {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return 1
 	}
+	_ = st.Delete(pendingKey(key)) // a pre-warmed id belongs to the old conversation
 	fmt.Fprintf(env.Stdout, "✦ new conversation for %s\n", tildeHome(folder, homeDir(env)))
 	return 0
 }

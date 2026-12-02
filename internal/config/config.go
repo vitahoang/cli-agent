@@ -22,6 +22,24 @@ type Config struct {
 	DefaultMode         map[string]string `toml:"default_mode"`
 	AllowDangerousModes bool              `toml:"allow_dangerous_modes"`
 	Context             Context           `toml:"context"`
+	Daemon              Daemon            `toml:"daemon"`
+	Backends            Backends          `toml:"backends"`
+}
+
+// Daemon configures the warm-session daemon.
+type Daemon struct {
+	IdleMinutes int `toml:"idle_minutes"`
+}
+
+// Backends holds per-backend settings.
+type Backends struct {
+	Claude Claude `toml:"claude"`
+}
+
+// Claude holds the Claude backend's settings.
+type Claude struct {
+	MCP   bool   `toml:"mcp"`   // load MCP servers (false adds --strict-mcp-config)
+	Model string `toml:"model"` // empty means the CLI default
 }
 
 // Context controls terminal-context capture.
@@ -37,6 +55,8 @@ func Defaults() Config {
 		DefaultBackend: "claude",
 		DefaultMode:    map[string]string{},
 		Context:        Context{Enabled: true, MaxLines: 50, MaxBytes: 8192},
+		Daemon:         Daemon{IdleMinutes: 10},
+		Backends:       Backends{Claude: Claude{MCP: true}},
 	}
 }
 
@@ -150,6 +170,9 @@ func (c Config) validate(path string) error {
 	if c.Context.MaxBytes < 1 {
 		return fmt.Errorf("%s: context.max_bytes must be at least 1, got %d", path, c.Context.MaxBytes)
 	}
+	if c.Daemon.IdleMinutes < 1 {
+		return fmt.Errorf("%s: daemon.idle_minutes must be at least 1, got %d", path, c.Daemon.IdleMinutes)
+	}
 	return nil
 }
 
@@ -252,7 +275,7 @@ func typed(key string, parts []string, value string, file map[string]any) (any, 
 		if err != nil {
 			return nil, &ValueError{fmt.Sprintf("%s must be an integer, got %q", key, value)}
 		}
-		if n < 1 && (key == "context.max_lines" || key == "context.max_bytes") {
+		if n < 1 && (key == "context.max_lines" || key == "context.max_bytes" || key == "daemon.idle_minutes") {
 			return nil, &ValueError{fmt.Sprintf("%s must be at least 1, got %q", key, value)}
 		}
 		return n, nil

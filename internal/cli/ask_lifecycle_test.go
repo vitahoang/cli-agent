@@ -196,7 +196,7 @@ func TestAskIgnoresJobControlStops(t *testing.T) {
 	}
 	defer out.Close()
 	cmd := exec.Command(os.Args[0], "ask", "--", "hi")
-	cmd.Env = append(os.Environ(), "CLI_AGENT_TEST_RUN_CLI=1")
+	cmd.Env = append(os.Environ(), "CLI_AGENT_TEST_RUN_CLI=1", "CLI_AGENT_NO_DAEMON=1")
 	cmd.Dir = a.cwd
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {

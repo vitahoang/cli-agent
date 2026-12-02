@@ -329,3 +329,49 @@ func TestZeroContextLimitsRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonAndClaudeDefaults(t *testing.T) {
+	c, err := Load(write(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.IdleMinutes != 10 || !c.Backends.Claude.MCP || c.Backends.Claude.Model != "" {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestDaemonAndClaudeFromFile(t *testing.T) {
+	c, err := Load(write(t, "[daemon]\nidle_minutes=3\n[backends.claude]\nmcp=false\nmodel='haiku'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Daemon.IdleMinutes != 3 || c.Backends.Claude.MCP || c.Backends.Claude.Model != "haiku" {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestIdleMinutesValidation(t *testing.T) {
+	if _, err := Load(write(t, "[daemon]\nidle_minutes=0\n")); err == nil || !strings.Contains(err.Error(), "daemon.idle_minutes") {
+		t.Fatalf("err=%v", err)
+	}
+	p := write(t, "")
+	if err := Set(p, "daemon.idle_minutes", "0"); err == nil || !IsValueError(err) {
+		t.Fatalf("Set 0: %v", err)
+	}
+	if err := Set(p, "daemon.idle_minutes", "5"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok, _ := Get(p, "backends.claude.mcp"); !ok || v != "true" {
+		t.Fatalf("mcp=%q ok=%v", v, ok)
+	}
+	if err := Set(p, "backends.claude.mcp", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(p, "backends.claude.model", "sonnet"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil || c.Daemon.IdleMinutes != 5 || c.Backends.Claude.MCP || c.Backends.Claude.Model != "sonnet" {
+		t.Fatalf("%+v err=%v", c, err)
+	}
+}

@@ -28,6 +28,14 @@ func TestMain(m *testing.M) {
 		os.Unsetenv("CLI_AGENT_TEST_RUN_CLI")
 		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
 	}
+	if len(os.Args) >= 3 && os.Args[1] == "daemon" && os.Args[2] == "--serve" {
+		// the auto-spawned daemon: this binary re-executed as cli-agent
+		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
+	}
+	if os.Getenv("CLI_AGENT_FAKE_WARM") != "" {
+		wFakeWarm()
+		return
+	}
 	if os.Getenv("CLI_AGENT_FAKE_BACKEND") != "" {
 		fakeBackend()
 		return
@@ -142,8 +150,11 @@ func newAskEnv(t *testing.T) *askEnv {
 	a.env.LockTimeout = 100 * time.Millisecond
 	base := a.env.Getenv
 	a.env.Getenv = func(k string) string {
-		if k == "CLI_AGENT_CONFIG" {
+		switch k {
+		case "CLI_AGENT_CONFIG":
 			return a.cfg
+		case "CLI_AGENT_NO_DAEMON":
+			return "1" // these tests exercise the cold path
 		}
 		return base(k)
 	}
