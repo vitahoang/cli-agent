@@ -1,69 +1,255 @@
 # cli-agent
 
-Chat with an AI coding agent right at your shell prompt. Press **Ctrl+Space** and
-your prompt becomes an agent prompt: type plain language, press Enter, and the
-answer streams inline. Press Ctrl+Space again to get your normal shell back.
+**Chat with an AI coding agent right at your shell prompt.**
 
-cli-agent drives the vendor CLIs you already use and are already logged in to
-(Claude Code today; Codex, Gemini, Copilot and OpenCode are planned). It never
-handles API keys.
+Press `Ctrl+Space` and your prompt becomes an agent prompt. Type plain language, press Enter, and the answer streams in under your prompt. Press `Ctrl+Space` again to get your normal shell back. There's no separate app or full-screen TUI, and you don't leave your terminal.
 
-> Status: milestone 1 — Go core + Claude Code + zsh. bash, fish, PowerShell,
-> more backends and packaged releases are coming. See `docs/`.
-
-## Keys (agent mode)
-
-| Key | Off | On |
-|---|---|---|
-| `Ctrl+Space` | turn agent mode on | turn it off |
-| `Shift+Tab` | unchanged | next permission mode (`manual` → `acceptEdits` → `plan` → `auto`) |
-| `Alt+A` | unchanged | next installed backend |
-| `Up` / `Down` | unchanged | agent-mode history |
-| `Ctrl+J` / `Alt+Enter` | unchanged | insert a newline |
-| `Enter` | run the command | send the line to the AI |
-
-In agent mode: `/new` starts a fresh conversation for this folder, `/exit`
-leaves agent mode, `/agent [name]`, `/mode [name]`, `/help`, and `!cmd` runs
-`cmd` as a normal shell command.
-
-Conversations are kept per folder (git repo root when inside a repo) and per
-backend. Recent terminal context (tmux) or your last command and its exit code
-is sent along, with obvious secrets redacted; turn it off with
-`cli-agent config set context.enabled false`.
-
-In `manual` mode Claude can't ask you for permission inline, so actions that
-need approval are refused and reported — press Shift+Tab to change mode.
-
-## Install (zsh, from source)
-
-Requires Go ≥ 1.22, zsh ≥ 5.8 and a logged-in `claude` CLI.
-
-```sh
-git clone <repo> ~/Code/cli-agent && cd ~/Code/cli-agent
-make build && ln -sf "$PWD/bin/cli-agent" ~/.local/bin/cli-agent
+```text
+~/Code/myapp main ❯                                   ← Ctrl+Space
+✦ claude [manual] ❯ why did the last command fail?
+⠼ thinking… 2s
+The build failed because `config.yaml` is missing the `port` key that
+`server.go:42` reads at start-up. Add `port: 8080` and re-run `make`.
+✦ claude [manual] ❯ add it for me                     ← Shift+Tab → acceptEdits
+  ⚙ Edit config.yaml
+Added `port: 8080` to config.yaml.
+✦ claude [acceptEdits] ❯                              ← Ctrl+Space: back to your shell
+~/Code/myapp main ❯ make
 ```
 
-**oh-my-zsh:** link the repo as a custom plugin and add it to `plugins=(...)`
-*before* `zsh-syntax-highlighting`:
+cli-agent drives the AI coding CLIs you already have installed and logged in to. It never asks for, stores or sees API keys: whatever subscription your vendor CLI uses is what cli-agent uses.
+
+## Status
+
+| | |
+|---|---|
+| ✅ Works today | Go core, **Claude Code** backend, **zsh** integration (oh-my-zsh, antidote, zinit, zplug, antigen, plain `source`), Linux and macOS |
+| 🚧 In progress | **Warm sessions**: keep the agent running between messages so only the first one pays the ~3 s start-up |
+| 🗺️ Planned | bash, fish, PowerShell 7 (incl. Windows) · Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode and custom backends · Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery, `install.sh` |
+
+## Requirements
+
+- zsh ≥ 5.8
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) installed and logged in. Run `claude` once to check.
+- Go ≥ 1.22 to build from source (until packaged releases exist)
+
+## Install
+
+```sh
+git clone <repo-url> ~/Code/cli-agent
+cd ~/Code/cli-agent
+make build
+ln -sf "$PWD/bin/cli-agent" ~/.local/bin/cli-agent   # any directory on your PATH
+```
+
+Then load the zsh plugin with whichever method you use:
+
+**oh-my-zsh.** Link the repo as a custom plugin and add `cli-agent` to `plugins=(…)`, *before* `zsh-syntax-highlighting`:
 
 ```sh
 ln -s ~/Code/cli-agent ~/.oh-my-zsh/custom/plugins/cli-agent
-# ~/.zshrc: plugins=(git zsh-autosuggestions cli-agent zsh-syntax-highlighting ...)
+```
+```zsh
+# ~/.zshrc
+plugins=(git zsh-autosuggestions cli-agent zsh-syntax-highlighting vi-mode)
 ```
 
-**antidote / zinit / zplug / antigen:** point them at the repo; they pick up
-`cli-agent.plugin.zsh`. **Plain zsh:** `source ~/Code/cli-agent/cli-agent.plugin.zsh`.
+**antidote** (`~/.zsh_plugins.txt`): `~/Code/cli-agent`
+**zinit:** `zinit light ~/Code/cli-agent`
+**zplug:** `zplug "~/Code/cli-agent", from:local`
+**antigen:** `antigen bundle ~/Code/cli-agent`
+**Plain zsh:** `source ~/Code/cli-agent/cli-agent.plugin.zsh`
 
-Settings (set before the plugin loads): `CLI_AGENT_KEY_TOGGLE`,
-`CLI_AGENT_KEY_MODE`, `CLI_AGENT_KEY_BACKEND` (shell key notation),
-`CLI_AGENT_COLOR`, `CLI_AGENT_BIN`. Core settings live in
-`~/.config/cli-agent/config.toml` (`cli-agent config path|get|set|edit`).
+Open a new terminal tab. Sourcing the plugin starts no process and adds under 10 ms to shell start-up. It works alongside powerlevel10k (including instant prompt), starship, vi-mode, zsh-autosuggestions and zsh-syntax-highlighting.
+
+## Quick start
+
+1. Press `Ctrl+Space`. The prompt shows `✦ claude [manual] ❯`.
+2. Type a question and press Enter. The reply streams in, and you stay in agent mode for follow-ups.
+3. Press `Ctrl+Space` (or type `/exit`) to go back to your shell.
+
+## Usage
+
+### Keys
+
+| Key | Agent mode off | Agent mode on |
+|---|---|---|
+| `Ctrl+Space` | turn agent mode on | turn it off |
+| `Enter` | run the command | send the line to the AI |
+| `Shift+Tab` | unchanged | next permission mode |
+| `Alt+A` | unchanged | next installed backend |
+| `Up` / `Down` | unchanged | agent-mode history |
+| `Ctrl+J` / `Alt+Enter` | unchanged | insert a newline (multi-line message) |
+| `Ctrl+C` | unchanged | stop the current reply, or clear the line |
+
+Keys only change while agent mode is on. Turning it off restores your original bindings exactly.
+
+### Commands inside agent mode
+
+| Type | Does |
+|---|---|
+| `/new` | start a fresh conversation for this folder |
+| `/exit` | leave agent mode |
+| `/mode [name]` | switch permission mode (no name: list modes) |
+| `/agent [name]` | switch backend (no name: list installed backends) |
+| `/help` | short help |
+| `!cmd` | run `cmd` as a normal shell command without leaving agent mode |
+
+Any other `/something` is passed to the AI unchanged, because backends have their own slash commands.
+
+### Permission modes (Claude Code)
+
+`Shift+Tab` cycles through Claude Code's own modes, in the same order as Claude's UI:
+
+| Mode | What Claude may do without asking |
+|---|---|
+| `manual` *(default)* | read and search; anything else (edits, commands) is **refused** |
+| `acceptEdits` | also edit files in the project |
+| `plan` | read only, and answer with a plan instead of acting |
+| `auto` | act on its own, with Claude Code's safety checks |
+
+cli-agent runs the agent non-interactively, so nobody can answer a permission prompt mid-reply. An action that would need approval is refused, and you see `⚠ 1 action(s) denied in this mode (Write) — Shift+Tab to change mode`. `bypassPermissions` stays out of the cycle unless you set `allow_dangerous_modes = true`.
+
+### Conversations
+
+- Each **folder** keeps its own conversation per backend, so follow-ups remember context. Inside a git repository, "folder" means the repo root, so `cd src/` keeps the same conversation. `/new` starts over.
+- Conversations are regular backend sessions, so you can reopen one in the full UI with `claude --resume <id>`. Print the id with `cli-agent session`.
+- Two shells in the same folder share the conversation; a second message waits up to 2 s and otherwise reports `conversation busy in another shell`.
+
+### Status line
+
+While the agent works, a status line under your prompt shows what it's doing:
+
+```text
+⠹ connecting… 2s    ⠼ thinking… 1s    ⠴ running Bash… 4s
+```
+
+It disappears as soon as the answer starts. It's never shown when output isn't a terminal or `NO_COLOR` is set. Set `CLI_AGENT_NO_STATUS=1` to turn it off.
+
+### Terminal context
+
+So that "why did that fail?" works, each message carries a little context:
+
+- inside **tmux**: the last 50 lines of the pane (at most 8 KB)
+- otherwise: the last command you ran and its exit code
+
+Obvious secrets are redacted before anything is sent (see [Privacy and security](#privacy-and-security)). Turn context off with `cli-agent config set context.enabled false`.
+
+## Configuration
+
+### Config file
+
+`~/.config/cli-agent/config.toml` (or `$XDG_CONFIG_HOME/cli-agent/config.toml`; `%APPDATA%\cli-agent\config.toml` on Windows; override the path with `CLI_AGENT_CONFIG`). Every key is optional.
+
+```toml
+default_backend = "claude"          # backend used when agent mode turns on
+allow_dangerous_modes = false       # true adds e.g. Claude's bypassPermissions to the Shift+Tab cycle
+
+[default_mode]
+claude = "manual"                   # starting mode per backend
+
+[context]
+enabled = true                      # send terminal context with each message
+max_lines = 50
+max_bytes = 8192
+```
+
+```sh
+cli-agent config path               # where the file is
+cli-agent config get context        # read a key or table
+cli-agent config set context.enabled false
+cli-agent config edit               # open in $VISUAL / $EDITOR
+```
+
+`config set` rewrites the file, so comments in it are not preserved. Use `config edit` if you keep comments.
+
+### Shell settings
+
+Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLI_AGENT_KEY_TOGGLE` | `'^@'` (Ctrl+Space) | toggle key, zsh `bindkey` notation |
+| `CLI_AGENT_KEY_MODE` | `'^[[Z'` (Shift+Tab) | next-mode key |
+| `CLI_AGENT_KEY_BACKEND` | `'^[a'` (Alt+A) | next-backend key |
+| `CLI_AGENT_COLOR` | `208` | marker colour (256-colour index) |
+| `CLI_AGENT_BIN` | `cli-agent` on PATH | path to the binary |
+| `CLI_AGENT_NO_STATUS` | unset | `1` hides the status line |
+
+## Privacy and security
+
+- **No credentials.** cli-agent runs your vendor CLI as you, with your normal environment and config, so it uses the login you already have. It never reads, stores or forwards API keys or tokens.
+- **No telemetry.** cli-agent itself sends nothing anywhere. Your messages go only to the backend CLI you chose, and from there to that vendor.
+- **Not visible in `ps`.** Messages and terminal context are passed to the backend on stdin, never as command-line arguments.
+- **Secrets redacted from context**, before sending:
+  - `PASSWORD=…`, `API_TOKEN=…` and similar assignments, including `export` lines and JSON/YAML/Python keys
+  - `Authorization: Bearer/Basic` headers
+  - passwords in URLs (`postgres://user:…@host`)
+  - private-key blocks and JWTs
+  - `--password`/`--token` style flags, `mysql -p…`, `curl -u user:…`
+  - common key prefixes (`sk-ant-`, `sk-`, `ghp_`, `github_pat_`, `AKIA`/`ASIA`, `xox?-`, `AIza`)
+
+  Redaction is best-effort. If your scrollback may hold secrets in other shapes, turn context off.
+- **Terminal-safe output.** Escape sequences in model output (clipboard writes, title changes, screen clears) are stripped before printing.
+- **Local files** live under `~/.local/state/cli-agent/` (mode 0600/0700): conversation ids per folder and agent-mode history. Agent-mode lines never go into your shell's `$HISTFILE`.
+- **Typed lines are never run by accident.** While agent mode is on, the only way a line runs as a shell command is the explicit `!cmd`.
+
+## CLI reference
+
+The shell integration calls these; they're also handy on their own.
+
+```text
+cli-agent ask [--backend B] [--mode M] [--last-cmd S] [--last-exit N] (--stdin | -- MSG...)
+cli-agent backends          # backend<TAB>installed|missing, default first
+cli-agent modes B           # B's permission modes, default first
+cli-agent session           # this folder's conversation id
+cli-agent reset             # forget this folder's conversation
+cli-agent config path|get K|set K V|edit
+cli-agent version
+```
+
+`ask` exit codes: `0` reply received · `1` backend error or busy · `2` usage error · `3` backend not installed or not logged in · `130` interrupted.
+
+## Troubleshooting
+
+**Ctrl+Space does nothing.** Your input method or desktop may own it (IBus/fcitx, macOS input sources). Rebind it with `CLI_AGENT_KEY_TOGGLE='^G'`, or free the key in your IME settings. In tmux, Ctrl+Space works unless it's your tmux prefix.
+
+**Alt+A types `å` (macOS).** Set your terminal's Option key to send Meta/Esc, or rebind `CLI_AGENT_KEY_BACKEND`.
+
+**Every message takes ~3 s to start.** That's the backend CLI starting up, mostly connecting your MCP servers, not cli-agent. Warm sessions (in progress) will keep it running so only the first message pays.
+
+**`✗ … You've hit your … limit`.** That's your vendor's usage limit, passed through. Wait for it to reset.
+
+**`✗ claude is not installed`** or **`run: claude auth login`.** Install or log in to the vendor CLI. cli-agent uses its login as-is.
+
+**`⚠ action(s) denied in this mode`.** The agent tried something your current mode doesn't allow. Press `Shift+Tab` to change mode and ask again.
+
+**Highlighting or the marker looks wrong.** Load `cli-agent` before `zsh-syntax-highlighting`.
+
+## How it works
+
+```text
+zsh (shell/cli-agent.zsh)                       cli-agent (one Go binary)                  vendor CLI
+  Ctrl+Space, Shift+Tab, Enter, marker  ──▶   ask: config, conversation lock,   ──stdin──▶  claude -p --output-format stream-json …
+  state: on/off, backend, mode                   terminal context + redaction     ◀─JSONL──
+                                                 stream parser → status + renderer
+```
+
+The shell layer is thin: keys, marker and Enter handling. Everything else lives in the `cli-agent` binary, so bash, fish and PowerShell integrations can share it. Each backend is an adapter that builds the vendor's headless command and maps its streaming JSON into a common set of events (text, tool, status, denied, error, done).
+
+Design docs live in [`docs/`](docs/): the [spec](docs/specs/2026-12-01-cli-agent-design.md), the [glossary](docs/GLOSSARY.md), [ADRs](docs/adr/) and [plans](docs/plans/).
 
 ## Development
 
-`make check` runs `go vet`, the Go tests, the zsh integration tests (zpty) and
-the start-up budget test (plugin must add < 20 ms to shell start-up).
+```sh
+make build     # bin/cli-agent
+make check     # go vet, Go tests, zsh integration tests (zpty), start-up budget test
+make fmt
+```
+
+- The zsh tests drive a real interactive zsh through `zpty` with a fake `cli-agent`, including one run with zsh-autosuggestions, zsh-syntax-highlighting and oh-my-zsh's vi-mode loaded.
+- Backend adapters are tested against **recorded real runs** of each vendor CLI (`internal/backend/*/testdata`), scrubbed of personal data.
 
 ## License
 
-MIT
+[MIT](LICENSE)
