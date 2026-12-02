@@ -29,12 +29,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	"github.com/cli-agent/cli-agent/internal/event"
-	"github.com/cli-agent/cli-agent/internal/proc"
-	"github.com/cli-agent/cli-agent/internal/render"
-	"github.com/cli-agent/cli-agent/internal/session"
-	"github.com/cli-agent/cli-agent/internal/termctx"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/proc"
+	"github.com/vitahoang/cli-agent/internal/render"
+	"github.com/vitahoang/cli-agent/internal/session"
+	"github.com/vitahoang/cli-agent/internal/termctx"
 )
 
 // Exit codes of ask (spec §7a-10).

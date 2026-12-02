@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	"github.com/cli-agent/cli-agent/internal/event"
-	"github.com/cli-agent/cli-agent/internal/proc"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/proc"
 )
 
 // Defaults for Options.

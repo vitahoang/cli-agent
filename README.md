@@ -36,7 +36,7 @@ cli-agent drives the AI coding CLIs you already have installed and logged in to.
 ## Install
 
 ```sh
-git clone <repo-url> ~/Code/cli-agent
+git clone https://github.com/vitahoang/cli-agent.git ~/Code/cli-agent
 cd ~/Code/cli-agent
 make build
 ln -sf "$PWD/bin/cli-agent" ~/.local/bin/cli-agent   # any directory on your PATH

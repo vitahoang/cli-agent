@@ -5,9 +5,9 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	_ "github.com/cli-agent/cli-agent/internal/backend/claude" // registers itself
-	"github.com/cli-agent/cli-agent/internal/config"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	_ "github.com/vitahoang/cli-agent/internal/backend/claude" // registers itself
+	"github.com/vitahoang/cli-agent/internal/config"
 )
 
 func loadConfigFor(env Env) (config.Config, error) {

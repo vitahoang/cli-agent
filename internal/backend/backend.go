@@ -8,7 +8,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 // Mode is a permission mode a backend understands.

@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/cli-agent/cli-agent/internal/cli"
+	"github.com/vitahoang/cli-agent/internal/cli"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".

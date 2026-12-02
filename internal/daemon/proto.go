@@ -34,7 +34,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 // Version is the protocol version carried in every request.

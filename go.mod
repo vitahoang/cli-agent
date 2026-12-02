@@ -1,4 +1,4 @@
-module github.com/cli-agent/cli-agent
+module github.com/vitahoang/cli-agent
 
 go 1.22
 

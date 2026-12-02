@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/session"
+	"github.com/vitahoang/cli-agent/internal/session"
 )
 
 // TestMain lets the test binary double as the fake `claude`: when

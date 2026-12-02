@@ -26,7 +26,7 @@ The Makefile defines `check`, `build` (to `./bin/cli-agent`) and `fmt`.
 
 ## T1 Module skeleton and `version`
 
-- **Files:** `go.mod` (`github.com/cli-agent/cli-agent`, placeholder per spec §7a-22), `cmd/cli-agent/main.go`, `internal/cli/root.go`, `internal/cli/root_test.go`, `Makefile`.
+- **Files:** `go.mod` (`github.com/vitahoang/cli-agent`, placeholder per spec §7a-22), `cmd/cli-agent/main.go`, `internal/cli/root.go`, `internal/cli/root_test.go`, `Makefile`.
 - **Behaviour:**
   - `cli-agent version` prints `cli-agent <version>`. The version is set via `-ldflags`, default `dev`.
   - An unknown command prints usage to stderr and exits 2.

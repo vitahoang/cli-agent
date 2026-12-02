@@ -8,7 +8,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/cli-agent/cli-agent/internal/config"
+	"github.com/vitahoang/cli-agent/internal/config"
 )
 
 const configUsage = "Usage: cli-agent config get K | set K V | path | edit\n" +

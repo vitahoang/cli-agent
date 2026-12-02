@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 const fixtureSession = "be6e4af9-1eaf-4869-870e-f278f0bcb6fa"

@@ -233,7 +233,7 @@ All **[builder]** unless marked otherwise.
 
 **Repository and installers**
 
-22. Until the owner is known, the module path is `github.com/cli-agent/cli-agent`, a placeholder that is replaced in one commit. Checking that the name is free on PS Gallery, winget and Homebrew is a milestone 4 task.
+22. Until the owner is known, the module path is `github.com/vitahoang/cli-agent`, a placeholder that is replaced in one commit. Checking that the name is free on PS Gallery, winget and Homebrew is a milestone 4 task.
 23. `install.sh` and `install.ps1`:
     - install the binary into `~/.local/bin` (or the platform equivalent), with no sudo
     - add one clearly marked block to the rc file after showing it, or print it with `--dry-run`

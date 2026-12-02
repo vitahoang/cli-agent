@@ -4,7 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 
-	"github.com/cli-agent/cli-agent/internal/session"
+	"github.com/vitahoang/cli-agent/internal/session"
 )
 
 // ErrRunning means another daemon already answers on the socket.

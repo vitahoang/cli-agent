@@ -10,7 +10,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/cli-agent/cli-agent/internal/session"
+	"github.com/vitahoang/cli-agent/internal/session"
 )
 
 // sessionTarget resolves the store, key and folder for a session/reset call.

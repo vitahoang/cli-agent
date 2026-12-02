@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/session"
+	"github.com/vitahoang/cli-agent/internal/session"
 )
 
 type sessEnv struct {

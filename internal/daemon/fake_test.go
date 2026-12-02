@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	_ "github.com/cli-agent/cli-agent/internal/backend/claude"
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	_ "github.com/vitahoang/cli-agent/internal/backend/claude"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 // TestMain lets the test binary double as a warm `claude`: when

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 const sid = "755bbe6e-0908-4dc0-9291-3d611df570a5"

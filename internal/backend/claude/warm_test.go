@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cli-agent/cli-agent/internal/backend"
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 var _ backend.Warmer = (*Claude)(nil)

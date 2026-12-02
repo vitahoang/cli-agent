@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cli-agent/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 const (
