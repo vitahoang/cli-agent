@@ -1,0 +1,48 @@
+//go:build !windows
+
+package daemon
+
+import (
+	"context"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// Run is the daemon's main: it listens on the socket (ErrRunning if another
+// daemon answers there), writes daemon.pid next to it, and serves until a
+// stop request, SIGTERM/SIGINT, ctx ending, or the idle exit. On the way out
+// every warm process is stopped (stdin closed, group killed after the grace
+// period) and the socket and pid file are removed. SIGHUP is ignored (the
+// daemon outlives the terminal that started it).
+func Run(ctx context.Context, opts RunOptions) error {
+	path := opts.Socket
+	if path == "" {
+		path = SocketPath(os.Getenv, runtime.GOOS)
+	}
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	signal.Ignore(syscall.SIGHUP)
+
+	ln, err := Listen(path)
+	if err != nil {
+		return err
+	}
+	defer ln.Close() // removes the socket file
+	pidFile := filepath.Join(filepath.Dir(path), "daemon.pid")
+	pid := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(pidFile, []byte(pid+"\n"), 0o600); err != nil {
+		return err
+	}
+	defer func() {
+		// only our own pid file (a successor may have written its own)
+		if b, err := os.ReadFile(pidFile); err == nil && strings.TrimSpace(string(b)) == pid {
+			_ = os.Remove(pidFile)
+		}
+	}()
+	return Serve(ctx, ln, NewManager(Options{Idle: opts.Idle}))
+}

@@ -1,0 +1,105 @@
+//go:build !windows
+
+package daemon
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestSocketPath(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	cases := []struct {
+		name string
+		env  map[string]string
+		goos string
+		want string
+	}{
+		{"runtime dir", map[string]string{"XDG_RUNTIME_DIR": "/run/user/1000", "HOME": "/home/u"}, "linux", "/run/user/1000/cli-agent/daemon.sock"},
+		{"relative runtime dir ignored", map[string]string{"XDG_RUNTIME_DIR": "rel", "HOME": "/home/u"}, "linux", "/home/u/.local/state/cli-agent/daemon.sock"},
+		{"state home", map[string]string{"XDG_STATE_HOME": "/s", "HOME": "/home/u"}, "linux", "/s/cli-agent/daemon.sock"},
+		{"darwin default", map[string]string{"HOME": "/Users/u"}, "darwin", "/Users/u/.local/state/cli-agent/daemon.sock"},
+	}
+	for _, c := range cases {
+		if got := SocketPath(env(c.env), c.goos); got != c.want {
+			t.Errorf("%s: got %s want %s", c.name, got, c.want)
+		}
+	}
+}
+
+func shortDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "cad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	return d
+}
+
+func TestListenCreatesPrivateDir(t *testing.T) {
+	path := filepath.Join(shortDir(t), "x", "daemon.sock")
+	ln, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	fi, err := os.Stat(filepath.Dir(path))
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode %v %v", fi.Mode(), err)
+	}
+}
+
+func TestListenTightensExistingDir(t *testing.T) {
+	dir := filepath.Join(shortDir(t), "x")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Listen(filepath.Join(dir, "daemon.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode %v", fi.Mode())
+	}
+}
+
+func TestListenRemovesStaleSocket(t *testing.T) {
+	path := filepath.Join(shortDir(t), "daemon.sock")
+	// a socket file nobody listens on: bind, then close without unlinking
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	ln.Close()
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatal("stale socket missing:", err)
+	}
+	ln2, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2.Close()
+}
+
+func TestListenKeepsLiveSocket(t *testing.T) {
+	path := filepath.Join(shortDir(t), "daemon.sock")
+	ln, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if _, err := Listen(path); !errors.Is(err, ErrRunning) {
+		t.Fatalf("second Listen: %v, want ErrRunning", err)
+	}
+	if c, err := net.Dial("unix", path); err != nil {
+		t.Fatal("live socket removed:", err)
+	} else {
+		c.Close()
+	}
+}
