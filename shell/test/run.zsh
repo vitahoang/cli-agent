@@ -543,6 +543,46 @@ test_missing_binary() {
   t_expect "h0i" || return 1
 }
 
+wait_log() { # wait_log <exact entry>: the fake's log gains it within 2 s (async calls)
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do
+    log_calls; (( ${reply[(Ie)$1]} )) && return 0
+    zselect -t 5
+  done
+  log_has "$1"
+}
+
+test_toggle_prewarms_backend() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  # the prompt is usable immediately: warm runs in the background
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  # toggling off and on again warms again (refreshes the idle timer)
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  log_count 'warm*'; (( REPLY == 2 )) || { REASON="warm calls: $REPLY"; return 1 }
+  lacks "$OUT" "fake: unknown command" || return 1
+}
+
+test_switch_backend_prewarms() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\n' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_ALTA
+  t_pd "✦ codex [suggest] ❯" || return 1
+  wait_log "warm | --backend | codex | --mode | suggest" || return 1
+}
+
+test_no_warm_opt_out() {
+  t_start "" "" CLI_AGENT_NO_WARM=1 || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  log_count 'warm*'; is "$REPLY" 0 "warm calls with CLI_AGENT_NO_WARM=1" || return 1
+}
+
 test_no_spawn_at_source() {
   t_start || return 1
   t_sync || return 1

@@ -22,7 +22,8 @@
 # Load it before zsh-syntax-highlighting so that plugin can wrap these widgets.
 #
 # Sourcing spawns no process: the binary is called only when agent mode is
-# first turned on (backends, modes) and when a line is sent. Sourcing it again
+# first turned on (backends, modes), to pre-warm the backend in the background
+# (`cli-agent warm`; CLI_AGENT_NO_WARM=1 disables it), and when a line is sent. Sourcing it again
 # (`source ~/.zshrc`) keeps the current state, agent mode included.
 #
 # Function bodies avoid option-dependent syntax (they are parsed with the
@@ -179,6 +180,18 @@ _cli_agent_set_backend() { # backend
   _cli_agent_load_modes $1 || return 1
   _cli_agent_backend=$1
   _cli_agent_mode=${${=_cli_agent_modes[$1]}[1]}
+  (( _cli_agent_on )) && _cli_agent_warm
+  return 0
+}
+
+# Start (or refresh) a warm backend process for this folder in the background,
+# so the first message doesn't pay the backend's start-up. Never blocks the
+# prompt and never prints. Opt out with CLI_AGENT_NO_WARM=1.
+_cli_agent_warm() {
+  emulate -L zsh
+  [[ -n ${CLI_AGENT_NO_WARM-} ]] && return 0
+  local bin; _cli_agent_bin || return 0; bin=$REPLY
+  "$bin" warm --backend $_cli_agent_backend --mode $_cli_agent_mode </dev/null >/dev/null 2>&1 &!
 }
 
 # ---- display --------------------------------------------------------------------
@@ -336,6 +349,7 @@ _cli_agent_turn_on() {
     _cli_agent_set_backend $_cli_agent_default || return 1
   fi
   _cli_agent_on=1
+  _cli_agent_warm
   _cli_agent_hist_load
   _cli_agent_bind_on
   _cli_agent_mute
