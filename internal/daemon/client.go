@@ -72,24 +72,21 @@ func Ensure(ctx context.Context, socket string, spawn func() error) error {
 	}
 }
 
-// OpDrop asks the daemon to forget (and stop) the warm process of a key, so a
-// cold run is not followed by a stale warm process. Daemons that predate it
-// answer bad_request, which callers ignore.
-const OpDrop = "drop"
-
 // Client talks to the daemon on Socket, one connection per request.
 type Client struct {
 	Socket string
-	// Env, when set, is sent with ask and warm requests (the environment the
-	// backend should run with); daemons that do not know the field ignore it.
-	Env []string
+	// AcceptTimeout bounds the wait for an ask's first frame (the accepted
+	// frame, which the daemon sends before any backend start-up); zero means
+	// DefaultAcceptTimeout. There is no timeout after it: a turn may be long.
+	AcceptTimeout time.Duration
 }
 
-// wire is Request plus the fields this client sends beyond proto.go's.
-type wire struct {
-	Request
-	Env []string `json:"env,omitempty"`
-}
+// DefaultAcceptTimeout is the liveness timeout for an ask's first frame.
+const DefaultAcceptTimeout = 3 * time.Second
+
+// ErrNotAccepted means the daemon took the connection but sent nothing
+// within the accept timeout (it is wedged); no turn was started.
+var ErrNotAccepted = fmt.Errorf("%w: daemon did not accept the request in time", ErrConnection)
 
 // Drop asks the daemon to forget key's warm process (errors are the caller's
 // to ignore).
@@ -111,15 +108,7 @@ func (c Client) Ask(ctx context.Context, req Request, onEvent func(event.Event))
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	end, err := exchange(conn, c.wire(req), func(f Frame) error {
-		if f.Event == nil {
-			return nil
-		}
-		if e, err := DecodeEvent(*f.Event); err == nil { // unknown kinds are skipped
-			onEvent(e)
-		}
-		return nil
-	})
+	end, err := c.ask(conn, req, onEvent)
 	if ctx.Err() != nil {
 		return End{}, ctx.Err()
 	}
@@ -168,19 +157,46 @@ func (c Client) simple(ctx context.Context, req Request, onFrame func(Frame) err
 	_ = conn.SetDeadline(time.Now().Add(shortTimeout))
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	return exchange(conn, c.wire(req), onFrame)
+	return exchange(conn, req, onFrame)
 }
 
-func (c Client) wire(req Request) wire {
-	w := wire{Request: req}
-	if req.Op == OpAsk || req.Op == OpWarm {
-		w.Env = c.Env
+// ask writes req, waits (AcceptTimeout) for the first frame, then reads
+// frames without a deadline until the end frame.
+func (c Client) ask(conn net.Conn, req Request, onEvent func(event.Event)) (End, error) {
+	if err := writeLine(conn, req); err != nil {
+		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
 	}
-	return w
+	t := c.AcceptTimeout
+	if t <= 0 {
+		t = DefaultAcceptTimeout
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(t))
+	br := bufio.NewReader(conn)
+	for first := true; ; first = false {
+		f, err := ReadFrame(br)
+		if err != nil {
+			var ne net.Error
+			if first && errors.As(err, &ne) && ne.Timeout() {
+				return End{}, ErrNotAccepted
+			}
+			return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+		}
+		if first {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+		switch {
+		case f.End != nil:
+			return *f.End, nil
+		case f.Event != nil:
+			if e, err := DecodeEvent(*f.Event); err == nil { // unknown kinds are skipped
+				onEvent(e)
+			}
+		}
+	}
 }
 
 // exchange writes req and reads frames until the end frame.
-func exchange(conn net.Conn, req wire, onFrame func(Frame) error) (End, error) {
+func exchange(conn net.Conn, req Request, onFrame func(Frame) error) (End, error) {
 	if err := writeLine(conn, req); err != nil {
 		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
 	}

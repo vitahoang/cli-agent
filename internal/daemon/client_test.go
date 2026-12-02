@@ -39,8 +39,8 @@ func TestClientIgnoresUnknownFramesAndSendsEnv(t *testing.T) {
 		}
 	}()
 	var evs []event.Event
-	end, err := Client{Socket: sock, Env: []string{"A=1"}}.Ask(context.Background(),
-		Request{Op: OpAsk, Key: "k"}, func(e event.Event) { evs = append(evs, e) })
+	end, err := Client{Socket: sock}.Ask(context.Background(),
+		Request{Op: OpAsk, Key: "k", Env: []string{"A=1"}}, func(e event.Event) { evs = append(evs, e) })
 	if err != nil || !end.OK || end.SessionID != "s" || len(evs) != 1 || evs[0] != (event.Text{S: "hi"}) {
 		t.Fatalf("end=%+v err=%v evs=%v", end, err, evs)
 	}

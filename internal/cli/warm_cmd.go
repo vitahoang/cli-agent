@@ -51,6 +51,7 @@ func runWarm(env Env, args []string) int {
 	}
 	req := daemon.Request{Op: daemon.OpWarm, Key: tg.key, Backend: tg.name, Mode: tg.mode, Cwd: cwd}
 	req.Model, req.NoMCP = modelAndMCP(tg.cfg, tg.name)
+	req.Env = os.Environ()
 
 	stored, has, err := tg.st.Get(tg.key)
 	if err != nil {
@@ -83,7 +84,7 @@ func runWarm(env Env, args []string) int {
 		return exitBackendErr
 	}
 
-	cl := daemon.Client{Socket: socketFor(env), Env: os.Environ()}
+	cl := daemon.Client{Socket: socketFor(env)}
 	ctx := context.Background()
 	if err := daemon.Ensure(ctx, cl.Socket, func() error { return spawnDaemon(env) }); err != nil {
 		return fail(err.Error())

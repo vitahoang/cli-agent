@@ -169,6 +169,11 @@ func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
 		return nil, exitUsage
 	}
 
+	if m, _ := modelAndMCP(cfg, name); strings.HasPrefix(m, "-") {
+		errf("cli-agent: invalid model %q in the config (it must not start with \"-\")", m)
+		return nil, exitUsage
+	}
+
 	mode := modeFlag
 	if mode == "" {
 		mode = cfg.DefaultMode[name]

@@ -32,6 +32,10 @@ const (
 	stopWait = 3 * time.Second
 )
 
+// acceptTimeout is the liveness timeout for the daemon's accepted frame
+// (a variable so tests can shorten it).
+var acceptTimeout = daemon.DefaultAcceptTimeout
+
 // pendingKey is the session-store key of the id `warm` chose for a
 // conversation that has no stored id yet: ask uses it as a new session and
 // promotes it to the stored id once a turn succeeded.
@@ -119,7 +123,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 	if err != nil {
 		return w.fallback(err.Error())
 	}
-	cl := daemon.Client{Socket: socketFor(w.env), Env: os.Environ()}
+	cl := daemon.Client{Socket: socketFor(w.env), AcceptTimeout: acceptTimeout}
 	w.cl = cl
 	spawn := func() error { return spawnDaemon(w.env) }
 	be, key := w.tg.be, w.tg.key
@@ -144,12 +148,15 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			return w.fallback(err.Error())
 		}
 		dreq := daemon.Request{Op: daemon.OpAsk, Key: key, Backend: w.tg.name, Mode: req.Mode,
-			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt}
+			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: os.Environ()}
 		res := w.turn(cl, dreq)
 
 		switch {
 		case res.err != nil && res.abandoned:
 			return exitInterrupted, false
+		case res.err != nil && errors.Is(res.err, daemon.ErrNotAccepted):
+			// the daemon is wedged: nothing was started, so run cold
+			return w.fallback("the warm-session daemon did not respond")
 		case res.err != nil && !res.streamed:
 			// connect error, ECONNREFUSED/ENOENT or EOF before any frame: one
 			// restart of the daemon, then cold
@@ -187,11 +194,17 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				_ = w.tg.st.Delete(pendingKey(key))
 				req.Resume, req.SessionID = false, ""
 				continue
-			case strings.HasPrefix(reason, "interrupted"):
+			case strings.HasPrefix(reason, daemon.ReasonKilled):
 				if id := res.sessionID; id != "" && (!req.Resume || id != w.stored) {
 					_ = w.remember(id)
 				}
 				return exitInterrupted, false
+			case strings.HasPrefix(reason, daemon.ReasonModeChangeFailed):
+				// the turn was not sent; the user asked for a mode the backend
+				// refused, so running cold would not honour it either
+				why := strings.TrimPrefix(strings.TrimPrefix(reason, daemon.ReasonModeChangeFailed), ": ")
+				w.errf("cli-agent: could not apply mode %q: %s", req.Mode, render.Sanitize(why))
+				return exitBackendErr, false
 			case res.streamed:
 				// tools may already have run: never run the turn again
 				w.crash(reason)
@@ -204,7 +217,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				attempt--
 				continue
 			case strings.HasPrefix(reason, daemon.ReasonSpawn), reason == daemon.ReasonForbidden, reason == daemon.ReasonNotWarmable,
-				reason == daemon.ReasonShuttingDown, reason == daemon.ReasonVersion,
+				reason == daemon.ReasonShuttingDown, reason == daemon.ReasonVersion, reason == daemon.ReasonInternal,
 				strings.HasPrefix(reason, daemon.ReasonExited),
 				strings.HasPrefix(reason, daemon.ReasonBadRequest) && strings.Contains(reason, "i/o timeout"):
 				return w.fallback(reason)

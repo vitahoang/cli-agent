@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
 
 // A warm fake `claude` (stream-json on stdin/stdout), a copy of the daemon
 // package's fake. Env: FAKE_SPAWN_LOG, FAKE_STDIN_LOG, FAKE_STARTUP,
-// FAKE_WARM_TURNS ("t1,t2" per-turn plans; ';' separates per-spawn plans;
+// FAKE_MARK (logged per spawn), FAKE_SETMODE ("" success; "fail:<m1>|<m2>"
+// an error response for those modes; "silent" none), FAKE_WARM_TURNS ("t1,t2" per-turn plans; ';' separates per-spawn plans;
 // kinds t1 t2 slow ignore die unknown), FAKE_FIXDIR, FAKE_READY.
 
 const warmFixRel = "../backend/claude/testdata/"
@@ -91,7 +93,7 @@ type wCtlMsg struct {
 func wFakeWarm() {
 	spawnLog := os.Getenv("FAKE_SPAWN_LOG")
 	n := wCountLines(spawnLog)
-	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid()})
+	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid(), "mark": os.Getenv("FAKE_MARK")})
 	wAppendLine(spawnLog, string(b)+"\n")
 	if d, err := time.ParseDuration(os.Getenv("FAKE_STARTUP")); err == nil {
 		time.Sleep(d)
@@ -122,6 +124,17 @@ func wFakeWarm() {
 			var m wCtlMsg
 			_ = json.Unmarshal([]byte(l), &m)
 			if m.Type == "control_request" && m.Request.Subtype == "set_permission_mode" {
+				setMode := os.Getenv("FAKE_SETMODE")
+				if setMode == "silent" {
+					continue
+				}
+				out.WriteString(`{"type":"system","subtype":"status","status":null}` + "\n")
+				failing := strings.Split(strings.TrimPrefix(setMode, "fail:"), "|")
+				if strings.HasPrefix(setMode, "fail:") && slices.Contains(failing, m.Request.Mode) {
+					fmt.Fprintf(out, `{"type":"control_response","response":{"subtype":"error","request_id":%q,"error":"Cannot set permission mode to %s because the session was not launched with --dangerously-skip-permissions","error_code":"bypass_not_launched"}}`+"\n",
+						m.RequestID, m.Request.Mode)
+					continue
+				}
 				fmt.Fprintf(out, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{"mode":%q}}}`+"\n",
 					m.RequestID, m.Request.Mode)
 				continue

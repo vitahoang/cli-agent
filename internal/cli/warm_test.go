@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,9 +204,11 @@ func TestAskFallsBackColdWhenDaemonUnavailable(t *testing.T) {
 	}
 }
 
+const oldID = "11111111-2222-4333-8444-555555555555"
+
 func TestAskViaDaemonUnknownSessionRetriesOnce(t *testing.T) {
 	w := newWarmEnv(t, "unknown;t1")
-	w.store().Put(w.key(), "old-id")
+	w.store().Put(w.key(), oldID)
 	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
 		t.Fatalf("rc=%d err=%s out=%s", rc, w.err.String(), w.out.String())
 	}
@@ -213,7 +216,7 @@ func TestAskViaDaemonUnknownSessionRetriesOnce(t *testing.T) {
 		t.Fatalf("out=%q", w.out.String())
 	}
 	sp := w.spawns()
-	if len(sp) != 2 || argAfter(sp[0].Argv, "--resume") != "old-id" || !uuidRe.MatchString(argAfter(sp[1].Argv, "--session-id")) {
+	if len(sp) != 2 || argAfter(sp[0].Argv, "--resume") != oldID || !uuidRe.MatchString(argAfter(sp[1].Argv, "--session-id")) {
 		t.Fatalf("spawns=%v", sp)
 	}
 	if id, _, _ := w.store().Get(w.key()); id != fixSID {
@@ -330,7 +333,7 @@ func TestModelAndNoMCPReachWarmArgv(t *testing.T) {
 		t.Fatalf("rc=%d err=%s", rc, w.err.String())
 	}
 	sp := w.spawns()
-	if len(sp) != 1 || argAfter(sp[0].Argv, "--model") != "haiku" || !contains(sp[0].Argv, "--strict-mcp-config") {
+	if len(sp) != 1 || !contains(sp[0].Argv, "--model=haiku") || !contains(sp[0].Argv, "--strict-mcp-config") {
 		t.Fatalf("argv=%v", sp)
 	}
 }
@@ -342,7 +345,7 @@ func TestModelAndNoMCPReachColdArgv(t *testing.T) {
 		t.Fatalf("rc=%d err=%s", rc, a.err.String())
 	}
 	c := a.calls(t)
-	if len(c) != 1 || argAfter(c[0].Argv, "--model") != "haiku" || !contains(c[0].Argv, "--strict-mcp-config") {
+	if len(c) != 1 || !contains(c[0].Argv, "--model=haiku") || !contains(c[0].Argv, "--strict-mcp-config") {
 		t.Fatalf("argv=%v", c)
 	}
 }
@@ -477,5 +480,179 @@ func TestDangerousModeRefusedBeforeDaemon(t *testing.T) {
 	}
 	if _, err := os.Stat(w.sock); err == nil {
 		t.Fatal("the daemon was contacted/started")
+	}
+}
+
+// useFakeDaemon points a cold-path askEnv at a socket served by handle: it is
+// called once per connection with the request line, and must close c.
+func useFakeDaemon(t *testing.T, a *askEnv, handle func(line string, c net.Conn)) {
+	t.Helper()
+	rt, err := os.MkdirTemp("", "ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rt) })
+	sock := filepath.Join(rt, "cli-agent", "daemon.sock")
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := daemon.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				handle(line, c)
+			}()
+		}
+	}()
+	base := a.env.Getenv
+	a.env.Getenv = func(k string) string {
+		switch k {
+		case "CLI_AGENT_NO_DAEMON":
+			return ""
+		case "XDG_RUNTIME_DIR":
+			return rt
+		}
+		return base(k)
+	}
+}
+
+func TestAskFallsBackColdWhenDaemonNeverAccepts(t *testing.T) {
+	acceptTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { acceptTimeout = daemon.DefaultAcceptTimeout })
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			time.Sleep(10 * time.Second) // accepts the connection, says nothing
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true}}` + "\n")) // drop etc.
+	})
+	start := time.Now()
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	if d := time.Since(start); d > 8*time.Second {
+		t.Fatalf("waited %v for the accepted frame", d)
+	}
+	if !strings.Contains(a.err.String(), "(warm session unavailable: ") || len(a.calls(t)) != 1 || a.out.Len() == 0 {
+		t.Fatalf("stderr=%q calls=%d out=%q", a.err.String(), len(a.calls(t)), a.out.String())
+	}
+}
+
+func TestAskModeChangeFailedExits1WithoutColdRun(t *testing.T) {
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			c.Write([]byte(`{"accepted":true}` + "\n" +
+				`{"end":{"ok":false,"reason":"mode_change_failed: Cannot set permission mode; restart failed: boom"}}` + "\n"))
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+	})
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 1 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	if !strings.Contains(a.err.String(), `could not apply mode "manual"`) || strings.Contains(a.err.String(), "warm session unavailable") {
+		t.Fatalf("stderr=%q", a.err.String())
+	}
+	if len(a.calls(t)) != 0 {
+		t.Fatalf("ran cold: %v", a.calls(t))
+	}
+}
+
+func TestAskInternalBeforeTurnFallsBackCold(t *testing.T) {
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			c.Write([]byte(`{"accepted":true}` + "\n" + `{"end":{"ok":false,"reason":"internal"}}` + "\n"))
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+	})
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, a.err.String())
+	}
+	if !strings.Contains(a.err.String(), "(warm session unavailable: internal)") || len(a.calls(t)) != 1 {
+		t.Fatalf("stderr=%q calls=%d", a.err.String(), len(a.calls(t)))
+	}
+}
+
+func (w *warmEnv) marks() []string {
+	b, _ := os.ReadFile(w.spawnLog)
+	var out []string
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l == "" {
+			continue
+		}
+		var m struct {
+			Mark string `json:"mark"`
+		}
+		_ = json.Unmarshal([]byte(l), &m)
+		out = append(out, m.Mark)
+	}
+	return out
+}
+
+// startDaemonWithoutMark starts the daemon before the marker is set, so a
+// marker seen by the backend can only have come from the request.
+func (w *warmEnv) startDaemonWithoutMark(t *testing.T) {
+	t.Helper()
+	if err := daemon.Ensure(context.Background(), w.sock, func() error { return spawnDaemon(w.env) }); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_MARK", "from-client-env")
+}
+
+func TestAskSendsClientEnv(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	w.startDaemonWithoutMark(t)
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if m := w.marks(); len(m) != 1 || m[0] != "from-client-env" {
+		t.Fatalf("marks=%v", m)
+	}
+}
+
+func TestWarmSendsClientEnv(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	w.startDaemonWithoutMark(t)
+	if rc := w.run("warm", "--mode", "manual"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	for i := 0; i < 200 && len(w.marks()) == 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if m := w.marks(); len(m) != 1 || m[0] != "from-client-env" {
+		t.Fatalf("marks=%v", m)
+	}
+}
+
+func TestModelStartingWithDashRejectedClientSide(t *testing.T) {
+	for _, cmd := range []string{"ask", "warm"} {
+		w := newWarmEnv(t, "t1")
+		os.WriteFile(w.cfg, []byte("[backends.claude]\nmodel = \"--dangerously-skip-permissions\"\n"), 0o600)
+		args := []string{cmd, "--mode", "manual"}
+		if cmd == "ask" {
+			args = append(args, "--", "hi")
+		}
+		if rc := w.run(args...); rc != 2 || !strings.Contains(w.err.String(), "invalid model") {
+			t.Fatalf("%s rc=%d err=%q", cmd, rc, w.err.String())
+		}
+		if _, err := os.Stat(w.sock); err == nil || len(w.spawns()) != 0 {
+			t.Fatalf("%s contacted the daemon", cmd)
+		}
 	}
 }
