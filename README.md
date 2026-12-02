@@ -23,8 +23,7 @@ cli-agent drives the AI coding CLIs you already have installed and logged in to.
 
 | | |
 |---|---|
-| ✅ Works today | Go core, **Claude Code** backend, **zsh** integration (oh-my-zsh, antidote, zinit, zplug, antigen, plain `source`), Linux and macOS |
-| 🚧 In progress | **Warm sessions**: keep the agent running between messages so only the first one pays the ~3 s start-up |
+| ✅ Works today | Go core, **Claude Code** backend, **zsh** integration (oh-my-zsh, antidote, zinit, zplug, antigen, plain `source`), **warm sessions** (the agent stays running between messages), Linux and macOS |
 | 🗺️ Planned | bash, fish, PowerShell 7 (incl. Windows) · Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode and custom backends · Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery, `install.sh` |
 
 ## Requirements
@@ -126,6 +125,28 @@ While the agent works, a status line under your prompt shows what it's doing:
 
 It disappears as soon as the answer starts. It's never shown when output isn't a terminal or `NO_COLOR` is set. Set `CLI_AGENT_NO_STATUS=1` to turn it off.
 
+### Warm sessions
+
+Starting a vendor CLI takes a few seconds (mostly connecting MCP servers). cli-agent avoids paying that on every message. When you turn agent mode on, it starts the backend in the background, and by the time you've typed your question it's ready. Follow-ups go to the same running process, so you only wait for the model itself.
+
+```text
+                      before          with warm sessions
+first message         ~5.7 s          ~2.7 s   (start-up happened while you typed)
+follow-up             ~5.7 s          ~1–2 s
+```
+
+- A small per-user daemon (`cli-agent daemon`) keeps one backend process per conversation. `ask` starts it on demand; you never manage it yourself.
+- A process idle for 10 minutes is stopped (`daemon.idle_minutes`), and the daemon exits when it holds none. Each warm Claude process uses about 250 MB of RAM.
+- Mode changes (`Shift+Tab`) are applied to the running process and **verified**. If Claude refuses one (e.g. `bypassPermissions`, which needs a launch flag), the process is restarted in the requested mode rather than silently staying in the old one.
+- Each message carries your shell's current environment (PATH, credentials, config dirs), so the backend runs with the same settings as a direct call.
+- If the daemon can't be used, cli-agent falls back to starting the backend directly and says so in one dim line. A message that already started streaming is never re-run.
+- Warm sessions need Linux or macOS. Set `CLI_AGENT_NO_DAEMON=1` to always start the backend directly, or `CLI_AGENT_NO_WARM=1` to skip pre-warming on `Ctrl+Space`.
+
+```sh
+cli-agent daemon status   # warm processes: folder key, backend, mode, idle time
+cli-agent daemon stop     # stop the daemon and every warm process
+```
+
 ### Terminal context
 
 So that "why did that fail?" works, each message carries a little context:
@@ -152,6 +173,13 @@ claude = "manual"                   # starting mode per backend
 enabled = true                      # send terminal context with each message
 max_lines = 50
 max_bytes = 8192
+
+[daemon]
+idle_minutes = 10                   # stop a warm backend process after this long unused
+
+[backends.claude]
+mcp = true                          # false: start Claude without MCP servers (faster cold start)
+model = ""                          # e.g. "sonnet" or "haiku"; empty = Claude Code's default
 ```
 
 ```sh
@@ -175,6 +203,8 @@ Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
 | `CLI_AGENT_COLOR` | `208` | marker colour (256-colour index) |
 | `CLI_AGENT_BIN` | `cli-agent` on PATH | path to the binary |
 | `CLI_AGENT_NO_STATUS` | unset | `1` hides the status line |
+| `CLI_AGENT_NO_WARM` | unset | `1` skips pre-warming the backend when agent mode turns on |
+| `CLI_AGENT_NO_DAEMON` | unset | `1` never uses warm sessions (start the backend directly every time) |
 
 ## Privacy and security
 
@@ -192,6 +222,7 @@ Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
   Redaction is best-effort. If your scrollback may hold secrets in other shapes, turn context off.
 - **Terminal-safe output.** Escape sequences in model output (clipboard writes, title changes, screen clears) are stripped before printing.
 - **Local files** live under `~/.local/state/cli-agent/` (mode 0600/0700): conversation ids per folder and agent-mode history. Agent-mode lines never go into your shell's `$HISTFILE`.
+- **Warm-session daemon** listens on a unix socket in `$XDG_RUNTIME_DIR/cli-agent/` (directory 0700, socket 0600) and checks the connecting process's user id (SO_PEERCRED / LOCAL_PEERCRED), so only your own user can talk to it. It logs nothing; your messages and environment are held only in memory, for the request.
 - **Typed lines are never run by accident.** While agent mode is on, the only way a line runs as a shell command is the explicit `!cmd`.
 
 ## CLI reference
@@ -204,6 +235,8 @@ cli-agent backends          # backend<TAB>installed|missing, default first
 cli-agent modes B           # B's permission modes, default first
 cli-agent session           # this folder's conversation id
 cli-agent reset             # forget this folder's conversation
+cli-agent warm [--backend B] [--mode M]   # pre-start a warm backend for this folder (used by Ctrl+Space)
+cli-agent daemon status|stop
 cli-agent config path|get K|set K V|edit
 cli-agent version
 ```
@@ -216,7 +249,11 @@ cli-agent version
 
 **Alt+A types `å` (macOS).** Set your terminal's Option key to send Meta/Esc, or rebind `CLI_AGENT_KEY_BACKEND`.
 
-**Every message takes ~3 s to start.** That's the backend CLI starting up, mostly connecting your MCP servers, not cli-agent. Warm sessions (in progress) will keep it running so only the first message pays.
+**The first message after a while takes a few seconds to start.** That's the backend CLI starting up (mostly connecting your MCP servers). Warm sessions hide it while you type, and later messages reuse the running process. If every message is slow, check `cli-agent daemon status`: an empty list after a message means warm sessions aren't being used (e.g. `CLI_AGENT_NO_DAEMON` is set, or you're not on Linux/macOS). To make cold starts faster, set `backends.claude.mcp = false`.
+
+**`(warm session unavailable: …)`.** cli-agent couldn't use the daemon and started the backend directly instead. The message is still answered. `cli-agent daemon stop` resets it.
+
+**`could not apply mode "…"`.** The backend refused the permission mode and couldn't be restarted in it. Pick another mode with `Shift+Tab`.
 
 **`✗ … You've hit your … limit`.** That's your vendor's usage limit, passed through. Wait for it to reset.
 
@@ -229,10 +266,11 @@ cli-agent version
 ## How it works
 
 ```text
-zsh (shell/cli-agent.zsh)                       cli-agent (one Go binary)                  vendor CLI
-  Ctrl+Space, Shift+Tab, Enter, marker  ──▶   ask: config, conversation lock,   ──stdin──▶  claude -p --output-format stream-json …
-  state: on/off, backend, mode                   terminal context + redaction     ◀─JSONL──
-                                                 stream parser → status + renderer
+zsh (shell/cli-agent.zsh)              cli-agent ask (Go)                  cli-agent daemon (per user)            vendor CLI
+  Ctrl+Space ──warm (background)──▶   config, conversation lock,  ──unix──▶  one warm process per   ──stdin──▶  claude -p --input-format stream-json …
+  Enter ─────ask──────────────────▶   terminal context + redaction  socket   conversation, idle reaper ◀─JSONL──
+                                      status line + renderer      ◀─events─  verified mode changes
+                                      (falls back to a direct `claude -p` when the daemon is unavailable)
 ```
 
 The shell layer is thin: keys, marker and Enter handling. Everything else lives in the `cli-agent` binary, so bash, fish and PowerShell integrations can share it. Each backend is an adapter that builds the vendor's headless command and maps its streaming JSON into a common set of events (text, tool, status, denied, error, done).
@@ -244,7 +282,7 @@ Design docs live in [`docs/`](docs/): the [spec](docs/specs/2026-12-01-cli-agent
 | Milestone | Scope | State |
 |---|---|---|
 | **1. Core + Claude + zsh** | Go core, Claude Code backend, zsh integration, terminal context with redaction, status line | ✅ done |
-| **Warm sessions** | background daemon keeps the backend running between messages, pre-warmed when agent mode turns on; idle timeout | 🚧 in progress |
+| **Warm sessions** | background daemon keeps the backend running between messages, pre-warmed when agent mode turns on; idle timeout | ✅ done |
 | **2. More shells** | bash (≥ 4.4, with ble.sh support), fish (≥ 3.4), PowerShell 7.2+ on Windows, macOS and Linux | planned |
 | **3. More backends** | Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, and user-defined custom backends; each with its own native permission modes; `Alt+A` / `/agent` to switch | planned |
 | **4. Releases** | GoReleaser builds; Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery; `install.sh` / `install.ps1` with `--dry-run` and `--uninstall`; CI on Linux, macOS and Windows | planned |
