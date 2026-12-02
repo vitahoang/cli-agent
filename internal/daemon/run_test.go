@@ -4,6 +4,8 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -61,6 +63,58 @@ func TestRunRefusesSecondDaemon(t *testing.T) {
 	}
 	cancel()
 	waitRun(t, done)
+}
+
+// Item 5: two daemons starting at once over a stale socket: exactly one
+// refuses with ErrRunning, the other keeps a working socket.
+func TestRunConcurrentStartOneWins(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		dir := filepath.Join(shortDir(t), "d")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(dir, "daemon.sock")
+		stale, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale.(*net.UnixListener).SetUnlinkOnClose(false)
+		stale.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errs := make(chan error, 2)
+		start := make(chan struct{})
+		for j := 0; j < 2; j++ {
+			go func() { <-start; errs <- Run(ctx, RunOptions{Socket: sock}) }()
+		}
+		close(start)
+		select {
+		case err := <-errs:
+			if !errors.Is(err, ErrRunning) {
+				cancel()
+				t.Fatalf("round %d: loser got %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("round %d: neither daemon refused", i)
+		}
+		eventually(t, "winner's socket", func() bool {
+			c, err := net.Dial("unix", sock)
+			if err == nil {
+				c.Close()
+			}
+			return err == nil
+		})
+		h := &harness{t: t, sock: sock}
+		if st := h.status(); len(st) != 0 {
+			t.Fatalf("status %+v", st)
+		}
+		cancel()
+		waitRun(t, errs)
+		if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+			t.Fatalf("socket left behind: %v", err)
+		}
+	}
 }
 
 func TestRunSIGTERM(t *testing.T) {

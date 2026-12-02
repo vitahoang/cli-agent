@@ -85,7 +85,7 @@ func TestWarmSpawnsWithRequestArgv(t *testing.T) {
 	h.do(r)
 	eventually(t, "spawn", func() bool { return h.spawns() == 1 })
 	b := readFile(t, h.spawnLog)
-	for _, want := range []string{`"--input-format","stream-json"`, `"--resume","` + r.SessionID, `"--model","opus"`, `"--strict-mcp-config"`} {
+	for _, want := range []string{`"--input-format","stream-json"`, `"--resume","` + r.SessionID, `"--model=opus"`, `"--strict-mcp-config"`} {
 		if !strings.Contains(b, want) {
 			t.Errorf("spawn argv lacks %s: %s", want, b)
 		}
@@ -117,15 +117,32 @@ func TestModeChangeSendsControl(t *testing.T) {
 	}
 }
 
-func TestWarmModeChangeSendsControl(t *testing.T) {
+// Warm never writes control lines (only the ask owning the process's output
+// can verify a mode change); the next ask with that mode applies it.
+func TestWarmModeChangeAppliedByNextAsk(t *testing.T) {
 	h := newHarness(t, "t1")
 	h.do(h.req(OpWarm))
 	r := h.req(OpWarm)
 	r.Mode = "plan"
-	h.do(r)
-	eventually(t, "set mode", func() bool { return h.stdinHas(`"mode":"plan"`) })
-	if h.spawns() != 1 {
-		t.Fatalf("spawns %d", h.spawns())
+	if _, end := h.do(r); !end.OK {
+		t.Fatalf("warm %+v", end)
+	}
+	eventually(t, "spawn", func() bool { return h.spawns() == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if h.stdinHas("set_permission_mode") {
+		t.Fatalf("warm wrote a control line: %v", h.stdinLines())
+	}
+	if st := h.status(); len(st) != 1 || st[0].Mode != "manual" {
+		t.Fatalf("status %+v", st)
+	}
+	a := h.ask("x")
+	a.Mode = "plan"
+	if _, end := h.do(a); !end.OK || h.spawns() != 1 {
+		t.Fatalf("ask %+v spawns %d", end, h.spawns())
+	}
+	lines := h.stdinLines()
+	if len(lines) != 2 || !strings.Contains(lines[0], `"mode":"plan"`) || !strings.Contains(lines[1], `"x"`) {
+		t.Fatalf("stdin %v", lines)
 	}
 }
 

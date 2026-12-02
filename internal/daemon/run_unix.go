@@ -13,12 +13,13 @@ import (
 	"syscall"
 )
 
-// Run is the daemon's main: it listens on the socket (ErrRunning if another
-// daemon answers there), writes daemon.pid next to it, and serves until a
-// stop request, SIGTERM/SIGINT, ctx ending, or the idle exit. On the way out
-// every warm process is stopped (stdin closed, group killed after the grace
-// period) and the socket and pid file are removed. SIGHUP is ignored (the
-// daemon outlives the terminal that started it).
+// Run is the daemon's main: it takes the daemon lock and listens on the
+// socket (ErrRunning if another daemon holds the lock), writes daemon.pid
+// next to it, and serves until a stop request, SIGTERM/SIGINT, ctx ending,
+// or the idle exit. On the way out every warm process is stopped (stdin
+// closed, group killed after the grace period), the socket (if still ours)
+// and pid file are removed, and only then the lock is released. SIGHUP is
+// ignored (the daemon outlives the terminal that started it).
 func Run(ctx context.Context, opts RunOptions) error {
 	path := opts.Socket
 	if path == "" {
@@ -28,11 +29,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 	defer stop()
 	signal.Ignore(syscall.SIGHUP)
 
-	ln, err := Listen(path)
+	ln, err := listen(path)
 	if err != nil {
 		return err
 	}
-	defer ln.Close() // removes the socket file
+	defer ln.Close() // removes the socket file if ours, then releases the lock
 	pidFile := filepath.Join(filepath.Dir(path), "daemon.pid")
 	pid := strconv.Itoa(os.Getpid())
 	if err := os.WriteFile(pidFile, []byte(pid+"\n"), 0o600); err != nil {
@@ -44,5 +45,5 @@ func Run(ctx context.Context, opts RunOptions) error {
 			_ = os.Remove(pidFile)
 		}
 	}()
-	return Serve(ctx, ln, NewManager(Options{Idle: opts.Idle}))
+	return Serve(ctx, socketOnly{ln}, NewManager(Options{Idle: opts.Idle}))
 }
