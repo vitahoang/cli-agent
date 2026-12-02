@@ -80,7 +80,7 @@ func (c *Claude) argv(req backend.Request, warm bool) ([]string, error) {
 		"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
 		sessionFlag, req.SessionID)
 	if req.Model != "" {
-		argv = append(argv, "--model", req.Model)
+		argv = append(argv, "--model="+req.Model) // one argv element: a value starting with "-" is never a flag
 	}
 	if req.NoMCP {
 		argv = append(argv, "--strict-mcp-config")

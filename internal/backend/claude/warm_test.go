@@ -27,10 +27,10 @@ func TestWarmCommand(t *testing.T) {
 	}{
 		{"new", backend.Request{Mode: "manual", SessionID: sid}, []string{"--session-id", sid}},
 		{"resume", backend.Request{Mode: "manual", SessionID: sid, Resume: true}, []string{"--resume", sid}},
-		{"model", backend.Request{Mode: "manual", SessionID: sid, Model: "opus"}, []string{"--session-id", sid, "--model", "opus"}},
+		{"model", backend.Request{Mode: "manual", SessionID: sid, Model: "opus"}, []string{"--session-id", sid, "--model=opus"}},
 		{"nomcp", backend.Request{Mode: "manual", SessionID: sid, NoMCP: true}, []string{"--session-id", sid, "--strict-mcp-config"}},
 		{"both", backend.Request{Mode: "manual", SessionID: sid, Resume: true, Model: "m", NoMCP: true},
-			[]string{"--resume", sid, "--model", "m", "--strict-mcp-config"}},
+			[]string{"--resume", sid, "--model=m", "--strict-mcp-config"}},
 	}
 	for _, c := range cases {
 		got, err := b.WarmCommand(c.req)
@@ -52,7 +52,7 @@ func TestCommandModelNoMCP(t *testing.T) {
 	got, err := New().Command(backend.Request{Prompt: "p", Mode: "plan", SessionID: sid, Model: "sonnet", NoMCP: true})
 	want := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
 		"--include-partial-messages", "--permission-mode", "plan", "--permission-prompts", "none",
-		"--session-id", sid, "--model", "sonnet", "--strict-mcp-config"}
+		"--session-id", sid, "--model=sonnet", "--strict-mcp-config"}
 	if err != nil || !reflect.DeepEqual(got.Argv, want) {
 		t.Errorf("%v %v", got.Argv, err)
 	}
@@ -227,5 +227,56 @@ func TestParseTurnTruncated(t *testing.T) {
 	}
 	if textOf(evs) != "Got it: plum." {
 		t.Errorf("text %q", textOf(evs))
+	}
+}
+
+// A model value starting with "-" must not be taken as a flag.
+func TestModelIsOneArgv(t *testing.T) {
+	got, err := New().WarmCommand(backend.Request{Mode: "manual", SessionID: sid, Model: "--dangerously-skip-permissions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range got.Argv {
+		if a == "--dangerously-skip-permissions" {
+			t.Fatalf("model became a flag: %v", got.Argv)
+		}
+	}
+}
+
+func TestParseControlResponse(t *testing.T) {
+	f, err := os.Open("testdata/warm_setmode_error.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	type res struct {
+		id, errMsg string
+		ok, ctl    bool
+	}
+	var got []res
+	b := New()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		id, ok, msg, ctl := b.ParseControlResponse(sc.Bytes())
+		got = append(got, res{id, msg, ok, ctl})
+	}
+	want := []res{
+		{},
+		{"x", "Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions (bypass_not_launched)", false, true},
+		{"y", "Cannot set permission mode: must be one of acceptEdits, auto, bypassPermissions, default, dontAsk, plan (invalid_mode)", false, true},
+		{"z", "", true, true},
+		{},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %+v\nwant %+v", got, want)
+	}
+	for _, l := range []string{"", "not json", `{"type":"control_response"}`, `{"type":"control_response","response":{"subtype":"weird","request_id":"q"}}`} {
+		id, ok, msg, ctl := b.ParseControlResponse([]byte(l))
+		if ok {
+			t.Errorf("%q: ok (id %q msg %q ctl %v)", l, id, msg, ctl)
+		}
+	}
+	if _, ok, msg, ctl := b.ParseControlResponse([]byte(`{"type":"control_response","response":{"subtype":"error","request_id":"q"}}`)); ok || !ctl || msg == "" {
+		t.Errorf("error without message: ok=%v ctl=%v msg=%q", ok, ctl, msg)
 	}
 }

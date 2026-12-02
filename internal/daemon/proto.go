@@ -7,12 +7,14 @@
 // is closed. One request per connection.
 //
 //	client → daemon (every request carries "v":1):
-//	  {"v":1,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool}
+//	  {"v":1,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
 //	  {"v":1,"op":"ask", …same fields…, "prompt":…}
 //	  {"v":1,"op":"interrupt","key":…}
+//	  {"v":1,"op":"drop","key":…}
 //	  {"v":1,"op":"status"}
 //	  {"v":1,"op":"stop"}
 //	daemon → client:
+//	  {"accepted":true}   (ask only, first frame: request valid, turn slot reserved)
 //	  {"event":{"kind":"text","text":…}}
 //	  {"event":{"kind":"tool","name":…,"summary":…}}
 //	  {"event":{"kind":"status","phase":"connecting|thinking|running|answering","detail":…}}
@@ -21,7 +23,28 @@
 //	  {"event":{"kind":"session","id":…}}
 //	  {"event":{"kind":"done"}}
 //	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"pid":N}]}}
-//	  {"end":{"ok":bool,"session_id":…,"reason":…}}   (always last, exactly once)
+//	  {"end":{"ok":bool,"session_id":…,"reason":…}}   (always last, once)
+//
+// End is missing only when a frame write to the client failed (it stopped
+// reading for WriteTimeout, 60 s): the daemon then interrupts the turn and
+// closes the connection, and the client sees EOF.
+//
+// warm/ask: "session_id" must be a UUID and "model" must not start with "-"
+// (else bad_request). The mode is applied by ask only (warm never changes a
+// live process's mode).
+//
+// "env" is the client's full environment ("K=V" entries, as os.Environ). A
+// process is spawned with it (and its PATH locates the backend binary); a
+// later request whose env differs replaces an idle process. Absent, the
+// daemon's own environment is used. env is never logged nor reported by
+// status.
+//
+// "accepted" is sent as soon as an ask is validated and its process slot is
+// reserved, before any backend start-up, so a client can apply a short
+// liveness timeout to the connection and a long one to the turn. It was
+// added without a version bump: old clients ignore unknown frame fields.
+// status, warm, drop, interrupt and stop answer at once even while a turn
+// is running.
 //
 // A request with another "v" gets {"end":{"ok":false,"reason":"version","v":1}}
 // so a newer client can stop and replace an old daemon.
@@ -47,6 +70,9 @@ const (
 	OpInterrupt = "interrupt"
 	OpStatus    = "status"
 	OpStop      = "stop"
+	// OpDrop stops and forgets key's process if it is idle (busy: ReasonBusy;
+	// no process: ok with ReasonNotRunning).
+	OpDrop = "drop"
 )
 
 // End reasons (End.Reason) for ok=false. ReasonExited and ReasonBadRequest
@@ -62,7 +88,12 @@ const (
 	ReasonSpawn          = "spawn failed"
 	ReasonForbidden      = "forbidden"     // peer is another user
 	ReasonShuttingDown   = "shutting_down" // daemon is exiting
-	ReasonNotRunning     = "not_running"   // interrupt: no turn in flight (ok=true)
+	ReasonNotRunning     = "not_running"   // interrupt/drop: nothing to act on (ok=true)
+	// ReasonModeChangeFailed: the backend refused (or did not confirm) a
+	// permission-mode change and a process with the requested mode could
+	// not be started; details follow after ": ". The turn was not sent.
+	ReasonModeChangeFailed = "mode_change_failed"
+	ReasonInternal         = "internal" // a daemon bug (recovered panic)
 )
 
 // MaxRequestBytes bounds one request line (prompt plus terminal context).
@@ -81,13 +112,17 @@ type Request struct {
 	Model     string `json:"model,omitempty"`
 	NoMCP     bool   `json:"no_mcp,omitempty"`
 	Prompt    string `json:"prompt,omitempty"`
+	// Env is the client's environment (see the package doc). Never logged.
+	Env []string `json:"env,omitempty"`
 }
 
-// Frame is one daemon → client line; exactly one field is set.
+// Frame is one daemon → client line; exactly one field is set
+// (Accepted counts when true).
 type Frame struct {
-	Event  *EventFrame  `json:"event,omitempty"`
-	Status *StatusReply `json:"status,omitempty"`
-	End    *End         `json:"end,omitempty"`
+	Accepted bool         `json:"accepted,omitempty"`
+	Event    *EventFrame  `json:"event,omitempty"`
+	Status   *StatusReply `json:"status,omitempty"`
+	End      *End         `json:"end,omitempty"`
 }
 
 // End terminates a reply. For ask, OK means the turn reached its terminal
@@ -155,25 +190,35 @@ func lookup[K comparable](m map[K]string, name string) (K, bool) {
 	return zero, false
 }
 
-// EncodeEvent returns the wire form of e (nil for an unknown event type).
-func EncodeEvent(e event.Event) *EventFrame {
+// EncodeEvent returns the wire form of e. An unknown event type gives
+// (nil, nil): there is nothing to send. An unknown status phase or error
+// kind is an error rather than a frame DecodeEvent would reject.
+func EncodeEvent(e event.Event) (*EventFrame, error) {
 	switch e := e.(type) {
 	case event.Text:
-		return &EventFrame{Kind: "text", Text: e.S}
+		return &EventFrame{Kind: "text", Text: e.S}, nil
 	case event.Tool:
-		return &EventFrame{Kind: "tool", Name: e.Name, Summary: e.Summary}
+		return &EventFrame{Kind: "tool", Name: e.Name, Summary: e.Summary}, nil
 	case event.Status:
-		return &EventFrame{Kind: "status", Phase: phaseNames[e.Phase], Detail: e.Detail}
+		name, ok := phaseNames[e.Phase]
+		if !ok {
+			return nil, fmt.Errorf("daemon: unknown status phase %d", e.Phase)
+		}
+		return &EventFrame{Kind: "status", Phase: name, Detail: e.Detail}, nil
 	case event.Denied:
-		return &EventFrame{Kind: "denied", Tools: e.Tools}
+		return &EventFrame{Kind: "denied", Tools: e.Tools}, nil
 	case event.Error:
-		return &EventFrame{Kind: "error", Msg: e.Msg, ErrKind: errKindNames[e.Kind]}
+		name, ok := errKindNames[e.Kind]
+		if !ok {
+			return nil, fmt.Errorf("daemon: unknown error kind %d", e.Kind)
+		}
+		return &EventFrame{Kind: "error", Msg: e.Msg, ErrKind: name}, nil
 	case event.Session:
-		return &EventFrame{Kind: "session", ID: e.ID}
+		return &EventFrame{Kind: "session", ID: e.ID}, nil
 	case event.Done:
-		return &EventFrame{Kind: "done"}
+		return &EventFrame{Kind: "done"}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // DecodeEvent turns a wire frame back into an event.

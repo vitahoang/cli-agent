@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +26,13 @@ import (
 //
 // Env of the fake:
 //
-//	FAKE_SPAWN_LOG  one JSON line {argv,pid} appended per spawn
+//	FAKE_SPAWN_LOG  one JSON line {argv,pid,mark} appended per spawn (mark: $FAKE_MARK)
 //	FAKE_STDIN_LOG  every stdin line appended as received
 //	FAKE_STARTUP    sleep this long before reading stdin
+//	FAKE_SETMODE    how set_permission_mode is answered (after a noise line and a
+//	                stray control_response for another id): "" success;
+//	                "fail:<m1>|<m2>" an error response for those modes (the real
+//	                CLI's shape); "silent" no response at all
 //	FAKE_WARM_TURNS per-spawn plans separated by ';' (the last repeats), each a
 //	                comma list of per-turn behaviours (the last repeats):
 //	                t1, t2   replay turn 1/2 of warm_two_turns.jsonl
@@ -35,6 +40,10 @@ import (
 //	                ignore   interrupt fixture head, then never ends the turn
 //	                die      half a turn, "boom" on stderr, exit 3
 //	                unknown  error.jsonl (unknown session result)
+//	                exitunknown  (first item of a plan only) at start-up, before
+//	                         reading stdin: error.jsonl, then exit 1 (a bad --resume)
+//	                big      like slow, but the head carries ~4 MB of text deltas
+//	                noisy    "old-noise" on stderr, then t1
 func TestMain(m *testing.M) {
 	if os.Getenv("CLI_AGENT_FAKE_WARM") != "" {
 		fakeWarm()
@@ -120,12 +129,17 @@ type ctlMsg struct {
 func fakeWarm() {
 	spawnLog := os.Getenv("FAKE_SPAWN_LOG")
 	n := countLines(spawnLog)
-	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid()})
+	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid(), "mark": os.Getenv("FAKE_MARK")})
 	appendLine(spawnLog, string(b)+"\n")
+	plan := strings.Split(pick(os.Getenv("FAKE_WARM_TURNS"), ";", n), ",")
+	if plan[0] == "exitunknown" {
+		b, _ := os.ReadFile(fixDir() + "error.jsonl")
+		os.Stdout.Write(b)
+		os.Exit(1)
+	}
 	if d, err := time.ParseDuration(os.Getenv("FAKE_STARTUP")); err == nil {
 		time.Sleep(d)
 	}
-	plan := strings.Split(pick(os.Getenv("FAKE_WARM_TURNS"), ";", n), ",")
 	twoTurns := chunks("warm_two_turns.jsonl")
 	intHead, intTail := splitAt("warm_interrupt.jsonl", `"type":"control_response"`)
 
@@ -151,6 +165,18 @@ func fakeWarm() {
 			var m ctlMsg
 			_ = json.Unmarshal([]byte(l), &m)
 			if m.Type == "control_request" && m.Request.Subtype == "set_permission_mode" {
+				setMode := os.Getenv("FAKE_SETMODE")
+				if setMode == "silent" {
+					continue
+				}
+				out.WriteString(`{"type":"system","subtype":"status","status":null}` + "\n")
+				out.WriteString(`{"type":"control_response","response":{"subtype":"error","request_id":"stray","error":"stray"}}` + "\n")
+				failing := strings.Split(strings.TrimPrefix(setMode, "fail:"), "|")
+				if strings.HasPrefix(setMode, "fail:") && slices.Contains(failing, m.Request.Mode) {
+					fmt.Fprintf(out, `{"type":"control_response","response":{"subtype":"error","request_id":%q,"error":"Cannot set permission mode to %s because the session was not launched with --dangerously-skip-permissions","error_code":"bypass_not_launched"}}`+"\n",
+						m.RequestID, m.Request.Mode)
+					continue
+				}
 				fmt.Fprintf(out, `{"type":"control_response","response":{"subtype":"success","request_id":%q,"response":{"mode":%q}}}`+"\n",
 					m.RequestID, m.Request.Mode)
 				continue
@@ -176,19 +202,27 @@ func fakeWarm() {
 		case "unknown":
 			b, _ := os.ReadFile(fixDir() + "error.jsonl")
 			out.Write(b)
+		case "noisy":
+			fmt.Fprint(os.Stderr, "old-noise")
+			out.WriteString(twoTurns[0])
 		case "die":
 			head := strings.SplitAfterN(twoTurns[0], "\n", 6)
 			out.WriteString(strings.Join(head[:5], ""))
 			fmt.Fprint(os.Stderr, "boom")
 			os.Exit(3)
-		case "slow", "ignore":
+		case "slow", "ignore", "big":
 			out.WriteString(intHead)
+			if kind == "big" {
+				delta := `{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"` +
+					strings.Repeat("x", 1024) + `"}}}` + "\n"
+				out.WriteString(strings.Repeat(delta, 4096))
+			}
 			for {
 				m, ok := next()
 				if !ok {
 					os.Exit(0)
 				}
-				if kind == "slow" && m.Type == "control_request" && m.Request.Subtype == "interrupt" {
+				if kind != "ignore" && m.Type == "control_request" && m.Request.Subtype == "interrupt" {
 					out.WriteString(intTail)
 					break
 				}
@@ -210,7 +244,7 @@ type harness struct {
 	mgr                *Manager
 	cancel             context.CancelFunc
 	served             chan error
-	cwd                string
+	cwd, bin           string
 }
 
 type hopt func(*Options)
@@ -219,6 +253,7 @@ func newHarness(t *testing.T, turns string, opts ...hopt) *harness {
 	t.Helper()
 	h := &harness{t: t}
 	bin := t.TempDir()
+	h.bin = bin
 	if err := os.Symlink(os.Args[0], filepath.Join(bin, "claude")); err != nil {
 		t.Fatal(err)
 	}
@@ -302,6 +337,10 @@ func (h *harness) collect(r *bufio.Reader) ([]event.Event, End) {
 			h.t.Fatalf("reading frame: %v (events so far %v)", err, evs)
 		}
 		switch {
+		case f.Accepted:
+			if len(evs) > 0 {
+				h.t.Fatalf("accepted after events %v", evs)
+			}
 		case f.Event != nil:
 			e, err := DecodeEvent(*f.Event)
 			if err != nil {

@@ -16,22 +16,41 @@ import (
 // requestTimeout bounds how long a client may take to send its request line.
 const requestTimeout = 10 * time.Second
 
+// Accept back-off on temporary errors (EMFILE, ENFILE, ...).
+const (
+	acceptRetryMin = 5 * time.Millisecond
+	acceptRetryMax = time.Second
+)
+
 // Serve accepts connections on ln (one goroutine each, one request per
 // connection) until ctx ends, a stop request arrives, the listener fails, or
-// mgr has held no process for its idle period. It then closes ln, stops every
-// warm process (stdin closed, group killed after the grace period), closes
-// open connections and waits for all its goroutines before returning. Serve
-// returns nil except on a listener failure.
+// mgr has held no process for its idle period. Temporary accept errors (out
+// of file descriptors) are retried with back-off. It then closes ln, stops
+// every warm process (stdin closed, group killed after the grace period),
+// closes open connections and waits for all its goroutines before
+// returning. Serve returns nil except on a listener failure.
 func Serve(ctx context.Context, ln net.Listener, mgr *Manager) error {
 	s := &server{m: mgr, conns: map[net.Conn]struct{}{}}
 	acceptErr := make(chan error, 1)
+	quit := make(chan struct{})
 	go func() {
+		var delay time.Duration
 		for {
 			c, err := ln.Accept()
 			if err != nil {
+				var te interface{ Temporary() bool }
+				if errors.As(err, &te) && te.Temporary() {
+					delay = min(max(2*delay, acceptRetryMin), acceptRetryMax)
+					select {
+					case <-time.After(delay):
+						continue
+					case <-quit:
+					}
+				}
 				acceptErr <- err
 				return
 			}
+			delay = 0
 			if !s.track(c) {
 				c.Close()
 				continue
@@ -69,10 +88,14 @@ loop:
 			break loop
 		}
 	}
+	close(quit)
 	ln.Close()
 	if accepting {
 		if e := <-acceptErr; err == nil && !errors.Is(e, net.ErrClosed) {
-			err = e
+			var te interface{ Temporary() bool }
+			if !errors.As(e, &te) || !te.Temporary() {
+				err = e
+			}
 		}
 	}
 	mgr.shutdown()
@@ -107,8 +130,15 @@ func (s *server) untrack(c net.Conn) {
 	c.Close()
 }
 
-// closeAll closes the connections still waiting for a request; connections
-// streaming a turn end by themselves once their process is stopped.
+func (s *server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// closeAll wakes every connection's pending read: ones still waiting for a
+// request get ReasonShuttingDown; a streaming ask sees its client "gone",
+// which interrupts the turn while the process is being stopped.
 func (s *server) closeAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,55 +148,98 @@ func (s *server) closeAll() {
 	}
 }
 
-func (s *server) send(c net.Conn, f Frame) error {
-	_ = c.SetWriteDeadline(time.Now().Add(s.m.o.WriteTimeout))
-	return WriteFrame(c, f)
+// conn is one client connection, used by its handler goroutine only.
+// After any failed write the connection is closed and nothing more is
+// written (in particular no End frame: a client that stalled for
+// WriteTimeout gets EOF instead).
+type conn struct {
+	net.Conn
+	timeout     time.Duration
+	dead, ended bool
 }
 
-func (s *server) end(c net.Conn, e End) { _ = s.send(c, Frame{End: &e}) }
+var errConnDead = errors.New("daemon: connection closed after a failed write")
 
-func (s *server) handle(c net.Conn) {
-	if uid, err := s.m.o.PeerUID(c); err != nil || uid != s.m.o.UID {
-		s.end(c, End{Reason: ReasonForbidden})
+func (c *conn) send(f Frame) error {
+	if c.dead {
+		return errConnDead
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(c.timeout))
+	if err := WriteFrame(c.Conn, f); err != nil {
+		c.dead = true
+		c.Conn.Close()
+		return err
+	}
+	return nil
+}
+
+// end writes the End frame, once.
+func (c *conn) end(e End) {
+	if c.ended {
 		return
 	}
-	_ = c.SetReadDeadline(time.Now().Add(requestTimeout))
-	br := bufio.NewReader(c)
+	c.ended = true
+	_ = c.send(Frame{End: &e})
+}
+
+func (s *server) handle(nc net.Conn) {
+	c := &conn{Conn: nc, timeout: s.m.o.WriteTimeout}
+	defer func() {
+		// A daemon bug must not take every warm session down with it. The
+		// panic value may carry request data (a prompt), so it is not
+		// logged or sent; the client falls back to the cold path.
+		if r := recover(); r != nil {
+			c.end(End{Reason: ReasonInternal})
+		}
+	}()
+	if uid, err := s.m.o.PeerUID(nc); err != nil || uid != s.m.o.UID {
+		c.end(End{Reason: ReasonForbidden})
+		return
+	}
+	_ = nc.SetReadDeadline(time.Now().Add(requestTimeout))
+	br := bufio.NewReader(nc)
 	req, err := ReadRequest(br)
 	if err != nil {
-		if !errors.Is(err, io.EOF) {
-			s.end(c, badRequest("%v", err))
+		switch {
+		case s.isClosed():
+			c.end(End{Reason: ReasonShuttingDown})
+		case !errors.Is(err, io.EOF):
+			c.end(badRequest("%v", err))
 		}
 		return
 	}
 	if req.V != Version {
-		s.end(c, End{Reason: ReasonVersion, V: Version})
+		c.end(End{Reason: ReasonVersion, V: Version})
 		return
 	}
-	_ = c.SetReadDeadline(time.Time{})
+	_ = nc.SetReadDeadline(time.Time{})
 	switch req.Op {
 	case OpWarm:
-		s.end(c, s.m.Warm(req))
+		c.end(s.m.Warm(req))
 	case OpAsk:
 		s.ask(c, br, req)
 	case OpInterrupt:
-		s.end(c, s.m.Interrupt(req.Key))
+		c.end(s.m.Interrupt(req.Key))
+	case OpDrop:
+		c.end(s.m.Drop(req.Key))
 	case OpStatus:
-		if s.send(c, Frame{Status: &StatusReply{Processes: s.m.Status()}}) == nil {
-			s.end(c, End{OK: true})
+		if c.send(Frame{Status: &StatusReply{Processes: s.m.Status()}}) == nil {
+			c.end(End{OK: true})
 		}
 	case OpStop:
-		s.end(c, End{OK: true})
+		c.end(End{OK: true})
 		s.m.requestStop()
 	default:
-		s.end(c, badRequest("unknown op %q", req.Op))
+		c.end(badRequest("unknown op %q", req.Op))
 	}
 }
 
-// ask streams one turn. Anything the client sends after its request, or the
+// ask streams one turn: {"accepted":true} once the slot is reserved, the
+// events, then End. Anything the client sends after its request, or the
 // client closing its end (including a half-close), counts as a disconnect
-// and interrupts the turn.
-func (s *server) ask(c net.Conn, br *bufio.Reader, req Request) {
+// and interrupts the turn; so does a failed frame write (the connection is
+// then closed and End never written).
+func (s *server) ask(c *conn, br *bufio.Reader, req Request) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var watch sync.WaitGroup
 	watch.Add(1)
@@ -175,17 +248,18 @@ func (s *server) ask(c net.Conn, br *bufio.Reader, req Request) {
 		_, _ = br.ReadByte()
 		cancel()
 	}()
-	end := s.m.Ask(ctx, req, func(e event.Event) error {
-		f := EncodeEvent(e)
-		if f == nil {
-			return nil
+	accepted := func() error { return c.send(Frame{Accepted: true}) }
+	end := s.m.ask(ctx, req, accepted, func(e event.Event) error {
+		f, err := EncodeEvent(e)
+		if err != nil || f == nil {
+			return nil // nothing the client could decode; skip it
 		}
-		if err := s.send(c, Frame{Event: f}); err != nil {
+		if err := c.send(Frame{Event: f}); err != nil {
 			return fmt.Errorf("client gone: %w", err)
 		}
 		return nil
 	})
-	s.end(c, end)
+	c.end(end)
 	_ = c.SetReadDeadline(time.Now()) // release the watcher
 	watch.Wait()
 	cancel()

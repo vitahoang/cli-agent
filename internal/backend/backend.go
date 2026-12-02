@@ -94,6 +94,12 @@ type Warmer interface {
 	// EncodeInterrupt returns a newline-terminated control request that
 	// interrupts the running turn.
 	EncodeInterrupt(requestID string) []byte
+	// ParseControlResponse inspects one stdout line. isControl reports
+	// whether it is a control response at all; requestID is the request it
+	// answers, ok whether the request succeeded, errMsg the backend's reason
+	// when it did not. A caller that changes the mode must wait for ok on
+	// its request id: a refused change leaves the old mode in force.
+	ParseControlResponse(line []byte) (requestID string, ok bool, errMsg string, isControl bool)
 	// ParseTurn reads exactly one turn from a continuous stream and sends
 	// the same events as Parse. It returns right after the turn's terminal
 	// event (Done or Error), leaving r at the next line, so it can be called

@@ -29,7 +29,11 @@ func TestEventRoundTrip(t *testing.T) {
 	}
 	for _, e := range cases {
 		var buf bytes.Buffer
-		if err := WriteFrame(&buf, Frame{Event: EncodeEvent(e)}); err != nil {
+		ef, err := EncodeEvent(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteFrame(&buf, Frame{Event: ef}); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.HasSuffix(buf.String(), "\n") || strings.Count(buf.String(), "\n") != 1 {
@@ -48,7 +52,8 @@ func TestEventRoundTrip(t *testing.T) {
 
 func TestEventWireShape(t *testing.T) {
 	var buf bytes.Buffer
-	_ = WriteFrame(&buf, Frame{Event: EncodeEvent(event.Error{Msg: "x", Kind: event.ErrInterrupted})})
+	ef, _ := EncodeEvent(event.Error{Msg: "x", Kind: event.ErrInterrupted})
+	_ = WriteFrame(&buf, Frame{Event: ef})
 	want := `{"event":{"kind":"error","msg":"x","error_kind":"interrupted"}}` + "\n"
 	if buf.String() != want {
 		t.Errorf("got %s want %s", buf.String(), want)
@@ -57,6 +62,22 @@ func TestEventWireShape(t *testing.T) {
 	_ = WriteFrame(&buf, Frame{End: &End{OK: true, SessionID: "s"}})
 	if want := `{"end":{"ok":true,"session_id":"s"}}` + "\n"; buf.String() != want {
 		t.Errorf("got %s want %s", buf.String(), want)
+	}
+	buf.Reset()
+	_ = WriteFrame(&buf, Frame{Accepted: true})
+	if want := `{"accepted":true}` + "\n"; buf.String() != want {
+		t.Errorf("got %s want %s", buf.String(), want)
+	}
+}
+
+func TestEncodeEventRejectsUnknown(t *testing.T) {
+	for _, e := range []event.Event{event.Status{Phase: event.StatusPhase(99)}, event.Error{Msg: "x", Kind: event.ErrKind(99)}} {
+		if f, err := EncodeEvent(e); err == nil {
+			t.Errorf("%#v: encoded as %+v, want error", e, f)
+		}
+	}
+	if f, err := EncodeEvent(nil); f != nil || err != nil {
+		t.Errorf("nil event: %+v %v", f, err)
 	}
 }
 
@@ -74,18 +95,18 @@ func TestDecodeEventRejectsUnknown(t *testing.T) {
 
 func TestRequestRoundTrip(t *testing.T) {
 	req := Request{V: Version, Op: OpAsk, Key: "k", Backend: "claude", Mode: "manual", SessionID: "s",
-		Resume: true, Cwd: "/tmp", Model: "opus", NoMCP: true, Prompt: "hi\nthere"}
+		Resume: true, Cwd: "/tmp", Model: "opus", NoMCP: true, Prompt: "hi\nthere", Env: []string{"A=1", "PATH=/bin"}}
 	var buf bytes.Buffer
 	if err := WriteRequest(&buf, req); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{`"v":1`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`} {
+	for _, k := range []string{`"v":1`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`, `"env":["A=1","PATH=/bin"]`} {
 		if !strings.Contains(buf.String(), k) {
 			t.Errorf("%s lacks %s", buf.String(), k)
 		}
 	}
 	got, err := ReadRequest(bufio.NewReader(&buf))
-	if err != nil || got != req {
+	if err != nil || !reflect.DeepEqual(got, req) {
 		t.Errorf("%+v %v", got, err)
 	}
 }

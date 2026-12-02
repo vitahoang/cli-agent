@@ -39,3 +39,22 @@ Record command (stdin stays open; JSON lines are written to it as described):
   Output ends with a `control_response`, a synthetic `user` event and a
   `result` with subtype `error_during_execution`, `is_error: true`,
   `errors: ["[ede_diagnostic] result_type=user ..."]`.
+
+## Permission-mode control fixture (W2 review)
+
+`warm_setmode_error.jsonl`: Claude Code 2.1.334, empty cwd, no model call
+(control requests never reach the API). Hook output trimmed, ids scrubbed.
+
+    claude -p --input-format stream-json --output-format stream-json --verbose \
+      --permission-mode manual --permission-prompts none
+
+stdin lines, in order:
+`{"type":"control_request","request_id":"x","request":{"subtype":"set_permission_mode","mode":"bypassPermissions"}}`,
+the same with `"request_id":"y"` and `"mode":"bogus"`, then `"request_id":"z"`
+with `"mode":"plan"`; stdin then closed (the process exits 0).
+A refused change is a `control_response` whose `response.subtype` is
+`"error"`, with `response.error` (message) and `response.error_code`
+(`bypass_not_launched`: bypassPermissions needs the process to be *launched*
+with it; `invalid_mode`). A success echoes the mode and is followed by a
+`system/status` line carrying `permissionMode`. (Not shown: `"mode":"manual"`
+is accepted and reported back as `"default"`.)

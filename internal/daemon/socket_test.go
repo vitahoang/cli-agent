@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestSocketPath(t *testing.T) {
@@ -101,5 +103,52 @@ func TestListenKeepsLiveSocket(t *testing.T) {
 		t.Fatal("live socket removed:", err)
 	} else {
 		c.Close()
+	}
+}
+
+// Item 5: the daemon.lock flock, not a connect probe, decides who runs.
+func TestListenRefusedWhileLockHeld(t *testing.T) {
+	dir := shortDir(t)
+	f, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := Listen(filepath.Join(dir, "daemon.sock")); !errors.Is(err, ErrRunning) {
+		if ln != nil {
+			ln.Close()
+		}
+		t.Fatalf("Listen under a held lock: %v", err)
+	}
+	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	ln, err := Listen(filepath.Join(dir, "daemon.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+}
+
+// Closing removes the socket path only while it is still ours.
+func TestListenCloseKeepsForeignSocket(t *testing.T) {
+	path := filepath.Join(shortDir(t), "daemon.sock")
+	ln, err := Listen(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	other, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer other.Close()
+	ln.Close()
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("foreign socket removed: %v", err)
 	}
 }

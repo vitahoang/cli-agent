@@ -1,0 +1,5 @@
+{"type":"system","subtype":"hook_started","hook_id":"00000000-0000-4000-8000-0000000000a1","hook_name":"SessionStart:startup","hook_event":"SessionStart","uuid":"00000000-0000-4000-8000-0000000000a2","session_id":"00000000-0000-4000-8000-0000000000aa"}
+{"type":"control_response","response":{"subtype":"error","request_id":"x","error":"Cannot set permission mode to bypassPermissions because the session was not launched with --dangerously-skip-permissions","error_code":"bypass_not_launched"}}
+{"type":"control_response","response":{"subtype":"error","request_id":"y","error":"Cannot set permission mode: must be one of acceptEdits, auto, bypassPermissions, default, dontAsk, plan","error_code":"invalid_mode"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"z","response":{"mode":"plan"}}}
+{"type":"system","subtype":"status","status":null,"permissionMode":"plan","uuid":"00000000-0000-4000-8000-0000000000a3","session_id":"00000000-0000-4000-8000-0000000000aa"}
