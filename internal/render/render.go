@@ -192,6 +192,10 @@ func (r *Renderer) Handle(e event.Event) {
 	case event.Error:
 		terminal = true
 		r.breakLine(&b)
+		if e.Kind == event.ErrInterrupted {
+			r.styled(&b, ansiDim, "⏹ interrupted\n")
+			break
+		}
 		r.styled(&b, ansiRed, "✗ "+strings.TrimRight(clean(e.Msg), "\r\n")+"\n")
 	case event.Done:
 		terminal = true

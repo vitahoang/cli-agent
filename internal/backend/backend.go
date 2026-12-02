@@ -3,6 +3,7 @@
 package backend
 
 import (
+	"bufio"
 	"io"
 	"sort"
 	"sync"
@@ -32,6 +33,8 @@ type Request struct {
 	Mode      string
 	SessionID string // preset id (new session) or id to resume
 	Resume    bool
+	Model     string // optional model name; empty means the CLI default
+	NoMCP     bool   // do not load MCP servers from user/project config
 }
 
 // Invocation is a process to run: Argv[0] is the binary; Stdin, when not
@@ -74,6 +77,33 @@ type Backend interface {
 	// ModeChangeOnResume reports whether a resumed session may use a
 	// different mode than the one it started with.
 	ModeChangeOnResume() bool
+}
+
+// Warmer is implemented by backends that can keep one process alive across
+// turns (stream-json on stdin and stdout). Callers type-assert a Backend.
+type Warmer interface {
+	// WarmCommand builds the long-lived process: like Command, same session
+	// and mode rules, but the prompt is not on stdin (Invocation.Stdin is
+	// empty); turns are sent later as EncodeTurn lines.
+	WarmCommand(req Request) (Invocation, error)
+	// EncodeTurn returns one newline-terminated JSON line carrying prompt.
+	EncodeTurn(prompt string) []byte
+	// EncodeSetMode returns a newline-terminated control request switching
+	// the permission mode; it errors if mode is not in Modes().
+	EncodeSetMode(mode string, requestID string) ([]byte, error)
+	// EncodeInterrupt returns a newline-terminated control request that
+	// interrupts the running turn.
+	EncodeInterrupt(requestID string) []byte
+	// ParseTurn reads exactly one turn from a continuous stream and sends
+	// the same events as Parse. It returns right after the turn's terminal
+	// event (Done or Error), leaving r at the next line, so it can be called
+	// repeatedly on the same reader. Control responses and status lines left
+	// over from earlier exchanges are skipped. A turn interrupted via
+	// EncodeInterrupt ends with Error{Kind: event.ErrInterrupted}. If the
+	// stream ends before the terminal event (process died), it returns
+	// io.EOF itself (not wrapped) and emits no terminal event; other read
+	// errors are returned as is. Like Parse, it never closes out.
+	ParseTurn(r *bufio.Reader, out chan<- event.Event) error
 }
 
 var (

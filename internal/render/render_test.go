@@ -53,6 +53,8 @@ func TestGolden(t *testing.T) {
 			yellow + "⚠ 1 action(s) denied in this mode (Edit) — Shift+Tab to change mode" + reset + "\n"},
 		{"error nocolor", false, []event.Event{event.Error{Msg: "boom"}}, "✗ boom\n"},
 		{"error color", true, []event.Event{event.Text{S: "x"}, event.Error{Msg: "boom"}}, "x\n" + red + "✗ boom" + reset + "\n"},
+		{"interrupted nocolor", false, []event.Event{event.Text{S: "x"}, event.Error{Msg: "m", Kind: event.ErrInterrupted}}, "x\n⏹ interrupted\n"},
+		{"interrupted color", true, []event.Event{event.Error{Msg: "m", Kind: event.ErrInterrupted}}, dim + "⏹ interrupted" + reset + "\n"},
 		{"session silent", false, []event.Event{event.Session{ID: "abc"}}, ""},
 		{"done finishes", false, []event.Event{event.Text{S: "a"}, event.Done{}}, "a\n"},
 		{"single trailing newline", false, texts("a\n"), "a\n"},

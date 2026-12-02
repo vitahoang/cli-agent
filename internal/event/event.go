@@ -53,6 +53,10 @@ const (
 	// ErrNotLoggedIn: the backend CLI is not authenticated. Backends detect
 	// this heuristically from message text, so it may be missed.
 	ErrNotLoggedIn
+	// ErrInterrupted: the turn was cut short because the caller asked the
+	// backend to interrupt it (warm processes). Not a failure to alarm the
+	// user about; renderers show it dimmed.
+	ErrInterrupted
 )
 
 // Error is a failure to show the user. It is terminal: no Done follows.

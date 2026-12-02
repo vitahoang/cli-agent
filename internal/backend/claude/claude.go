@@ -43,6 +43,16 @@ func (*Claude) ModeChangeOnResume() bool { return true }
 // visible in ps and the prompt can carry terminal context. A leading "-" in
 // the prompt is therefore never taken as a flag.
 func (c *Claude) Command(req backend.Request) (backend.Invocation, error) {
+	argv, err := c.argv(req, false)
+	if err != nil {
+		return backend.Invocation{}, err
+	}
+	return backend.Invocation{Argv: argv, Stdin: req.Prompt}, nil
+}
+
+// argv validates req and builds the command line; warm adds
+// --input-format stream-json.
+func (c *Claude) argv(req backend.Request, warm bool) ([]string, error) {
 	known := false
 	for _, m := range c.Modes() {
 		if m.Name == req.Mode {
@@ -50,24 +60,32 @@ func (c *Claude) Command(req backend.Request) (backend.Invocation, error) {
 		}
 	}
 	if !known {
-		return backend.Invocation{}, fmt.Errorf("claude: unknown mode %q", req.Mode)
+		return nil, fmt.Errorf("claude: unknown mode %q", req.Mode)
 	}
 	if req.SessionID == "" {
 		if req.Resume {
-			return backend.Invocation{}, errors.New("claude: resume needs a session id")
+			return nil, errors.New("claude: resume needs a session id")
 		}
-		return backend.Invocation{}, errors.New("claude: new session needs a preset session id")
+		return nil, errors.New("claude: new session needs a preset session id")
 	}
 	sessionFlag := "--session-id"
 	if req.Resume {
 		sessionFlag = "--resume"
 	}
-	return backend.Invocation{
-		Argv: []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
-			"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
-			sessionFlag, req.SessionID},
-		Stdin: req.Prompt,
-	}, nil
+	argv := []string{"claude", "-p"}
+	if warm {
+		argv = append(argv, "--input-format", "stream-json")
+	}
+	argv = append(argv, "--output-format", "stream-json", "--verbose",
+		"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
+		sessionFlag, req.SessionID)
+	if req.Model != "" {
+		argv = append(argv, "--model", req.Model)
+	}
+	if req.NoMCP {
+		argv = append(argv, "--strict-mcp-config")
+	}
+	return argv, nil
 }
 
 // LoginHint is the command that signs in.
@@ -130,11 +148,13 @@ func (p *parser) status(st event.Status) {
 	}
 }
 
-func (p *parser) handle(raw string) {
+// handle maps one output line to events. It reports whether the line was a
+// result line, i.e. the turn's terminal event was sent.
+func (p *parser) handle(raw string) (terminal bool) {
 	out := p.out
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return
+		return false
 	}
 	var l envelope
 	if err := json.Unmarshal([]byte(trimmed), &l); err != nil {
@@ -215,11 +235,25 @@ func (p *parser) handle(raw string) {
 		}
 		if !l.IsError {
 			out <- event.Done{}
-			return
+			return true
 		}
 		msg := errorMessage(l)
-		out <- event.Error{Msg: msg, Kind: classify(msg)}
+		kind := classify(msg)
+		if interrupted(l, msg) {
+			kind = event.ErrInterrupted
+		}
+		out <- event.Error{Msg: msg, Kind: kind}
+		return true
 	}
+	return false
+}
+
+// interrupted reports whether a result error is the outcome of an interrupt
+// control request: the CLI tags it with an "[ede_diagnostic]" error, or
+// subtype error_during_execution with result_type=user.
+func interrupted(l envelope, msg string) bool {
+	return strings.Contains(msg, "[ede_diagnostic]") ||
+		(l.Subtype == "error_during_execution" && strings.Contains(msg, "result_type=user"))
 }
 
 func errorMessage(l envelope) string {
