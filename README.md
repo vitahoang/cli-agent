@@ -239,6 +239,20 @@ The shell layer is thin: keys, marker and Enter handling. Everything else lives 
 
 Design docs live in [`docs/`](docs/): the [spec](docs/specs/2026-12-01-cli-agent-design.md), the [glossary](docs/GLOSSARY.md), [ADRs](docs/adr/) and [plans](docs/plans/).
 
+## Roadmap
+
+| Milestone | Scope | State |
+|---|---|---|
+| **1. Core + Claude + zsh** | Go core, Claude Code backend, zsh integration, terminal context with redaction, status line | ✅ done |
+| **Warm sessions** | background daemon keeps the backend running between messages, pre-warmed when agent mode turns on; idle timeout | 🚧 in progress |
+| **2. More shells** | bash (≥ 4.4, with ble.sh support), fish (≥ 3.4), PowerShell 7.2+ on Windows, macOS and Linux | planned |
+| **3. More backends** | Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, and user-defined custom backends; each with its own native permission modes; `Alt+A` / `/agent` to switch | planned |
+| **4. Releases** | GoReleaser builds; Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery; `install.sh` / `install.ps1` with `--dry-run` and `--uninstall`; CI on Linux, macOS and Windows | planned |
+
+Later ideas: terminal context from Kitty, WezTerm and Ghostty scrollback (not only tmux), Markdown rendering for replies, a demo GIF, more backends (Cursor, Aider, Qwen, Amp) and shells (nushell).
+
+The order and details come from the [design spec](docs/specs/2026-12-01-cli-agent-design.md#9-delivery-order-user). Suggestions are welcome in issues.
+
 ## Development
 
 ```sh
