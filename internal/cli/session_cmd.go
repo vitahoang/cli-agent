@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/vitahoang/cli-agent/internal/daemon"
 
 	"github.com/vitahoang/cli-agent/internal/session"
 )
@@ -103,8 +106,24 @@ func runReset(env Env, args []string) int {
 		return 1
 	}
 	_ = st.Delete(pendingKey(key)) // a pre-warmed id belongs to the old conversation
+	dropWarm(env, key)
 	fmt.Fprintf(env.Stdout, "✦ new conversation for %s\n", tildeHome(folder, homeDir(env)))
 	return 0
+}
+
+// resetDropWait bounds the drop reset sends to the daemon.
+const resetDropWait = 500 * time.Millisecond
+
+// dropWarm asks a running daemon to forget key's warm process (it holds the
+// old conversation). Errors are ignored: no daemon means nothing to drop,
+// and one is never started for this.
+func dropWarm(env Env, key string) {
+	if !daemonSupported() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resetDropWait)
+	defer cancel()
+	_, _ = daemon.Client{Socket: socketFor(env)}.Drop(ctx, key)
 }
 
 // tildeHome shows a leading $HOME as "~". home is resolved (symlinks, Clean)

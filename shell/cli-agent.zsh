@@ -23,7 +23,8 @@
 #
 # Sourcing spawns no process: the binary is called only when agent mode is
 # first turned on (backends, modes), to pre-warm the backend in the background
-# (`cli-agent warm`; CLI_AGENT_NO_WARM=1 disables it), and when a line is sent. Sourcing it again
+# (`cli-agent warm` on toggle, on backend switch and after /new;
+# CLI_AGENT_NO_WARM=1 disables it), and when a line is sent. Sourcing it again
 # (`source ~/.zshrc`) keeps the current state, agent mode included.
 #
 # Function bodies avoid option-dependent syntax (they are parsed with the
@@ -504,7 +505,7 @@ _cli_agent_accept() { # orig-widget [args]
   _cli_agent_hist_add "$msg"
   local arg=${${line##/[a-z]##}##[[:space:]]#}
   case $line in
-    /new)  _cli_agent_run reset --backend $_cli_agent_backend ;;
+    /new)  _cli_agent_run reset --backend $_cli_agent_backend; _cli_agent_warm ;;
     /exit) BUFFER=""; _cli_agent_turn_off; _cli_agent_marker ;;
     /help) BUFFER=""; _cli_agent_help ;;
     /agent|/agent[[:space:]]*) BUFFER=""; _cli_agent_slash_agent "$arg"; _cli_agent_marker ;;

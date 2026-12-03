@@ -576,6 +576,20 @@ test_switch_backend_prewarms() {
   wait_log "warm | --backend | codex | --mode | suggest" || return 1
 }
 
+test_slash_new_rewarms() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line /new
+  t_expect "new conversation" || return 1
+  # reset first, then a fresh warm process for the new conversation
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  log_calls
+  local -a seq=(${(M)reply:#(reset|warm)*})
+  is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;reset | --backend | claude;warm | --backend | claude | --mode | manual" "call order" || return 1
+}
+
 test_no_warm_opt_out() {
   t_start "" "" CLI_AGENT_NO_WARM=1 || return 1
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1

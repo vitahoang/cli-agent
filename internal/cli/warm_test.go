@@ -933,3 +933,30 @@ func TestAskVersionRestartWaitsForSlowStop(t *testing.T) {
 		t.Fatalf("spawns=%d err=%q", len(w.spawns()), w.err.String())
 	}
 }
+
+// reset drops the conversation's warm process (it belongs to the old
+// conversation), so the next warm starts a fresh one at once.
+func TestResetDropsWarmProcess(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("ask", "--mode", "manual", "--", "one"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if rc := w.run("reset"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	procs, err := daemon.Client{Socket: w.sock}.Status()
+	if err != nil || len(procs) != 0 {
+		t.Fatalf("procs=%v err=%v", procs, err)
+	}
+}
+
+// reset never starts a daemon.
+func TestResetWithoutDaemonStartsNone(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if rc := w.run("reset"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if _, err := os.Stat(w.sock); err == nil {
+		t.Fatal("reset started a daemon")
+	}
+}
