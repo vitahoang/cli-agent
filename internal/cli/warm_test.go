@@ -856,3 +856,22 @@ func TestAskCtrlCThenFailureBeforeSentExits130(t *testing.T) {
 		t.Fatalf("rc=%d cold=%d err=%q", rc, len(a.calls(t)), a.err.String())
 	}
 }
+
+// A wedged daemon does not answer drop either: the cold fallback must not
+// wait for it (the drop runs in the background, briefly).
+func TestAskNotAcceptedDoesNotWaitForDrop(t *testing.T) {
+	acceptTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { acceptTimeout = daemon.DefaultAcceptTimeout })
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		time.Sleep(10 * time.Second) // says nothing, to ask or drop
+	})
+	start := time.Now()
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 || len(a.calls(t)) != 1 {
+		t.Fatalf("rc=%d cold=%d err=%s", rc, len(a.calls(t)), a.err.String())
+	}
+	if d := time.Since(start); d >= 2*time.Second {
+		t.Fatalf("took %v: the cold run waited for drop", d)
+	}
+}

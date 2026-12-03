@@ -132,11 +132,30 @@ func (w *warmAsk) errf(format string, a ...any) { fmt.Fprintf(w.env.Stderr, form
 //
 // After an interrupt request nothing runs: ask ends with 130.
 func (w *warmAsk) fallback(reason string) (int, bool) {
+	return w.fallbackDrop(reason, true)
+}
+
+// dropWedged bounds the background drop sent to a daemon that did not
+// accept the ask (it is unlikely to answer).
+const dropWedged = 300 * time.Millisecond
+
+// fallbackDrop is fallback; wait=false sends the drop in the background
+// (at most dropWedged) so the cold run starts at once.
+func (w *warmAsk) fallbackDrop(reason string, wait bool) (int, bool) {
 	w.r.Close()
 	if w.signalled() {
 		return exitInterrupted, false
 	}
-	_, _ = w.cl.Drop(w.tg.key) // best effort; an old daemon answers bad_request
+	// best effort; an old daemon answers bad_request
+	if wait {
+		_, _ = w.cl.Drop(context.Background(), w.tg.key)
+	} else {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), dropWedged)
+			defer cancel()
+			_, _ = w.cl.Drop(ctx, w.tg.key)
+		}()
+	}
 	reason = strings.Join(strings.Fields(render.Sanitize(reason)), " ")
 	if len(reason) > maxReason {
 		reason = strings.ToValidUTF8(reason[:maxReason], "") + "…"
@@ -203,7 +222,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			return exitBackendErr, false
 		case res.err != nil && errors.Is(res.err, daemon.ErrNotAccepted):
 			// the daemon is wedged: nothing was started, so run cold
-			return w.fallback("the warm-session daemon did not respond")
+			return w.fallbackDrop("the warm-session daemon did not respond", false)
 		case res.err != nil && !res.streamed:
 			// connect error, ECONNREFUSED/ENOENT or EOF before any frame: one
 			// restart of the daemon, then cold

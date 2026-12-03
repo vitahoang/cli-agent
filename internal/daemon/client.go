@@ -89,9 +89,9 @@ const DefaultAcceptTimeout = 3 * time.Second
 var ErrNotAccepted = fmt.Errorf("%w: daemon did not accept the request in time", ErrConnection)
 
 // Drop asks the daemon to forget key's warm process (errors are the caller's
-// to ignore).
-func (c Client) Drop(key string) (End, error) {
-	return c.simple(context.Background(), Request{V: Version, Op: OpDrop, Key: key}, nil)
+// to ignore). ctx can shorten the usual control-request timeout.
+func (c Client) Drop(ctx context.Context, key string) (End, error) {
+	return c.simple(ctx, Request{V: Version, Op: OpDrop, Key: key}, nil)
 }
 
 // AskHandler receives an ask's frames as they arrive, in order (nil funcs
