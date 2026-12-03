@@ -244,6 +244,17 @@ func TestEnvHash(t *testing.T) {
 	if envHash([]string{"A=2", "PATH=/bin"}) == base || envHash([]string{"A=1", "PATH=/usr/bin"}) == base {
 		t.Error("a real change kept the hash")
 	}
+	for _, kv := range []string{"CLI_AGENT_LAST_CMD=make", "CLI_AGENT_LAST_EXIT=2", "PWD=/x", "SHLVL=3",
+		"TMUX_PANE=%3", "WINDOWID=7", "KITTY_WINDOW_ID=2", "WEZTERM_PANE=4", "TERM_SESSION_ID=w0",
+		"ITERM_SESSION_ID=w1", "GHOSTTY_SURFACE_ID=9", "SSH_CONNECTION=a b", "SSH_CLIENT=a", "SSH_TTY=/dev/pts/1",
+		"COLUMNS=80", "LINES=24", "ZLE_STATE=x"} {
+		if envHash([]string{"A=1", "PATH=/bin", kv}) != base {
+			t.Errorf("volatile %s changed the hash", kv)
+		}
+	}
+	if envHash([]string{"A=1", "PATH=/bin", "HTTPS_PROXY=http://p"}) == base {
+		t.Error("a non-volatile variable must count")
+	}
 }
 
 // Item 7: model/no_mcp changes replace an idle process, are refused while busy.

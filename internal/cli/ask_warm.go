@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +57,15 @@ func useDaemon(env Env, be backend.Backend) bool {
 	}
 	_, ok := be.(backend.Warmer)
 	return ok
+}
+
+// clientEnv is the environment sent to the daemon (Request.Env): ours,
+// without the last command and its status, which are already in the prompt
+// and would only leak into the backend's environment.
+func clientEnv() []string {
+	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "CLI_AGENT_LAST_CMD=") || strings.HasPrefix(kv, "CLI_AGENT_LAST_EXIT=")
+	})
 }
 
 // daemonSupported: warm sessions exist on linux and darwin only.
@@ -148,7 +158,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			return w.fallback(err.Error())
 		}
 		dreq := daemon.Request{Op: daemon.OpAsk, Key: key, Backend: w.tg.name, Mode: req.Mode,
-			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: os.Environ()}
+			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: clientEnv()}
 		res := w.turn(cl, dreq)
 
 		switch {

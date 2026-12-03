@@ -248,14 +248,45 @@ func (m *Manager) prepare(req Request) (spawnSpec, *End) {
 		model: req.Model, noMCP: req.NoMCP, env: envHash(env)}}, nil
 }
 
-// envHash identifies an environment without keeping it (order-insensitive).
-// Shell bookkeeping that changes between otherwise identical invocations
-// ("_", the last command; OLDPWD) is left out, so it does not replace a warm
-// process; it is still passed to a process that is spawned.
+// volatileEnv and volatileEnvPrefixes are the environment variables left out
+// of a warm process's fingerprint (spec §11, ADR 0004). They differ between
+// otherwise identical invocations: shell bookkeeping ("_", the last command;
+// OLDPWD, PWD, SHLVL), per-terminal or per-pane ids (tmux, kitty, WezTerm,
+// iTerm2, Terminal.app, Ghostty, X11 window), SSH connection details, the
+// terminal size, zsh's line-editor state, and cli-agent's own variables
+// (CLI_AGENT_LAST_CMD and friends, already part of the prompt). Were they
+// hashed, a process pre-warmed from one shell would be replaced by the ask
+// from another, or by the ask right after a command ran. They are still
+// passed to a process that is spawned. This is the one place to extend.
+var (
+	volatileEnv = map[string]bool{
+		"_": true, "OLDPWD": true, "PWD": true, "SHLVL": true,
+		"TMUX_PANE": true, "WINDOWID": true, "KITTY_WINDOW_ID": true,
+		"TERM_SESSION_ID": true, "ITERM_SESSION_ID": true,
+		"SSH_CONNECTION": true, "SSH_CLIENT": true, "SSH_TTY": true,
+		"COLUMNS": true, "LINES": true,
+	}
+	volatileEnvPrefixes = []string{"CLI_AGENT_", "ZLE_", "GHOSTTY_", "WEZTERM_"}
+)
+
+// volatile reports whether the "K=V" entry kv is left out of the fingerprint.
+func volatile(kv string) bool {
+	k, _, _ := strings.Cut(kv, "=")
+	if volatileEnv[k] {
+		return true
+	}
+	for _, p := range volatileEnvPrefixes {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// envHash identifies an environment without keeping it (order-insensitive),
+// ignoring the volatile variables.
 func envHash(env []string) string {
-	s := slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
-		return strings.HasPrefix(kv, "_=") || strings.HasPrefix(kv, "OLDPWD=")
-	})
+	s := slices.DeleteFunc(slices.Clone(env), volatile)
 	slices.Sort(s)
 	h := sha256.New()
 	for _, kv := range s {

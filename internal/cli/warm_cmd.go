@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
@@ -51,7 +50,7 @@ func runWarm(env Env, args []string) int {
 	}
 	req := daemon.Request{Op: daemon.OpWarm, Key: tg.key, Backend: tg.name, Mode: tg.mode, Cwd: cwd}
 	req.Model, req.NoMCP = modelAndMCP(tg.cfg, tg.name)
-	req.Env = os.Environ()
+	req.Env = clientEnv()
 
 	stored, has, err := tg.st.Get(tg.key)
 	if err != nil {

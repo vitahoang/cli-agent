@@ -656,3 +656,60 @@ func TestModelStartingWithDashRejectedClientSide(t *testing.T) {
 		}
 	}
 }
+
+// The zsh plugin pre-warms without CLI_AGENT_LAST_CMD and then asks with it;
+// per-terminal variables (TMUX_PANE, ...) also differ between the shell that
+// warmed and the one that asks. Neither may replace the warm process.
+func TestPrewarmSurvivesLastCmdAndVolatileEnv(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	t.Setenv("TMUX_PANE", "%1")
+	if rc := w.run("warm", "--mode", "manual"); rc != 0 {
+		t.Fatalf("warm rc=%d %s", rc, w.err.String())
+	}
+	t.Setenv("CLI_AGENT_LAST_CMD", "make")
+	t.Setenv("CLI_AGENT_LAST_EXIT", "2")
+	t.Setenv("TMUX_PANE", "%7")
+	t.Setenv("SHLVL", "3")
+	if rc := w.run("ask", "--mode", "manual", "--", "why"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if n := len(w.spawns()); n != 1 {
+		t.Fatalf("pre-warmed process was replaced: %d spawns", n)
+	}
+}
+
+// The last command is already in the prompt; it is not sent as env.
+func TestAskDoesNotSendLastCmdEnv(t *testing.T) {
+	var reqs []daemon.Request
+	var mu sync.Mutex
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		var r daemon.Request
+		_ = json.Unmarshal([]byte(line), &r)
+		mu.Lock()
+		reqs = append(reqs, r)
+		mu.Unlock()
+		c.Write([]byte(`{"end":{"ok":false,"reason":"internal"}}` + "\n"))
+	})
+	t.Setenv("CLI_AGENT_LAST_CMD", "make")
+	t.Setenv("CLI_AGENT_LAST_EXIT", "2")
+	a.run("ask", "--mode", "manual", "--", "hi")
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, r := range reqs {
+		if r.Op != daemon.OpAsk {
+			continue
+		}
+		found = true
+		for _, kv := range r.Env {
+			if strings.HasPrefix(kv, "CLI_AGENT_LAST_") {
+				t.Fatalf("env carries %q", kv)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no ask request seen")
+	}
+}
