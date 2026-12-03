@@ -771,3 +771,88 @@ func TestAskEOFAfterAcceptedBeforeSentFallsBackCold(t *testing.T) {
 		t.Fatalf("rc=%d asks=%d cold=%d err=%q", rc, *asks, len(a.calls(t)), a.err.String())
 	}
 }
+
+// Ctrl+C while the daemon is silent (before accepted): the user wanted to
+// stop, so the turn is not run cold either.
+func TestAskCtrlCBeforeAcceptedNeverRunsCold(t *testing.T) {
+	acceptTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { acceptTimeout = daemon.DefaultAcceptTimeout })
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			a.sigs <- os.Interrupt
+			time.Sleep(10 * time.Second)
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true,"reason":"not_running"}}` + "\n"))
+	})
+	start := time.Now()
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 130 || len(a.calls(t)) != 0 || strings.Contains(a.err.String(), "warm session unavailable") {
+		t.Fatalf("rc=%d cold=%d err=%q", rc, len(a.calls(t)), a.err.String())
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v", d)
+	}
+}
+
+// Ctrl+C before accepted closes the ask connection (the daemon's interrupt
+// for a turn it has not reserved yet; an interrupt op would find nothing).
+func TestAskCtrlCBeforeAcceptedClosesTheAsk(t *testing.T) {
+	a := newAskEnv(t)
+	closed := make(chan bool, 1)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			a.sigs <- os.Interrupt
+			c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, err := c.Read(make([]byte, 1))
+			closed <- err != nil && !os.IsTimeout(err)
+			c.Write([]byte(`{"accepted":true}` + "\n" + `{"sent":true}` + "\n" + `{"event":{"kind":"done"}}` + "\n" + `{"end":{"ok":true}}` + "\n"))
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true,"reason":"not_running"}}` + "\n"))
+	})
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if !<-closed {
+		t.Fatal("the ask connection stayed open after Ctrl+C")
+	}
+	if rc != 130 || len(a.calls(t)) != 0 {
+		t.Fatalf("rc=%d cold=%d err=%q", rc, len(a.calls(t)), a.err.String())
+	}
+}
+
+// A Ctrl+C that arrived while the daemon was being started (before any ask
+// was sent) is honoured: nothing is sent, warm or cold.
+func TestAskCtrlCDuringDaemonStartSendsNothing(t *testing.T) {
+	a := newAskEnv(t)
+	asks := fakeAskDaemon(t, a, `{"accepted":true}`, `{"end":{"ok":false,"reason":"internal"}}`)
+	a.sigs <- os.Interrupt // queued before ask looks at it
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 130 || *asks != 0 || len(a.calls(t)) != 0 {
+		t.Fatalf("rc=%d asks=%d cold=%d err=%q", rc, *asks, len(a.calls(t)), a.err.String())
+	}
+}
+
+// Ctrl+C after accepted, then the daemon fails before sending the turn:
+// the interrupt wins over the cold fallback.
+func TestAskCtrlCThenFailureBeforeSentExits130(t *testing.T) {
+	a := newAskEnv(t)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			c.Write([]byte(`{"accepted":true}` + "\n"))
+			time.Sleep(50 * time.Millisecond)
+			a.sigs <- os.Interrupt
+			time.Sleep(200 * time.Millisecond)
+			c.Write([]byte(`{"end":{"ok":false,"reason":"internal"}}` + "\n"))
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+	})
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 130 || len(a.calls(t)) != 0 {
+		t.Fatalf("rc=%d cold=%d err=%q", rc, len(a.calls(t)), a.err.String())
+	}
+}

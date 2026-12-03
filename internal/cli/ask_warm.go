@@ -104,6 +104,24 @@ type warmAsk struct {
 	note      func(string)
 	remember  func(id string) error
 	cl        daemon.Client
+	// interrupts counts the interrupt requests seen so far (all attempts).
+	// One that arrived before the turn was sent ends ask with 130: the turn
+	// is neither sent nor run cold.
+	interrupts int
+}
+
+// signalled takes an interrupt request queued on w.sigs (for instance one
+// that arrived while the daemon was being started) without waiting, and
+// reports whether any was ever seen.
+func (w *warmAsk) signalled() bool {
+	for {
+		select {
+		case <-w.sigs:
+			w.interrupts++
+		default:
+			return w.interrupts > 0
+		}
+	}
 }
 
 func (w *warmAsk) errf(format string, a ...any) { fmt.Fprintf(w.env.Stderr, format+"\n", a...) }
@@ -111,8 +129,13 @@ func (w *warmAsk) errf(format string, a ...any) { fmt.Fprintf(w.env.Stderr, form
 // fallback prints the one dim notice and tells the caller to run cold.
 // A stale warm process for this conversation is dropped first, so it is not
 // reused after the cold run diverged from it.
+//
+// After an interrupt request nothing runs: ask ends with 130.
 func (w *warmAsk) fallback(reason string) (int, bool) {
 	w.r.Close()
+	if w.signalled() {
+		return exitInterrupted, false
+	}
 	_, _ = w.cl.Drop(w.tg.key) // best effort; an old daemon answers bad_request
 	reason = strings.Join(strings.Fields(render.Sanitize(reason)), " ")
 	if len(reason) > maxReason {
@@ -154,8 +177,14 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				req.SessionID = id
 			}
 		}
+		if w.signalled() {
+			return exitInterrupted, false
+		}
 		if err := daemon.Ensure(context.Background(), cl.Socket, spawn); err != nil {
 			return w.fallback(err.Error())
+		}
+		if w.signalled() {
+			return exitInterrupted, false
 		}
 		dreq := daemon.Request{Op: daemon.OpAsk, Key: key, Backend: w.tg.name, Mode: req.Mode,
 			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: clientEnv()}
@@ -163,6 +192,10 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 
 		switch {
 		case res.err != nil && res.abandoned:
+			return exitInterrupted, false
+		case w.interrupts > 0 && !res.sent && !res.streamed:
+			// interrupted before the turn reached the backend: stop here
+			w.r.Close()
 			return exitInterrupted, false
 		case res.err != nil && (res.sent || res.streamed):
 			// the turn may be running: never send it again
@@ -303,11 +336,13 @@ type (
 	sentFrame     struct{}
 )
 
-// turn sends one ask and renders its events as they arrive. The first
-// interrupt request opens a second connection with an interrupt op (the ask
-// connection is never closed or half-closed, which the daemon would treat as
-// a disconnect); the second one repeats it and gives the turn abandonWait to
-// end before giving up.
+// turn sends one ask and renders its events as they arrive. An interrupt
+// request before the accepted frame closes the ask connection (the daemon
+// interrupts a turn whose client is gone, and an interrupt op would find no
+// turn yet). After accepted, the first interrupt request opens a second
+// connection with an interrupt op (the ask connection is kept: closing it
+// would also stop the stream we still render); the second one repeats it
+// and gives the turn abandonWait to end before giving up.
 func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 	var res warmResult
 	ctx, cancel := context.WithCancel(context.Background())
@@ -351,6 +386,11 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			w.r.Tick(now)
 		case <-w.sigs:
 			interrupts++
+			w.interrupts++
+			if !res.accepted {
+				cancel() // closes the ask: the daemon treats it as an interrupt
+				continue
+			}
 			sendInterrupt()
 			if interrupts == 2 {
 				abandonTimer = time.NewTimer(abandonWait)
