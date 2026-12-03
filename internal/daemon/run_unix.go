@@ -13,7 +13,8 @@ import (
 	"syscall"
 )
 
-// Run is the daemon's main: it takes the daemon lock and listens on the
+// Run is the daemon's main: it marks inherited descriptors close-on-exec
+// (so backends never get them), takes the daemon lock and listens on the
 // socket (ErrRunning if another daemon holds the lock), writes daemon.pid
 // next to it, and serves until a stop request, SIGTERM/SIGINT, ctx ending,
 // or the idle exit. On the way out every warm process is stopped (stdin
@@ -29,6 +30,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 	defer stop()
 	signal.Ignore(syscall.SIGHUP)
 
+	cloexecInherited() // before the lock and listener exist: only inherited fds
 	ln, err := listen(path)
 	if err != nil {
 		return err

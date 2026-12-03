@@ -875,3 +875,14 @@ func TestAskNotAcceptedDoesNotWaitForDrop(t *testing.T) {
 		t.Fatalf("took %v: the cold run waited for drop", d)
 	}
 }
+
+// spawnPID is the pid of the first backend the daemon spawned (0: none yet).
+func (w *warmEnv) spawnPID() int {
+	b, _ := os.ReadFile(w.spawnLog)
+	l, _, _ := strings.Cut(string(b), "\n")
+	var m struct {
+		PID int `json:"pid"`
+	}
+	_ = json.Unmarshal([]byte(l), &m)
+	return m.PID
+}

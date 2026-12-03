@@ -31,6 +31,7 @@ func spawnDaemon(env Env) error {
 		}
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.ExtraFiles = nil // only 0-2 (/dev/null); the daemon marks any inherited fd close-on-exec
 	if err := cmd.Start(); err != nil {
 		return err
 	}
