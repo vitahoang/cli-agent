@@ -900,7 +900,8 @@ func TestAskVersionRestartWaitsForSlowStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	lockFD := int(lock.Fd())
+	if err := syscall.Flock(lockFD, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
 	ln, err := net.Listen("unix", w.sock)
@@ -919,7 +920,7 @@ func TestAskVersionRestartWaitsForSlowStop(t *testing.T) {
 				c.Close()
 				ln.Close()
 				time.Sleep(1500 * time.Millisecond)
-				_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+				_ = syscall.Flock(lockFD, syscall.LOCK_UN)
 				return
 			}
 			c.Write([]byte(`{"end":{"ok":false,"reason":"version"}}` + "\n"))

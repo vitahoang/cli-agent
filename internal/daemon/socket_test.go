@@ -170,7 +170,10 @@ func TestListenWaitsForStoppingDaemonsLock(t *testing.T) {
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(500*time.Millisecond, func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) })
+	fd := int(f.Fd())
+	released := make(chan struct{})
+	time.AfterFunc(500*time.Millisecond, func() { _ = unix.Flock(fd, unix.LOCK_UN); close(released) })
+	defer func() { <-released }() // before f.Close
 	start := time.Now()
 	ln, err := Listen(filepath.Join(dir, "daemon.sock"))
 	if err != nil {
