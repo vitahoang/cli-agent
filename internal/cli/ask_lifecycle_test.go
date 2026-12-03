@@ -167,7 +167,11 @@ func TestAskGrandchildHoldingStdoutDoesNotHang(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("rc=%d err=%q", rc, a.err.String())
 	}
-	if d := time.Since(start); d > 3500*time.Millisecond {
+	// The grandchild sleeps 30 s. ask itself waits up to waitDelay (2 s) for
+	// it to let go of the pipes; the rest is process start-up, which under
+	// -race and a loaded machine can take seconds. Anything well below the
+	// grandchild's 30 s proves ask did not wait for it.
+	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("took %v: ask waited for the grandchild", d)
 	}
 	if !strings.Contains(a.out.String(), "hello from claude") {
