@@ -201,6 +201,23 @@ func (m *Manager) writeAsync(p *warmProc, b []byte) <-chan error {
 	return c
 }
 
+// writeFirst is writeAsync for the turn line: it takes p's write lock before
+// returning, so a write requested afterwards (an interrupt control) is
+// written after the turn line, never before it. A backend reading an
+// interrupt before the turn ignores it and then runs the whole turn.
+func (m *Manager) writeFirst(p *warmProc, b []byte) <-chan error {
+	c := make(chan error, 1)
+	p.wmu.Lock()
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		_, err := p.stdin.Write(b)
+		p.wmu.Unlock()
+		c <- err
+	}()
+	return c
+}
+
 func badRequest(format string, a ...any) End {
 	return End{Reason: ReasonBadRequest + ": " + fmt.Sprintf(format, a...)}
 }
@@ -733,7 +750,7 @@ func (m *Manager) setMode(p *warmProc, b []byte, id string) (string, bool) {
 // goroutine while the output is read, so neither a backend that does not
 // read stdin nor one that fills stdout first can block the select on ctx.
 func (m *Manager) runTurn(ctx context.Context, p *warmProc, prompt string, emit func(event.Event) error) End {
-	wrc := m.writeAsync(p, p.w.EncodeTurn(prompt))
+	wrc := m.writeFirst(p, p.w.EncodeTurn(prompt))
 	events := make(chan event.Event, 16)
 	errc := make(chan error, 1)
 	go func() {
