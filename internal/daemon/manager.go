@@ -224,6 +224,8 @@ func (m *Manager) prepare(req Request) (spawnSpec, *End) {
 		return fail(badRequest("missing key"))
 	case req.Mode == "":
 		return fail(badRequest("missing mode"))
+	case strings.HasPrefix(req.Mode, "-"):
+		return fail(badRequest("mode must not start with '-'"))
 	case !filepath.IsAbs(req.Cwd):
 		return fail(badRequest("cwd must be absolute"))
 	case !uuidRE.MatchString(req.SessionID):

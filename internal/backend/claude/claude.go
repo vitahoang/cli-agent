@@ -77,7 +77,7 @@ func (c *Claude) argv(req backend.Request, warm bool) ([]string, error) {
 		argv = append(argv, "--input-format", "stream-json")
 	}
 	argv = append(argv, "--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", "--permission-mode", req.Mode, "--permission-prompts", "none",
+		"--include-partial-messages", "--permission-mode="+req.Mode, "--permission-prompts", "none",
 		sessionFlag, req.SessionID)
 	if req.Model != "" {
 		argv = append(argv, "--model="+req.Model) // one argv element: a value starting with "-" is never a flag

@@ -16,7 +16,7 @@ func TestCommand(t *testing.T) {
 	b := New()
 	for _, m := range []string{"manual", "acceptEdits", "plan", "auto", "bypassPermissions"} {
 		want := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
-			"--include-partial-messages", "--permission-mode", m, "--permission-prompts", "none",
+			"--include-partial-messages", "--permission-mode=" + m, "--permission-prompts", "none",
 			"--session-id", sid}
 		got, err := b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid})
 		if err != nil || !reflect.DeepEqual(got.Argv, want) || got.Stdin != "-hi there" {
@@ -27,7 +27,7 @@ func TestCommand(t *testing.T) {
 				t.Errorf("prompt leaked into argv: %v", got.Argv)
 			}
 		}
-		want[10] = "--resume"
+		want[9] = "--resume"
 		got, err = b.Command(backend.Request{Prompt: "-hi there", Mode: m, SessionID: sid, Resume: true})
 		if err != nil || !reflect.DeepEqual(got.Argv, want) || got.Stdin != "-hi there" {
 			t.Errorf("resume/%s: %v %v", m, got, err)

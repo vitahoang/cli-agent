@@ -19,7 +19,7 @@ var _ backend.Warmer = (*Claude)(nil)
 func TestWarmCommand(t *testing.T) {
 	b := New()
 	base := []string{"claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", "--permission-mode", "manual", "--permission-prompts", "none"}
+		"--include-partial-messages", "--permission-mode=manual", "--permission-prompts", "none"}
 	cases := []struct {
 		name string
 		req  backend.Request
@@ -51,7 +51,7 @@ func TestWarmCommand(t *testing.T) {
 func TestCommandModelNoMCP(t *testing.T) {
 	got, err := New().Command(backend.Request{Prompt: "p", Mode: "plan", SessionID: sid, Model: "sonnet", NoMCP: true})
 	want := []string{"claude", "-p", "--output-format", "stream-json", "--verbose",
-		"--include-partial-messages", "--permission-mode", "plan", "--permission-prompts", "none",
+		"--include-partial-messages", "--permission-mode=plan", "--permission-prompts", "none",
 		"--session-id", sid, "--model=sonnet", "--strict-mcp-config"}
 	if err != nil || !reflect.DeepEqual(got.Argv, want) {
 		t.Errorf("%v %v", got.Argv, err)

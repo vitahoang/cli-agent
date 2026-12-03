@@ -127,7 +127,7 @@ func TestSetModeRefusedRespawnsWithMode(t *testing.T) {
 		t.Fatal("no mode change attempted on the warm process")
 	}
 	spawns := strings.Split(strings.TrimSpace(readFile(t, h.spawnLog)), "\n")
-	if len(spawns) != 2 || !strings.Contains(spawns[1], `"--permission-mode","bypassPermissions"`) ||
+	if len(spawns) != 2 || !strings.Contains(spawns[1], `"--permission-mode=bypassPermissions"`) ||
 		!strings.Contains(spawns[1], `"--resume","`+fixtureSession+`"`) {
 		t.Fatalf("spawns %v", spawns)
 	}
@@ -146,7 +146,7 @@ func TestSetModeUnconfirmedRespawns(t *testing.T) {
 	if !end.OK || texts(evs) != "Plum" || h.spawns() != 2 {
 		t.Fatalf("%+v %q spawns %d", end, texts(evs), h.spawns())
 	}
-	if !strings.Contains(readFile(t, h.spawnLog), `"--permission-mode","plan"`) {
+	if !strings.Contains(readFile(t, h.spawnLog), `"--permission-mode=plan"`) {
 		t.Fatal("respawn lacks the mode")
 	}
 }
@@ -164,7 +164,7 @@ func TestSetModeRefusedBeforeFirstTurnPresets(t *testing.T) {
 		t.Fatalf("%+v spawns %d", end, h.spawns())
 	}
 	spawns := strings.Split(strings.TrimSpace(readFile(t, h.spawnLog)), "\n")
-	if !strings.Contains(spawns[1], `"--session-id","`+r.SessionID) || !strings.Contains(spawns[1], `"--permission-mode","plan"`) {
+	if !strings.Contains(spawns[1], `"--session-id","`+r.SessionID) || !strings.Contains(spawns[1], `"--permission-mode=plan"`) {
 		t.Fatalf("respawn %s", spawns[1])
 	}
 }
@@ -399,6 +399,21 @@ func TestValidatesSessionIDAndModel(t *testing.T) {
 			if _, end := h.do(r); end.OK || !strings.HasPrefix(end.Reason, ReasonBadRequest) {
 				t.Errorf("%s %s: %+v", name, op, end)
 			}
+		}
+	}
+	if h.spawns() != 0 {
+		t.Fatal("spawned on a bad request")
+	}
+}
+
+// A mode starting with "-" is refused before any backend sees it.
+func TestModeStartingWithDashRejected(t *testing.T) {
+	h := newHarness(t, "t1")
+	for _, op := range []string{OpAsk, OpWarm} {
+		r := h.ask("x")
+		r.Op, r.Mode = op, "--dangerously-skip-permissions"
+		if _, end := h.do(r); end.OK || end.Reason != ReasonBadRequest+": mode must not start with '-'" {
+			t.Errorf("%s: %+v", op, end)
 		}
 	}
 	if h.spawns() != 0 {
