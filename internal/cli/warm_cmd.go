@@ -98,7 +98,12 @@ func runWarm(env Env, args []string) int {
 	case err != nil:
 		return fail(err.Error())
 	case !end.OK && strings.HasPrefix(end.Reason, daemon.ReasonBusy):
-		return 0 // a turn is running there; the process is warm by definition
+		// a turn is running there; the process is warm by definition. A
+		// pending id made up just now was not used: do not leave it.
+		if wrotePending {
+			_ = tg.st.Delete(pendingKey(tg.key))
+		}
+		return 0
 	case !end.OK:
 		return fail(end.Reason)
 	}

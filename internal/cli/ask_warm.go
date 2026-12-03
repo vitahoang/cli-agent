@@ -94,7 +94,6 @@ type warmAsk struct {
 	tg        *askTarget
 	req       backend.Request
 	stored    string
-	hasStored bool
 	pendingID string
 	r         *render.Renderer
 	out       io.Writer

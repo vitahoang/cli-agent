@@ -31,6 +31,10 @@ const LockName = "daemon.lock"
 // Closing the returned listener stops listening, removes the socket file
 // only if it is still the one this listener created (same inode: never a
 // successor's), and releases the lock.
+//
+// (Not a bare alias of listen: Run needs the concrete *listener, and
+// returning a nil *listener as a net.Listener would give a non-nil
+// interface.)
 func Listen(path string) (net.Listener, error) {
 	l, err := listen(path)
 	if err != nil {

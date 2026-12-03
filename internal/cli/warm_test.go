@@ -960,3 +960,37 @@ func TestResetWithoutDaemonStartsNone(t *testing.T) {
 		t.Fatal("reset started a daemon")
 	}
 }
+
+// warm answered busy (a turn runs there under another id) does not leave a
+// pending id it just made up: the conversation's next ask would use it.
+func TestWarmBusyLeavesNoFreshPendingID(t *testing.T) {
+	w := newWarmEnv(t, "slow")
+	ready := filepath.Join(t.TempDir(), "ready")
+	t.Setenv("FAKE_READY", ready)
+	if err := daemon.Ensure(context.Background(), w.sock, func() error { return spawnDaemon(w.env) }); err != nil {
+		t.Fatal(err)
+	}
+	cl := daemon.Client{Socket: w.sock}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cl.Ask(context.Background(), daemon.Request{V: daemon.Version, Op: daemon.OpAsk, Key: w.key(), Backend: "claude",
+			Mode: "manual", SessionID: "22222222-2222-4222-8222-222222222222", Cwd: w.cwd, Prompt: "long", Env: os.Environ()}, daemon.AskHandler{})
+	}()
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rc := w.run("warm", "--mode", "manual")
+	cl.Interrupt(w.key())
+	wg.Wait()
+	if rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if p, ok := w.pending(); ok {
+		t.Fatalf("pending %q left behind", p)
+	}
+}
