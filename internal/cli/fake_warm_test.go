@@ -14,7 +14,8 @@ import (
 // package's fake. Env: FAKE_SPAWN_LOG, FAKE_STDIN_LOG, FAKE_STARTUP,
 // FAKE_MARK (logged per spawn), FAKE_SETMODE ("" success; "fail:<m1>|<m2>"
 // an error response for those modes; "silent" none), FAKE_WARM_TURNS ("t1,t2" per-turn plans; ';' separates per-spawn plans;
-// kinds t1 t2 slow ignore die unknown), FAKE_FIXDIR, FAKE_READY.
+// kinds t1 t2 slow ignore die unknown error notlogged; a spawn plan "inuse"
+// exits at start-up like claude given an existing --session-id), FAKE_FIXDIR, FAKE_READY.
 
 const warmFixRel = "../backend/claude/testdata/"
 
@@ -90,6 +91,18 @@ type wCtlMsg struct {
 	} `json:"request"`
 }
 
+// wFixSID is the session id the warm fixtures report.
+const wFixSID = "be6e4af9-1eaf-4869-870e-f278f0bcb6fa"
+
+func wArgAfter(flag string) string {
+	for i, a := range os.Args {
+		if a == flag && i+1 < len(os.Args) {
+			return os.Args[i+1]
+		}
+	}
+	return ""
+}
+
 func wFakeWarm() {
 	spawnLog := os.Getenv("FAKE_SPAWN_LOG")
 	n := wCountLines(spawnLog)
@@ -99,6 +112,10 @@ func wFakeWarm() {
 		time.Sleep(d)
 	}
 	plan := strings.Split(wPick(os.Getenv("FAKE_WARM_TURNS"), ";", n), ",")
+	if plan[0] == "inuse" {
+		fmt.Fprintf(os.Stderr, "Error: Session ID %s is already in use.\n", wArgAfter("--session-id"))
+		os.Exit(1)
+	}
 	twoTurns := wChunks("warm_two_turns.jsonl")
 	intHead, intTail := wSplitAt("warm_interrupt.jsonl", `"type":"control_response"`)
 
@@ -157,6 +174,13 @@ func wFakeWarm() {
 			out.WriteString(twoTurns[0])
 		case "t2":
 			out.WriteString(twoTurns[1])
+		case "error", "notlogged":
+			msg := "API Error: 500 Internal server error"
+			if kind == "notlogged" {
+				msg = "Not logged in · Please run /login"
+			}
+			fmt.Fprintf(out, `{"type":"system","subtype":"init","session_id":%q,"permissionMode":"default"}`+"\n", wFixSID)
+			fmt.Fprintf(out, `{"type":"result","subtype":"success","is_error":true,"session_id":%q,"result":%q}`+"\n", wFixSID, msg)
 		case "unknown":
 			b, _ := os.ReadFile(warmFixDir() + "error.jsonl")
 			out.Write(b)

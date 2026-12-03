@@ -184,7 +184,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 	if !req.Resume && w.pendingID != "" {
 		req.SessionID = w.pendingID
 	}
-	versionRetried, restarted := false, false
+	versionRetried, restarted, inUseRetried := false, false, false
 	for attempt := 0; ; attempt++ {
 		if !req.Resume && (req.SessionID == "" || attempt > 0) {
 			id, err := newUUID()
@@ -211,6 +211,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 
 		switch {
 		case res.err != nil && res.abandoned:
+			w.settle(req, res)
 			return exitInterrupted, false
 		case w.interrupts > 0 && !res.sent && !res.streamed:
 			// interrupted before the turn reached the backend: stop here
@@ -218,6 +219,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			return exitInterrupted, false
 		case res.err != nil && (res.sent || res.streamed):
 			// the turn may be running: never send it again
+			w.settle(req, res)
 			w.crash("connection to the warm session lost")
 			return exitBackendErr, false
 		case res.err != nil && errors.Is(res.err, daemon.ErrNotAccepted):
@@ -257,10 +259,15 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				_ = w.tg.st.Delete(pendingKey(key))
 				req.Resume, req.SessionID = false, ""
 				continue
+			case !req.Resume && !res.shown && !inUseRetried && (res.inUse || alreadyInUse(reason)):
+				// the preset id is taken (a turn under it failed earlier) and
+				// the backend exited without running anything: new id, once
+				inUseRetried = true
+				_ = w.tg.st.Delete(pendingKey(key))
+				req.SessionID = ""
+				continue
 			case strings.HasPrefix(reason, daemon.ReasonKilled):
-				if id := res.sessionID; id != "" && (!req.Resume || id != w.stored) {
-					_ = w.remember(id)
-				}
+				w.settle(req, res)
 				return exitInterrupted, false
 			case strings.HasPrefix(reason, daemon.ReasonModeChangeFailed):
 				// the turn was not sent; the user asked for a mode the backend
@@ -270,6 +277,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				return exitBackendErr, false
 			case res.sent || res.streamed:
 				// the turn may have run (tools too): never run it again
+				w.settle(req, res)
 				w.crash(reason)
 				return exitBackendErr, false
 			case reason == daemon.ReasonShuttingDown && !restarted:
@@ -290,6 +298,16 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			}
 		}
 		switch res.term {
+		case termInUse:
+			if !inUseRetried {
+				inUseRetried = true
+				_ = w.tg.st.Delete(pendingKey(key))
+				req.SessionID = ""
+				continue
+			}
+			w.settle(req, res)
+			w.crash("session id already in use")
+			return exitBackendErr, false
 		case termDone:
 			id := end.SessionID
 			if id == "" {
@@ -305,16 +323,24 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			}
 			return exitOK, false
 		case termInterrupted:
-			if id := res.sessionID; id != "" && (!req.Resume || id != w.stored) {
-				_ = w.remember(id)
-			}
+			w.settle(req, res)
 			return exitInterrupted, false
 		case termNotLoggedIn:
+			w.settle(req, res)
 			w.note("run: " + be.LoginHint())
 			return exitUnavailable, false
 		default:
+			w.settle(req, res)
 			return exitBackendErr, false
 		}
+	}
+}
+
+// settle records the outcome of a turn that did not succeed (see
+// settleSession), if the daemon sent it to the backend at all.
+func (w *warmAsk) settle(req backend.Request, res warmResult) {
+	if res.sent {
+		settleSession(w.tg.st, w.tg.key, req, w.stored, res.sessionID, w.remember)
 	}
 }
 
@@ -346,6 +372,8 @@ type warmResult struct {
 	accepted  bool // the daemon reserved the turn slot
 	sent      bool // the daemon is writing the turn to the backend: never send it again
 	streamed  bool // any event arrived: the turn may have had effects, never rerun it
+	shown     bool // text, a tool or a denial was rendered
+	inUse     bool // the backend said the preset id is taken (not rendered)
 	abandoned bool // we stopped waiting after the second interrupt
 }
 
@@ -432,9 +460,15 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			switch e := e.(type) {
 			case event.Session:
 				res.sessionID = e.ID
+			case event.Text, event.Tool, event.Denied:
+				res.shown = true
 			case event.Done:
 				res.term = termDone
 			case event.Error:
+				if !dreq.Resume && !res.shown && alreadyInUse(e.Msg) {
+					res.term, res.inUse = termInUse, true
+					continue // not rendered: run retries with a new id
+				}
 				switch e.Kind {
 				case event.ErrNotLoggedIn:
 					res.term = termNotLoggedIn

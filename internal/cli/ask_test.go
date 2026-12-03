@@ -71,7 +71,7 @@ func fakeBackend() {
 		f.Write(append(line, '\n'))
 		f.Close()
 	}
-	if s := os.Getenv("FAKE_STDERR"); s != "" {
+	if s := nth(os.Getenv("FAKE_STDERR"), n); s != "" { // per call, like FAKE_EXITS
 		fmt.Fprint(os.Stderr, s)
 	}
 	if fx := nth(os.Getenv("FAKE_FIXTURES"), n); fx != "" && fx != "-" {

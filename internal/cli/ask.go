@@ -305,13 +305,14 @@ func runAsk(env Env, args []string) int {
 	}
 
 	if useDaemon(env, be) {
-		wa := &warmAsk{env: env, tg: tg, req: req, stored: stored, hasStored: hasStored, pendingID: pendingID,
+		wa := &warmAsk{env: env, tg: tg, req: req, stored: stored, pendingID: pendingID,
 			r: r, out: out, status: status, color: color, sigs: sigs, note: note, remember: remember}
 		if rc, fallback := wa.run(); !fallback {
 			return rc
 		}
 	}
 
+	inUseRetried := false
 	for attempt := 0; ; attempt++ {
 		if !req.Resume {
 			id := pendingID
@@ -334,19 +335,24 @@ func runAsk(env Env, args []string) int {
 		// Argv[0] is the bare binary name; run the one found on PATH.
 		argv := append([]string{bin}, inv.Argv[1:]...)
 		res := runTurn(be, argv, inv.Stdin, r, status, sigs, req.Resume)
-
-		// Which id to remember: the one the stream reported (the backend's own
-		// truth). Only a successful turn may fall back to the id we preset;
-		// after Ctrl+C nothing is stored unless the stream reported one.
-		id := res.sessionID
-		switch {
-		case res.startErr != nil:
+		if res.startErr != nil {
 			errf("cli-agent: %v", res.startErr)
 			return exitBackendErr
+		}
+
+		// The turn reached the backend. Which id to remember: the one the
+		// stream reported (the backend's own truth); only a successful turn
+		// may fall back to the id we preset. Every other ending settles a
+		// new session's id the same way (settleSession).
+		id := res.sessionID
+		switch {
+		case res.term == termInUse && !inUseRetried:
+			// the preset id is taken (a turn under it failed earlier): new id
+			inUseRetried = true
+			_ = st.Delete(pendingKey(key))
+			continue
 		case res.interrupted:
-			if id != "" && (!req.Resume || id != stored) {
-				_ = remember(id)
-			}
+			settleSession(st, key, req, stored, id, remember)
 			return exitInterrupted
 		case res.term == termDone && res.exit == 0:
 			if id == "" && !req.Resume && be.SessionStyle() == backend.Preset {
@@ -365,11 +371,14 @@ func runAsk(env Env, args []string) int {
 			req.Resume, req.SessionID = false, ""
 			continue
 		case res.term == termNotLoggedIn:
+			settleSession(st, key, req, stored, id, remember)
 			note("run: " + be.LoginHint())
 			return exitUnavailable
 		case res.term == termError:
+			settleSession(st, key, req, stored, id, remember)
 			return exitBackendErr
 		default:
+			settleSession(st, key, req, stored, id, remember)
 			msg := fmt.Sprintf("✗ %s exited with status %d", name, res.exit)
 			if tail := strings.TrimSpace(render.Sanitize(res.stderr)); tail != "" {
 				msg += "\n" + tail
@@ -381,6 +390,26 @@ func runAsk(env Env, args []string) int {
 	}
 }
 
+// settleSession records the outcome of a turn that reached the backend and
+// did not succeed. Claude writes <id>.jsonl once it processed a turn, even
+// one ending in an error, and then refuses that id as a new session ("Session
+// ID … is already in use"). So: if the stream reported an id (reportedID),
+// it becomes the conversation's (later asks resume it); otherwise a new
+// session's pending id is forgotten, so the next ask starts with a fresh one.
+// A resumed session keeps its stored id unless the backend reported another.
+func settleSession(st *session.Store, key string, req backend.Request, stored, reportedID string, remember func(string) error) {
+	switch {
+	case reportedID != "" && (!req.Resume || reportedID != stored):
+		_ = remember(reportedID)
+	case reportedID == "" && !req.Resume:
+		_ = st.Delete(pendingKey(key))
+	}
+}
+
+// alreadyInUse reports whether a backend message says the preset session id
+// is taken (Claude: "Error: Session ID … is already in use.").
+func alreadyInUse(msg string) bool { return strings.Contains(strings.ToLower(msg), "already in use") }
+
 type termKind int
 
 const (
@@ -389,6 +418,9 @@ const (
 	termError
 	termUnknownSession
 	termNotLoggedIn
+	// termInUse: a new session's preset id is taken and nothing was shown;
+	// the caller retries once with a new id.
+	termInUse
 )
 
 type turnResult struct {
@@ -396,6 +428,7 @@ type turnResult struct {
 	exit        int
 	stderr      string
 	sessionID   string // from a Session event
+	shown       bool   // text, a tool or a denial was rendered
 	interrupted bool
 	startErr    error
 }
@@ -475,6 +508,8 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 			switch e := e.(type) {
 			case event.Session:
 				res.sessionID = e.ID
+			case event.Text, event.Tool, event.Denied:
+				res.shown = true
 			case event.Done:
 				res.term = termDone
 			case event.Error:
@@ -482,6 +517,9 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 				case e.Kind == event.ErrUnknownSession && resumed:
 					res.term = termUnknownSession
 					continue // not rendered
+				case !resumed && !res.shown && alreadyInUse(e.Msg):
+					res.term = termInUse
+					continue // not rendered: the caller retries
 				case e.Kind == event.ErrNotLoggedIn:
 					res.term = termNotLoggedIn
 				default:
@@ -504,6 +542,9 @@ func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer
 		res.exit = 1
 	}
 	res.stderr = tail.String()
+	if res.term == termNone && res.exit != 0 && !resumed && !res.shown && alreadyInUse(res.stderr) {
+		res.term = termInUse
+	}
 	return res
 }
 
