@@ -494,7 +494,10 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 }
 
 // restartDaemon stops a daemon speaking another protocol version, waits for
-// its socket to go away and starts a new one.
+// its socket to go away and starts a new one (which waits for the old one's
+// lock, released once its warm processes are stopped). Stopping the daemon
+// ends every warm process, including turns running in other shells: they
+// see a lost connection. This happens once per upgrade.
 func restartDaemon(cl daemon.Client, spawn func() error) error {
 	_ = cl.Stop()
 	deadline := time.Now().Add(stopWait)
@@ -509,5 +512,5 @@ func restartDaemon(cl daemon.Client, spawn func() error) error {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return daemon.Ensure(context.Background(), cl.Socket, spawn)
+	return daemon.EnsureWithin(context.Background(), cl.Socket, spawn, daemon.RestartWait)
 }

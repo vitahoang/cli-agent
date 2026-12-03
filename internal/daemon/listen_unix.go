@@ -23,7 +23,8 @@ const LockName = "daemon.lock"
 // Listen prepares the socket's directory (created or tightened to 0700; it
 // must be a real directory owned by us), takes the daemon lock
 // (<dir>/daemon.lock, flock) and listens on path. If another process holds
-// the lock, Listen returns ErrRunning. Holding the lock, an existing socket
+// the lock, Listen returns ErrRunning (at once if a daemon answers on path,
+// else after waiting lockWait for a stopping daemon to release it). Holding the lock, an existing socket
 // file is removed unless a daemon answers on it (one started by an older
 // build that did not lock), which also gives ErrRunning.
 //
@@ -36,6 +37,38 @@ func Listen(path string) (net.Listener, error) {
 		return nil, err
 	}
 	return l, nil
+}
+
+// lockWait is how long listen waits for the daemon lock while no daemon
+// answers on the socket: a daemon that is stopping (a version-mismatch
+// restart) closes its socket first and releases the lock only after its
+// warm processes are stopped (up to StopGrace).
+var lockWait = 3 * time.Second
+
+// flockWaiting takes the exclusive daemon lock. Held by another process, it
+// gives ErrRunning at once if a daemon answers on path, else retries for up
+// to lockWait (then ErrRunning).
+func flockWaiting(lock *os.File, path string) error {
+	deadline := time.Now().Add(lockWait)
+	for {
+		err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, unix.EINTR):
+			continue
+		case !errors.Is(err, unix.EWOULDBLOCK):
+			return err
+		}
+		if c, err := net.DialTimeout("unix", path, 200*time.Millisecond); err == nil {
+			c.Close()
+			return ErrRunning
+		}
+		if time.Now().After(deadline) {
+			return ErrRunning
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // listener is a unix listener that owns the daemon lock.
@@ -75,11 +108,8 @@ func listen(path string) (*listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+	if err := flockWaiting(lock, path); err != nil {
 		lock.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, ErrRunning
-		}
 		return nil, err
 	}
 	fail := func(err error) (*listener, error) {

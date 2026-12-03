@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -108,6 +109,9 @@ func TestListenKeepsLiveSocket(t *testing.T) {
 
 // Item 5: the daemon.lock flock, not a connect probe, decides who runs.
 func TestListenRefusedWhileLockHeld(t *testing.T) {
+	old := lockWait
+	lockWait = 200 * time.Millisecond
+	t.Cleanup(func() { lockWait = old })
 	dir := shortDir(t)
 	f, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
@@ -151,4 +155,26 @@ func TestListenCloseKeepsForeignSocket(t *testing.T) {
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatalf("foreign socket removed: %v", err)
 	}
+}
+
+// A daemon that is stopping closes its socket first and releases the lock
+// only after stopping its backends: its successor waits for the lock
+// (version-mismatch restart) instead of giving up.
+func TestListenWaitsForStoppingDaemonsLock(t *testing.T) {
+	dir := shortDir(t)
+	f, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(500*time.Millisecond, func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) })
+	start := time.Now()
+	ln, err := Listen(filepath.Join(dir, "daemon.sock"))
+	if err != nil {
+		t.Fatalf("Listen: %v after %v", err, time.Since(start))
+	}
+	ln.Close()
 }

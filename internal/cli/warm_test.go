@@ -886,3 +886,50 @@ func (w *warmEnv) spawnPID() int {
 	_ = json.Unmarshal([]byte(l), &m)
 	return m.PID
 }
+
+// The old daemon stops its backends (up to StopGrace) after closing its
+// socket and before releasing its lock: the restart waits for it and the
+// ask still runs warm.
+func TestAskVersionRestartWaitsForSlowStop(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	if err := os.MkdirAll(filepath.Dir(w.sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(w.sock), daemon.LockName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", w.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { // an old daemon that is slow to stop
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			if strings.Contains(line, `"op":"stop"`) {
+				c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+				c.Close()
+				ln.Close()
+				time.Sleep(1500 * time.Millisecond)
+				_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+				return
+			}
+			c.Write([]byte(`{"end":{"ok":false,"reason":"version"}}` + "\n"))
+			c.Close()
+		}
+	}()
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if len(w.spawns()) != 1 || strings.Contains(w.err.String(), "warm session unavailable") {
+		t.Fatalf("spawns=%d err=%q", len(w.spawns()), w.err.String())
+	}
+}

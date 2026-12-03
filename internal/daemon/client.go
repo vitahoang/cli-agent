@@ -34,6 +34,16 @@ func Dial(socket string) (net.Conn, error) {
 // one daemon, retries the connection, and otherwise calls spawn and polls the
 // socket for up to one second.
 func Ensure(ctx context.Context, socket string, spawn func() error) error {
+	return EnsureWithin(ctx, socket, spawn, spawnWait)
+}
+
+// RestartWait is how long EnsureWithin should poll after stopping a daemon
+// (version-mismatch restart): the new daemon may wait up to lockWait for
+// the old one to release the daemon lock.
+const RestartWait = 4 * time.Second
+
+// EnsureWithin is Ensure polling a freshly spawned daemon for up to wait.
+func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait time.Duration) error {
 	if c, err := Dial(socket); err == nil {
 		c.Close()
 		return nil
@@ -54,7 +64,7 @@ func Ensure(ctx context.Context, socket string, spawn func() error) error {
 	if err := spawn(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(spawnWait)
+	deadline := time.Now().Add(wait)
 	for {
 		c, err := Dial(socket)
 		if err == nil {
