@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/event"
 )
 
 // stuckTurn starts an ask whose 1 MB prompt cannot be written: the backend
@@ -481,5 +483,73 @@ func TestAcceptRetriesTemporaryErrors(t *testing.T) {
 	cancel()
 	if err := <-served; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// {"sent":true} comes after accepted, after a mode change was verified, and
+// before the first event of the turn; an interrupt before the turn was
+// written gives no sent frame.
+func TestAskSentFrame(t *testing.T) {
+	h := newHarness(t, "t1,t2")
+	order := func(req Request) []string {
+		c, r := h.conn(req)
+		defer c.Close()
+		var got []string
+		for {
+			f, err := ReadFrame(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case f.Accepted:
+				got = append(got, "accepted")
+			case f.Sent:
+				got = append(got, "sent")
+			case f.Event != nil:
+				if len(got) == 0 || got[len(got)-1] != "event" {
+					got = append(got, "event")
+				}
+			case f.End != nil:
+				return append(got, "end")
+			}
+		}
+	}
+	if got := strings.Join(order(h.ask("one")), ","); got != "accepted,sent,event,end" {
+		t.Fatalf("first turn: %s", got)
+	}
+	r := h.ask("two")
+	r.Mode = "plan" // a verified mode change happens before sent
+	if got := strings.Join(order(r), ","); got != "accepted,sent,event,end" {
+		t.Fatalf("mode change turn: %s", got)
+	}
+	if !h.stdinHas(`"mode":"plan"`) {
+		t.Fatal("mode was not changed")
+	}
+}
+
+func TestClientAskReportsAcceptedAndSent(t *testing.T) {
+	sock := filepath.Join(shortDir(t), "c.sock")
+	ln, err := Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = bufio.NewReader(c).ReadString('\n')
+		c.Write([]byte(`{"accepted":true}` + "\n" + `{"sent":true}` + "\n" + `{"event":{"kind":"done"}}` + "\n" + `{"end":{"ok":true}}` + "\n"))
+	}()
+	var got []string
+	_, err = Client{Socket: sock}.Ask(context.Background(), Request{Op: OpAsk, Key: "k"}, AskHandler{
+		Accepted: func() { got = append(got, "accepted") },
+		Sent:     func() { got = append(got, "sent") },
+		Event:    func(event.Event) { got = append(got, "event") },
+	})
+	if err != nil || strings.Join(got, ",") != "accepted,sent,event" {
+		t.Fatalf("err=%v got=%v", err, got)
 	}
 }

@@ -234,7 +234,8 @@ func (s *server) handle(nc net.Conn) {
 	}
 }
 
-// ask streams one turn: {"accepted":true} once the slot is reserved, the
+// ask streams one turn: {"accepted":true} once the slot is reserved,
+// {"sent":true} right before the turn is written to the backend, the
 // events, then End. Anything the client sends after its request, or the
 // client closing its end (including a half-close), counts as a disconnect
 // and interrupts the turn; so does a failed frame write (the connection is
@@ -249,7 +250,8 @@ func (s *server) ask(c *conn, br *bufio.Reader, req Request) {
 		cancel()
 	}()
 	accepted := func() error { return c.send(Frame{Accepted: true}) }
-	end := s.m.ask(ctx, req, accepted, func(e event.Event) error {
+	sent := func() error { return c.send(Frame{Sent: true}) }
+	end := s.m.ask(ctx, req, accepted, sent, func(e event.Event) error {
 		f, err := EncodeEvent(e)
 		if err != nil || f == nil {
 			return nil // nothing the client could decode; skip it

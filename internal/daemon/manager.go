@@ -558,13 +558,14 @@ const reasonClientGone = "client gone"
 // End{Reason: ReasonUnknownSession} is returned; the client then forgets the
 // stored id and retries with a new preset id, like the cold path.
 func (m *Manager) Ask(ctx context.Context, req Request, emit func(event.Event) error) End {
-	return m.ask(ctx, req, nil, emit)
+	return m.ask(ctx, req, nil, nil, emit)
 }
 
-// ask is Ask with an accepted callback, called once the request is valid
+// ask is Ask with two callbacks: accepted, called once the request is valid
 // and the process slot is reserved (before any backend start-up or mode
-// change). If it fails, nothing is sent to the backend.
-func (m *Manager) ask(ctx context.Context, req Request, accepted func() error, emit func(event.Event) error) End {
+// change), and sent, called right before the turn is written to the
+// backend. If either fails, nothing is sent to the backend.
+func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() error, emit func(event.Event) error) End {
 	s, end := m.prepare(req)
 	if end != nil {
 		return *end
@@ -609,6 +610,14 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted func() error, e
 		id := p.sessionID
 		m.mu.Unlock()
 		return End{OK: true, SessionID: id}
+	}
+	if sent != nil && sent() != nil {
+		return End{Reason: reasonClientGone}
+	}
+	// Last look before the turn is written: a client that closed meanwhile
+	// (for instance one that gave up waiting for accepted) gets no turn.
+	if ctx.Err() != nil {
+		return End{Reason: reasonClientGone}
 	}
 	return m.runTurn(ctx, p, req.Prompt, emit)
 }

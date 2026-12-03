@@ -100,7 +100,7 @@ func TestRequestRoundTrip(t *testing.T) {
 	if err := WriteRequest(&buf, req); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{`"v":1`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`, `"env":["A=1","PATH=/bin"]`} {
+	for _, k := range []string{`"v":2`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`, `"env":["A=1","PATH=/bin"]`} {
 		if !strings.Contains(buf.String(), k) {
 			t.Errorf("%s lacks %s", buf.String(), k)
 		}

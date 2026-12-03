@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/daemon"
-	"github.com/vitahoang/cli-agent/internal/event"
 	"github.com/vitahoang/cli-agent/internal/session"
 )
 
@@ -238,7 +238,7 @@ func TestAskBusyInDaemon(t *testing.T) {
 	go func() { // a turn running outside the per-conversation lock
 		defer wg.Done()
 		cl.Ask(context.Background(), daemon.Request{V: daemon.Version, Op: daemon.OpAsk, Key: w.key(), Backend: "claude",
-			Mode: "manual", SessionID: pend, Cwd: w.cwd, Prompt: "long"}, func(event.Event) {})
+			Mode: "manual", SessionID: pend, Cwd: w.cwd, Prompt: "long"}, daemon.AskHandler{})
 	}()
 	for i := 0; i < 500; i++ {
 		if _, err := os.Stat(ready); err == nil {
@@ -431,7 +431,7 @@ func TestAskNewerDaemonFallsBackCold(t *testing.T) {
 	defer ln.Close()
 	var mu sync.Mutex
 	var ops []string
-	go func() { // a newer daemon (v:2) that also learns "drop"
+	go func() { // a newer daemon that also learns "drop"
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -445,7 +445,7 @@ func TestAskNewerDaemonFallsBackCold(t *testing.T) {
 				}
 			}
 			mu.Unlock()
-			c.Write([]byte(`{"end":{"ok":false,"reason":"version","v":2}}` + "\n"))
+			fmt.Fprintf(c, `{"end":{"ok":false,"reason":"version","v":%d}}`+"\n", daemon.Version+1)
 			c.Close()
 		}
 	}()
@@ -711,5 +711,63 @@ func TestAskDoesNotSendLastCmdEnv(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no ask request seen")
+	}
+}
+
+// fakeAskDaemon serves ask with the given frames (then closes) and counts the
+// asks; every other request gets {"end":{"ok":true}}.
+func fakeAskDaemon(t *testing.T, a *askEnv, frames ...string) *int {
+	t.Helper()
+	var mu sync.Mutex
+	asks := new(int)
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if strings.Contains(line, `"op":"ask"`) {
+			mu.Lock()
+			*asks++
+			mu.Unlock()
+			for _, f := range frames {
+				c.Write([]byte(f + "\n"))
+			}
+			return
+		}
+		c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
+	})
+	return asks
+}
+
+// The daemon dies (EOF) after it said the turn was sent: the turn may be
+// running, so it is never sent again (not warm, not cold).
+func TestAskEOFAfterSentIsACrash(t *testing.T) {
+	a := newAskEnv(t)
+	asks := fakeAskDaemon(t, a, `{"accepted":true}`, `{"sent":true}`)
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 1 || *asks != 1 || len(a.calls(t)) != 0 {
+		t.Fatalf("rc=%d asks=%d cold=%d stderr=%q", rc, *asks, len(a.calls(t)), a.err.String())
+	}
+	if !strings.Contains(a.out.String(), "connection to the warm session lost") || strings.Contains(a.err.String(), "warm session unavailable") {
+		t.Fatalf("out=%q err=%q", a.out.String(), a.err.String())
+	}
+}
+
+func TestAskFailureAfterSentIsACrash(t *testing.T) {
+	for _, reason := range []string{"internal", "shutting_down", "spawn failed: x", "bad_request: read: i/o timeout"} {
+		a := newAskEnv(t)
+		asks := fakeAskDaemon(t, a, `{"accepted":true}`, `{"sent":true}`, `{"end":{"ok":false,"reason":"`+reason+`"}}`)
+		rc := a.run("ask", "--mode", "manual", "--", "hi")
+		if rc != 1 || *asks != 1 || len(a.calls(t)) != 0 || !strings.Contains(a.out.String(), reason) {
+			t.Fatalf("%s: rc=%d asks=%d cold=%d out=%q err=%q", reason, rc, *asks, len(a.calls(t)), a.out.String(), a.err.String())
+		}
+	}
+}
+
+// Accepted but the daemon died before the turn was sent: nothing ran, so
+// the cold path may still run it (once).
+func TestAskEOFAfterAcceptedBeforeSentFallsBackCold(t *testing.T) {
+	a := newAskEnv(t)
+	asks := fakeAskDaemon(t, a, `{"accepted":true}`)
+	rc := a.run("ask", "--mode", "manual", "--", "hi")
+	if rc != 0 || len(a.calls(t)) != 1 || !strings.Contains(a.err.String(), "warm session unavailable") {
+		t.Fatalf("rc=%d asks=%d cold=%d err=%q", rc, *asks, len(a.calls(t)), a.err.String())
 	}
 }

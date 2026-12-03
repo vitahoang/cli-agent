@@ -94,12 +94,21 @@ func (c Client) Drop(key string) (End, error) {
 	return c.simple(context.Background(), Request{V: Version, Op: OpDrop, Key: key}, nil)
 }
 
-// Ask sends req (which must have Op ask) and calls onEvent for each event
-// frame, in order, until the end frame. If ctx ends first the connection is
+// AskHandler receives an ask's frames as they arrive, in order (nil funcs
+// are skipped). Sent means the turn is being written to the backend: from
+// then on it may be running, and must not be sent again.
+type AskHandler struct {
+	Accepted func()
+	Sent     func()
+	Event    func(event.Event)
+}
+
+// Ask sends req (which must have Op ask) and calls h for each frame, in
+// order, until the end frame. If ctx ends first the connection is
 // closed (the daemon interrupts the turn) and ctx.Err() is returned. The
 // connection is never half-closed. To interrupt a turn while still waiting
 // for its result use Interrupt on a second connection.
-func (c Client) Ask(ctx context.Context, req Request, onEvent func(event.Event)) (End, error) {
+func (c Client) Ask(ctx context.Context, req Request, h AskHandler) (End, error) {
 	req.V = Version
 	conn, err := Dial(c.Socket)
 	if err != nil {
@@ -108,7 +117,7 @@ func (c Client) Ask(ctx context.Context, req Request, onEvent func(event.Event))
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	end, err := c.ask(conn, req, onEvent)
+	end, err := c.ask(conn, req, h)
 	if ctx.Err() != nil {
 		return End{}, ctx.Err()
 	}
@@ -162,7 +171,7 @@ func (c Client) simple(ctx context.Context, req Request, onFrame func(Frame) err
 
 // ask writes req, waits (AcceptTimeout) for the first frame, then reads
 // frames without a deadline until the end frame.
-func (c Client) ask(conn net.Conn, req Request, onEvent func(event.Event)) (End, error) {
+func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 	if err := writeLine(conn, req); err != nil {
 		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
 	}
@@ -187,9 +196,17 @@ func (c Client) ask(conn net.Conn, req Request, onEvent func(event.Event)) (End,
 		switch {
 		case f.End != nil:
 			return *f.End, nil
+		case f.Accepted:
+			if h.Accepted != nil {
+				h.Accepted()
+			}
+		case f.Sent:
+			if h.Sent != nil {
+				h.Sent()
+			}
 		case f.Event != nil:
-			if e, err := DecodeEvent(*f.Event); err == nil { // unknown kinds are skipped
-				onEvent(e)
+			if e, err := DecodeEvent(*f.Event); err == nil && h.Event != nil { // unknown kinds are skipped
+				h.Event(e)
 			}
 		}
 	}

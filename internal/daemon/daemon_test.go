@@ -332,7 +332,7 @@ func TestNotWarmable(t *testing.T) {
 func TestBadRequests(t *testing.T) {
 	h := newHarness(t, "t1")
 	r := h.ask("x")
-	r.V = 2
+	r.V = Version + 1
 	if _, end := h.do(r); end.OK || end.Reason != ReasonVersion || end.V != Version {
 		t.Fatalf("version: %+v", end)
 	}

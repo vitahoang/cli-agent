@@ -164,6 +164,10 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 		switch {
 		case res.err != nil && res.abandoned:
 			return exitInterrupted, false
+		case res.err != nil && (res.sent || res.streamed):
+			// the turn may be running: never send it again
+			w.crash("connection to the warm session lost")
+			return exitBackendErr, false
 		case res.err != nil && errors.Is(res.err, daemon.ErrNotAccepted):
 			// the daemon is wedged: nothing was started, so run cold
 			return w.fallback("the warm-session daemon did not respond")
@@ -178,9 +182,6 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				}
 			}
 			return w.fallback(res.err.Error())
-		case res.err != nil:
-			w.crash("connection to the warm session lost")
-			return exitBackendErr, false
 		}
 		end := res.end
 		if !end.OK {
@@ -215,8 +216,8 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				why := strings.TrimPrefix(strings.TrimPrefix(reason, daemon.ReasonModeChangeFailed), ": ")
 				w.errf("cli-agent: could not apply mode %q: %s", req.Mode, render.Sanitize(why))
 				return exitBackendErr, false
-			case res.streamed:
-				// tools may already have run: never run the turn again
+			case res.sent || res.streamed:
+				// the turn may have run (tools too): never run it again
 				w.crash(reason)
 				return exitBackendErr, false
 			case reason == daemon.ReasonShuttingDown && !restarted:
@@ -290,9 +291,17 @@ type warmResult struct {
 	err       error
 	term      termKind
 	sessionID string
+	accepted  bool // the daemon reserved the turn slot
+	sent      bool // the daemon is writing the turn to the backend: never send it again
 	streamed  bool // any event arrived: the turn may have had effects, never rerun it
 	abandoned bool // we stopped waiting after the second interrupt
 }
+
+// frames of an ask other than events, as turn receives them
+type (
+	acceptedFrame struct{}
+	sentFrame     struct{}
+)
 
 // turn sends one ask and renders its events as they arrive. The first
 // interrupt request opens a second connection with an interrupt op (the ask
@@ -316,10 +325,14 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 		end daemon.End
 		err error
 	}
-	evc := make(chan event.Event) // unbuffered: every event is handled before Ask returns
+	evc := make(chan any) // unbuffered: every frame is handled before Ask returns
 	done := make(chan outcome, 1)
 	go func() {
-		end, err := cl.Ask(ctx, dreq, func(e event.Event) { evc <- e })
+		end, err := cl.Ask(ctx, dreq, daemon.AskHandler{
+			Accepted: func() { evc <- acceptedFrame{} },
+			Sent:     func() { evc <- sentFrame{} },
+			Event:    func(e event.Event) { evc <- e },
+		})
 		done <- outcome{end, err}
 	}()
 
@@ -347,7 +360,16 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			res.abandoned = true
 			cancel() // closes the ask connection; the daemon interrupts the turn
 			abandon = nil
-		case e := <-evc:
+		case f := <-evc:
+			switch f.(type) {
+			case acceptedFrame:
+				res.accepted = true
+				continue
+			case sentFrame:
+				res.sent = true
+				continue
+			}
+			e := f.(event.Event)
 			switch e := e.(type) {
 			case event.Session:
 				res.sessionID = e.ID

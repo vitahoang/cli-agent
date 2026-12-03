@@ -6,15 +6,16 @@
 // Request line and reads Frame lines until an End frame; then the connection
 // is closed. One request per connection.
 //
-//	client → daemon (every request carries "v":1):
-//	  {"v":1,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
-//	  {"v":1,"op":"ask", …same fields…, "prompt":…}
-//	  {"v":1,"op":"interrupt","key":…}
-//	  {"v":1,"op":"drop","key":…}
-//	  {"v":1,"op":"status"}
-//	  {"v":1,"op":"stop"}
+//	client → daemon (every request carries "v":2):
+//	  {"v":2,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
+//	  {"v":2,"op":"ask", …same fields…, "prompt":…}
+//	  {"v":2,"op":"interrupt","key":…}
+//	  {"v":2,"op":"drop","key":…}
+//	  {"v":2,"op":"status"}
+//	  {"v":2,"op":"stop"}
 //	daemon → client:
 //	  {"accepted":true}   (ask only, first frame: request valid, turn slot reserved)
+//	  {"sent":true}       (ask only: the user turn is being written to the backend now)
 //	  {"event":{"kind":"text","text":…}}
 //	  {"event":{"kind":"tool","name":…,"summary":…}}
 //	  {"event":{"kind":"status","phase":"connecting|thinking|running|answering","detail":…}}
@@ -43,10 +44,21 @@
 // reserved, before any backend start-up, so a client can apply a short
 // liveness timeout to the connection and a long one to the turn. It was
 // added without a version bump: old clients ignore unknown frame fields.
+//
+// "sent" is sent immediately before the user turn is written to the backend
+// (after any mode change was verified, and after re-checking that the client
+// is still there and has not interrupted). Before it nothing reached the
+// backend, so a client may run the turn elsewhere (cold) if the exchange
+// fails; after it the turn may be running, so a failure (EOF, any ok=false
+// End) is a crash and the turn must not be sent again. The exceptions are
+// ends the backend itself reported as "this turn did nothing":
+// unknown_session (the resumed session does not exist). Protocol v2
+// introduced it: a v1 daemon never sends it, and a client could not tell
+// "not sent" from "old daemon".
 // status, warm, drop, interrupt and stop answer at once even while a turn
 // is running.
 //
-// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":1}}
+// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":2}}
 // so a newer client can stop and replace an old daemon.
 package daemon
 
@@ -61,7 +73,7 @@ import (
 )
 
 // Version is the protocol version carried in every request.
-const Version = 1
+const Version = 2
 
 // Request operations.
 const (
@@ -117,9 +129,10 @@ type Request struct {
 }
 
 // Frame is one daemon → client line; exactly one field is set
-// (Accepted counts when true).
+// (Accepted and Sent count when true).
 type Frame struct {
 	Accepted bool         `json:"accepted,omitempty"`
+	Sent     bool         `json:"sent,omitempty"`
 	Event    *EventFrame  `json:"event,omitempty"`
 	Status   *StatusReply `json:"status,omitempty"`
 	End      *End         `json:"end,omitempty"`
