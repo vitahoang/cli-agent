@@ -29,6 +29,7 @@ func (listFakeBackend) Parse(io.Reader, chan<- event.Event) error { return nil }
 func (listFakeBackend) LoginHint() string                         { return "" }
 func (listFakeBackend) InstallHint() string                       { return "" }
 func (listFakeBackend) ModeChangeOnResume() bool                  { return true }
+func (listFakeBackend) ValidSessionID(string) bool                { return true }
 
 func registerFake(t *testing.T, b listFakeBackend) {
 	t.Helper()

@@ -3,9 +3,10 @@
 package backend
 
 import (
-	"bufio"
+	"context"
 	"io"
 	"sort"
+	"strconv"
 	"sync"
 
 	"github.com/vitahoang/cli-agent/internal/event"
@@ -77,39 +78,95 @@ type Backend interface {
 	// ModeChangeOnResume reports whether a resumed session may use a
 	// different mode than the one it started with.
 	ModeChangeOnResume() bool
+	// ValidSessionID reports whether id is a well-formed session id for
+	// this backend. Ids reach command lines, so the daemon refuses others.
+	ValidSessionID(id string) bool
 }
 
-// Warmer is implemented by backends that can keep one process alive across
-// turns (stream-json on stdin and stdout). Callers type-assert a Backend.
+// WarmRequest describes a long-lived session: the fields of Request except
+// Prompt, plus the working directory and the environment to run it with.
+type WarmRequest struct {
+	Request
+	Cwd string
+	Env []string // "K=V" entries; its PATH locates the backend's binary
+}
+
+// TurnRequest is one user turn sent to a warm session.
+type TurnRequest struct {
+	Prompt string
+}
+
+// Warmer is implemented by backends that can keep one session alive across
+// turns. Callers type-assert a Backend.
 type Warmer interface {
-	// WarmCommand builds the long-lived process: like Command, same session
-	// and mode rules, but the prompt is not on stdin (Invocation.Stdin is
-	// empty); turns are sent later as EncodeTurn lines.
-	WarmCommand(req Request) (Invocation, error)
-	// EncodeTurn returns one newline-terminated JSON line carrying prompt.
-	EncodeTurn(prompt string) []byte
-	// EncodeSetMode returns a newline-terminated control request switching
-	// the permission mode; it errors if mode is not in Modes().
-	EncodeSetMode(mode string, requestID string) ([]byte, error)
-	// EncodeInterrupt returns a newline-terminated control request that
-	// interrupts the running turn.
-	EncodeInterrupt(requestID string) []byte
-	// ParseControlResponse inspects one stdout line. isControl reports
-	// whether it is a control response at all; requestID is the request it
-	// answers, ok whether the request succeeded, errMsg the backend's reason
-	// when it did not. A caller that changes the mode must wait for ok on
-	// its request id: a refused change leaves the old mode in force.
-	ParseControlResponse(line []byte) (requestID string, ok bool, errMsg string, isControl bool)
-	// ParseTurn reads exactly one turn from a continuous stream and sends
-	// the same events as Parse. It returns right after the turn's terminal
-	// event (Done or Error), leaving r at the next line, so it can be called
-	// repeatedly on the same reader. Control responses and status lines left
-	// over from earlier exchanges are skipped. A turn interrupted via
-	// EncodeInterrupt ends with Error{Kind: event.ErrInterrupted}. If the
-	// stream ends before the terminal event (process died), it returns
-	// io.EOF itself (not wrapped) and emits no terminal event; other read
-	// errors are returned as is. Like Parse, it never closes out.
-	ParseTurn(r *bufio.Reader, out chan<- event.Event) error
+	// Warm starts a session for req and returns without waiting for the
+	// backend to initialise. The caller has checked that req.Mode is one of
+	// Modes() and that req.SessionID passes ValidSessionID. An error means
+	// no session was started.
+	Warm(ctx context.Context, req WarmRequest) (WarmSession, error)
+}
+
+// WarmSession is one live backend session. It is defined over turns, not
+// over a transport: a backend may write lines to a process's stdin and read
+// its stdout, or talk HTTP to a local server.
+//
+// At most one Turn or SetMode runs at a time (the caller serialises them);
+// Interrupt, Close, SessionID, PID and Done may be called at any time.
+type WarmSession interface {
+	// Turn sends one user turn and returns its events. The channel carries
+	// the same events as Backend.Parse and is closed right after the turn's
+	// terminal event (Done or Error); a turn stopped by Interrupt ends with
+	// Error{Kind: event.ErrInterrupted}. If the session dies mid-turn, the
+	// channel is closed without a terminal event and Close reports why.
+	// Cancelling ctx abandons the turn at once; the backend may have to end
+	// the session to do so, and the channel is still closed. The caller
+	// must drain the channel. An error means the turn was not sent.
+	Turn(ctx context.Context, req TurnRequest) (<-chan event.Event, error)
+	// SetMode switches the permission mode and returns once the backend has
+	// confirmed it. On any error (refused, not confirmed before ctx ended,
+	// the session died) the mode in force is unknown: the caller must not
+	// send turns on this session again and should Close it.
+	SetMode(ctx context.Context, mode string) error
+	// Interrupt asks the running turn to stop. It never blocks. A turn that
+	// is being sent reaches the backend before the interrupt does.
+	Interrupt() error
+	// Close ends the session and returns once it is gone. A healthy session
+	// gets a short grace period to exit on its own. If the session had
+	// already died or broken (a failed SetMode, an abandoned turn, a dead
+	// process), Close returns an *ExitError saying how it ended.
+	Close() error
+	// SessionID is the conversation id: the one the session was started
+	// with, or the one the backend created for it.
+	SessionID() string
+	// PID is the id of the session's process, 0 if it has none.
+	PID() int
+	// Done is closed once the session has ended, by Close or on its own.
+	Done() <-chan struct{}
+}
+
+// ExitError describes how a session's process ended. Its message names the
+// status only when it is a failure ("exited with status 3: <stderr>").
+type ExitError struct {
+	Code   int    // exit status, -1 if unknown or killed by a signal
+	Stderr string // tail of its stderr since the last turn started
+}
+
+func (e *ExitError) Error() string {
+	s := "exited"
+	if e.Code > 0 {
+		s += " with status " + strconv.Itoa(e.Code)
+	}
+	if e.Stderr != "" {
+		s += ": " + e.Stderr
+	}
+	return s
+}
+
+// Runner is implemented by backends that have no one-shot command: the cold
+// path calls Run instead of running Command. The channel carries the same
+// events as Parse and is closed when the turn has ended.
+type Runner interface {
+	Run(ctx context.Context, req Request) (<-chan event.Event, error)
 }
 
 var (

@@ -33,16 +33,16 @@ func TestWarmCommand(t *testing.T) {
 			[]string{"--resume", sid, "--model=m", "--strict-mcp-config"}},
 	}
 	for _, c := range cases {
-		got, err := b.WarmCommand(c.req)
+		argv, err := b.argv(c.req, true)
 		want := append(append([]string{}, base...), c.tail...)
-		if err != nil || !reflect.DeepEqual(got.Argv, want) || got.Stdin != "" {
-			t.Errorf("%s: %v %v", c.name, got, err)
+		if err != nil || !reflect.DeepEqual(argv, want) {
+			t.Errorf("%s: %v %v", c.name, argv, err)
 		}
 	}
 	for name, req := range map[string]backend.Request{
 		"no id": {Mode: "manual"}, "resume no id": {Mode: "manual", Resume: true}, "bad mode": {Mode: "yolo", SessionID: sid},
 	} {
-		if _, err := b.WarmCommand(req); err == nil {
+		if _, err := b.argv(req, true); err == nil {
 			t.Errorf("%s: want error", name)
 		}
 	}
@@ -61,7 +61,7 @@ func TestCommandModelNoMCP(t *testing.T) {
 func TestEncodings(t *testing.T) {
 	b := New()
 	prompt := "say \"hi\"\nline2\t\\ 世界 🙂 <b>&</b>  "
-	line := b.EncodeTurn(prompt)
+	line := encodeTurn(prompt)
 	if len(line) == 0 || line[len(line)-1] != '\n' || strings.Count(string(line), "\n") != 1 {
 		t.Fatalf("not one line: %q", line)
 	}
@@ -76,7 +76,7 @@ func TestEncodings(t *testing.T) {
 		t.Errorf("%+v %v", turn, err)
 	}
 
-	line, err := b.EncodeSetMode("acceptEdits", "m1")
+	line, err := encodeSetMode(b, "acceptEdits", "m1")
 	if err != nil || line[len(line)-1] != '\n' {
 		t.Fatalf("%q %v", line, err)
 	}
@@ -92,22 +92,22 @@ func TestEncodings(t *testing.T) {
 		cr.Request.Subtype != "set_permission_mode" || cr.Request.Mode != "acceptEdits" {
 		t.Errorf("%+v %v", cr, err)
 	}
-	if _, err := b.EncodeSetMode("yolo", "x"); err == nil {
+	if _, err := encodeSetMode(b, "yolo", "x"); err == nil {
 		t.Error("unknown mode accepted")
 	}
 
-	line = b.EncodeInterrupt("i\"1")
+	line = encodeInterrupt("i\"1")
 	cr.Request.Mode = ""
 	if line[len(line)-1] != '\n' || json.Unmarshal(line, &cr) != nil || cr.RequestID != "i\"1" || cr.Request.Subtype != "interrupt" {
 		t.Errorf("%q %+v", line, cr)
 	}
 }
 
-// turn runs one ParseTurn call and returns its events and error.
+// turn runs one parseTurn call and returns its events and error.
 func turn(t *testing.T, r *bufio.Reader) ([]event.Event, error) {
 	t.Helper()
 	ch := make(chan event.Event, 1024)
-	err := New().ParseTurn(r, ch)
+	err := parseTurn(r, ch)
 	close(ch)
 	var evs []event.Event
 	for e := range ch {
@@ -232,13 +232,13 @@ func TestParseTurnTruncated(t *testing.T) {
 
 // A model value starting with "-" must not be taken as a flag.
 func TestModelIsOneArgv(t *testing.T) {
-	got, err := New().WarmCommand(backend.Request{Mode: "manual", SessionID: sid, Model: "--dangerously-skip-permissions"})
+	argv, err := New().argv(backend.Request{Mode: "manual", SessionID: sid, Model: "--dangerously-skip-permissions"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range got.Argv {
+	for _, a := range argv {
 		if a == "--dangerously-skip-permissions" {
-			t.Fatalf("model became a flag: %v", got.Argv)
+			t.Fatalf("model became a flag: %v", argv)
 		}
 	}
 }
@@ -254,10 +254,9 @@ func TestParseControlResponse(t *testing.T) {
 		ok, ctl    bool
 	}
 	var got []res
-	b := New()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		id, ok, msg, ctl := b.ParseControlResponse(sc.Bytes())
+		id, ok, msg, ctl := parseControlResponse(sc.Bytes())
 		got = append(got, res{id, msg, ok, ctl})
 	}
 	want := []res{
@@ -271,12 +270,12 @@ func TestParseControlResponse(t *testing.T) {
 		t.Fatalf("got  %+v\nwant %+v", got, want)
 	}
 	for _, l := range []string{"", "not json", `{"type":"control_response"}`, `{"type":"control_response","response":{"subtype":"weird","request_id":"q"}}`} {
-		id, ok, msg, ctl := b.ParseControlResponse([]byte(l))
+		id, ok, msg, ctl := parseControlResponse([]byte(l))
 		if ok {
 			t.Errorf("%q: ok (id %q msg %q ctl %v)", l, id, msg, ctl)
 		}
 	}
-	if _, ok, msg, ctl := b.ParseControlResponse([]byte(`{"type":"control_response","response":{"subtype":"error","request_id":"q"}}`)); ok || !ctl || msg == "" {
+	if _, ok, msg, ctl := parseControlResponse([]byte(`{"type":"control_response","response":{"subtype":"error","request_id":"q"}}`)); ok || !ctl || msg == "" {
 		t.Errorf("error without message: ok=%v ctl=%v msg=%q", ok, ctl, msg)
 	}
 }

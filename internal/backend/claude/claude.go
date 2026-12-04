@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
@@ -38,6 +39,11 @@ func (*Claude) SessionStyle() backend.SessionStyle { return backend.Preset }
 
 // ModeChangeOnResume is true: claude accepts --permission-mode with --resume.
 func (*Claude) ModeChangeOnResume() bool { return true }
+
+var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// ValidSessionID: Claude Code session ids are UUIDs.
+func (*Claude) ValidSessionID(id string) bool { return uuidRE.MatchString(id) }
 
 // Command returns the invocation. The prompt goes on stdin, not argv: argv is
 // visible in ps and the prompt can carry terminal context. A leading "-" in
