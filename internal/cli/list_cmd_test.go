@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -85,6 +86,9 @@ func TestBackendsDefaultFirstAndShim(t *testing.T) {
 }
 
 func TestBackendsDefaultLookPathAndPlain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake #!/bin/sh executable on PATH: not supported on Windows")
+	}
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\n"), 0o755)
 	t.Setenv("PATH", dir)

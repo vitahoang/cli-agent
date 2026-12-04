@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -217,6 +218,9 @@ func TestSetPreservesSymlink(t *testing.T) {
 }
 
 func TestSetPreservesModeAndNewFileIs0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file modes: not supported on Windows")
+	}
 	dir := t.TempDir()
 	old := filepath.Join(dir, "old.toml")
 	os.WriteFile(old, []byte("a = 'b'\n"), 0o600)
