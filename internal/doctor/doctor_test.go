@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/vitahoang/cli-agent/internal/keymap"
 )
 
 func base() Inputs {
@@ -40,7 +42,7 @@ func TestAllPass(t *testing.T) {
 	if strings.Join(names, ",") != want {
 		t.Fatalf("order %v", names)
 	}
-	if c := byName(r, "key conflicts"); c.Status != Skip || !strings.Contains(c.Detail, "coming soon") {
+	if c := byName(r, "key conflicts"); c.Status != Skip || !strings.Contains(c.Detail, "not checked") {
 		t.Fatalf("%+v", c)
 	}
 	if c := byName(r, "binary"); c.Status != Pass || !strings.Contains(c.Detail, "1.2.3") {
@@ -164,5 +166,59 @@ func TestJSONOutput(t *testing.T) {
 	}
 	if got.OK || len(got.Checks) != 6 || got.Checks[2].Status != "FAIL" || got.Checks[5].Status != "skip" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func keysResult(cs ...keymap.Conflict) func() (keymap.Result, error) {
+	return func() (keymap.Result, error) {
+		return keymap.Result{Sources: []string{"Ghostty", "macOS"}, Conflicts: cs}, nil
+	}
+}
+
+func TestKeyConflictsPass(t *testing.T) {
+	in := base()
+	in.Keys = keysResult()
+	c := byName(Run(in), "key conflicts")
+	if c.Status != Pass || !strings.Contains(c.Detail, "Ghostty, macOS") {
+		t.Fatalf("%+v", c)
+	}
+	in.Keys = func() (keymap.Result, error) { return keymap.Result{}, nil }
+	if c := byName(Run(in), "key conflicts"); c.Status != Pass || !strings.Contains(c.Detail, "nothing to check") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestKeyConflictsWarnOneLineEach(t *testing.T) {
+	in := base()
+	in.Keys = keysResult(
+		keymap.Conflict{Action: "toggle", Chord: "ctrl+space", Source: "macOS", Owner: "select previous input source"},
+		keymap.Conflict{Action: "backend", Chord: "alt+a", Source: "Ghostty", Owner: "copy_to_clipboard"})
+	r := Run(in)
+	c := byName(r, "key conflicts")
+	if c.Status != Warn || r.Failed() {
+		t.Fatalf("%+v", c)
+	}
+	if lines := strings.Split(c.Detail, "\n"); len(lines) != 2 ||
+		!strings.Contains(lines[0], "toggle ctrl+space") || !strings.Contains(lines[1], "backend alt+a") {
+		t.Errorf("detail %q", c.Detail)
+	}
+	if c.Hint != "set CLI_AGENT_KEY_TOGGLE (etc.) to another key, or unbind it in Ghostty/macOS" {
+		t.Errorf("hint %q", c.Hint)
+	}
+	if strings.Contains(r.Verdict, "\n") || !strings.Contains(r.Verdict, "key conflicts") {
+		t.Errorf("verdict %q", r.Verdict)
+	}
+	var b strings.Builder
+	r.WriteText(&b)
+	if !strings.Contains(b.String(), "WARN  key conflicts  toggle ctrl+space") || !strings.Contains(b.String(), "\n"+strings.Repeat(" ", 21)+"backend alt+a") {
+		t.Errorf("text:\n%s", b.String())
+	}
+}
+
+func TestKeyConflictsScanError(t *testing.T) {
+	in := base()
+	in.Keys = func() (keymap.Result, error) { return keymap.Result{}, errors.New("disk full") }
+	if c := byName(Run(in), "key conflicts"); c.Status != Warn || !strings.Contains(c.Detail, "disk full") {
+		t.Fatalf("%+v", c)
 	}
 }

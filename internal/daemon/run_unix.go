@@ -47,5 +47,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 			_ = os.Remove(pidFile)
 		}
 	}()
-	return Serve(ctx, socketOnly{ln}, NewManager(Options{Idle: opts.Idle}))
+	// a warm request also refreshes the key-conflict cache when it is stale
+	ks := newKeyScanner(ctx)
+	return ServeHooks(ctx, socketOnly{ln}, NewManager(Options{Idle: opts.Idle}), Hooks{OnWarm: ks.kick})
 }

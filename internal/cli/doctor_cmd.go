@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"github.com/vitahoang/cli-agent/internal/config"
 	"github.com/vitahoang/cli-agent/internal/daemon"
 	"github.com/vitahoang/cli-agent/internal/doctor"
+	"github.com/vitahoang/cli-agent/internal/keymap"
 )
 
 const doctorUsage = "Usage: cli-agent doctor [--json]"
@@ -68,5 +70,24 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		}
 		return doctor.Daemon{Version: p.Version, Processes: p.Processes}, err
 	}
+	in.Keys = func() (keymap.Result, error) { return keyScan(env) }
 	return in
+}
+
+// keyScan is the key-conflict result for doctor: the daemon's cache when it
+// is fresh for the shell's current keys, otherwise a scan right now (doctor is
+// run by hand, so it may), which it also stores for the shell warning.
+func keyScan(env Env) (keymap.Result, error) {
+	dir := keymap.StateDir(env.Getenv, runtime.GOOS, homeDir(env))
+	keys := env.Getenv("CLI_AGENT_KEYS")
+	e := keymap.RealEnv()
+	if env.LookPath != nil {
+		e.LookPath = env.LookPath
+	}
+	if r, err := keymap.ReadCache(dir); err == nil && keymap.Fresh(r, keys, e.Now()) {
+		return r, nil
+	}
+	r := keymap.Scan(context.Background(), keys, e)
+	_ = keymap.WriteCache(dir, r) // best effort: the report does not depend on it
+	return r, nil
 }

@@ -1,0 +1,10 @@
+keybind = ctrl+space=toggle_quick_terminal
+keybind = unconsumed:shift+tab=text:\x1b[Z
+keybind = performable:alt+a=copy_to_clipboard
+keybind = global:ctrl+alt+enter=toggle_visibility
+keybind = all:alt+enter=toggle_fullscreen
+keybind = ctrl+b>c=new_tab
+keybind = ctrl+shift+,=reload_config
+keybind = ctrl++=increase_font_size:1
+keybind = ctrl+==increase_font_size:1
+keybind = super+backquote=goto_window:previous

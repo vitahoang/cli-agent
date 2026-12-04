@@ -30,7 +30,12 @@ const (
 // closes open connections and waits for all its goroutines before
 // returning. Serve returns nil except on a listener failure.
 func Serve(ctx context.Context, ln net.Listener, mgr *Manager) error {
-	s := &server{m: mgr, conns: map[net.Conn]struct{}{}}
+	return ServeHooks(ctx, ln, mgr, Hooks{})
+}
+
+// ServeHooks is Serve with callbacks (see Hooks).
+func ServeHooks(ctx context.Context, ln net.Listener, mgr *Manager, h Hooks) error {
+	s := &server{m: mgr, hooks: h, conns: map[net.Conn]struct{}{}}
 	acceptErr := make(chan error, 1)
 	quit := make(chan struct{})
 	go func() {
@@ -107,6 +112,7 @@ loop:
 
 type server struct {
 	m      *Manager
+	hooks  Hooks
 	wg     sync.WaitGroup
 	mu     sync.Mutex
 	conns  map[net.Conn]struct{}
@@ -215,6 +221,9 @@ func (s *server) handle(nc net.Conn) {
 	_ = nc.SetReadDeadline(time.Time{})
 	switch req.Op {
 	case OpWarm:
+		if s.hooks.OnWarm != nil {
+			s.hooks.OnWarm(req.Env)
+		}
 		c.end(s.m.Warm(req))
 	case OpAsk:
 		s.ask(c, br, req)

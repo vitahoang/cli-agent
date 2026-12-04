@@ -254,7 +254,7 @@ test_doctor_in_the_shell() {
   contains "$BEFORE" "PASS  shell plugin" || return 1
   contains "$BEFORE" "WARN  daemon" || return 1
   contains "$BEFORE" "PASS  socket" || return 1
-  contains "$BEFORE" "skip  key conflicts" || return 1
+  contains "$BEFORE" " key conflicts" || return 1
   [[ ! -S $DIR/run/cli-agent/daemon.sock ]] || { REASON="doctor started a daemon"; return 1 }
 }
 

@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
+
+	"github.com/vitahoang/cli-agent/internal/keymap"
 )
 
 // PluginProtocol is the protocol number the shell plugin must export as
@@ -62,6 +65,9 @@ type Inputs struct {
 	// ErrNotRunning means none answers.
 	Probe  func() (Daemon, error)
 	Socket Socket
+	// Keys returns the key-conflict scan (the cache, or a fresh scan when run
+	// by hand). Nil means the check is skipped.
+	Keys func() (keymap.Result, error)
 }
 
 // Report is the ordered checks and the verdict.
@@ -88,7 +94,7 @@ func Run(in Inputs) Report {
 		checkPlugin(in),
 		checkDaemon(in),
 		checkSocket(in),
-		{Name: "key conflicts", Status: Skip, Detail: "coming soon"},
+		checkKeys(in),
 	}}
 	r.Verdict = verdict(r.Checks)
 	return r
@@ -157,15 +163,49 @@ func checkSocket(in Inputs) Check {
 	return Check{Name: "socket", Status: Pass, Detail: "preferred " + s.Path}
 }
 
+const keysHint = "set CLI_AGENT_KEY_TOGGLE (etc.) to another key, or unbind it in Ghostty/macOS"
+
+func checkKeys(in Inputs) Check {
+	const name = "key conflicts"
+	if in.Keys == nil {
+		return Check{Name: name, Status: Skip, Detail: "not checked"}
+	}
+	r, err := in.Keys()
+	if err != nil {
+		return Check{Name: name, Status: Warn, Detail: "could not scan: " + err.Error(),
+			Hint: "run `cli-agent doctor` again"}
+	}
+	if len(r.Conflicts) > 0 {
+		lines := make([]string, len(r.Conflicts))
+		for i, c := range r.Conflicts {
+			lines[i] = c.Line()
+		}
+		return Check{Name: name, Status: Warn, Detail: strings.Join(lines, "\n"), Hint: keysHint}
+	}
+	d := "nothing to check (no Ghostty found, not macOS)"
+	if len(r.Sources) > 0 {
+		d = "no conflicts (checked " + strings.Join(r.Sources, ", ") + ")"
+	}
+	if len(r.Errors) > 0 {
+		d += "; could not read: " + strings.Join(r.Errors, "; ")
+	}
+	return Check{Name: name, Status: Pass, Detail: d}
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
+}
+
 func verdict(cs []Check) string {
 	for _, c := range cs {
 		if c.Status == Fail {
-			return "FAIL: " + c.Name + ": " + c.Detail + ". Try: " + c.Hint
+			return "FAIL: " + c.Name + ": " + firstLine(c.Detail) + ". Try: " + c.Hint
 		}
 	}
 	for _, c := range cs {
 		if c.Status == Warn {
-			return "OK with a warning: " + c.Name + ": " + c.Detail + ". " + c.Hint
+			return "OK with a warning: " + c.Name + ": " + firstLine(c.Detail) + ". " + c.Hint
 		}
 	}
 	return "OK"
@@ -175,7 +215,8 @@ func verdict(cs []Check) string {
 // check did not pass), then the verdict.
 func (r Report) WriteText(w io.Writer) {
 	for _, c := range r.Checks {
-		fmt.Fprintf(w, "%-4s  %-14s %s\n", c.Status, c.Name, c.Detail)
+		// a multi-line detail (one conflict per line) lines up under the first
+		fmt.Fprintf(w, "%-4s  %-14s %s\n", c.Status, c.Name, strings.ReplaceAll(c.Detail, "\n", "\n"+strings.Repeat(" ", 21)))
 		if c.Hint != "" {
 			fmt.Fprintf(w, "      -> %s\n", c.Hint)
 		}
