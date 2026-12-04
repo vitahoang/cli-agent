@@ -113,6 +113,11 @@ func (s *memSession) end(exit error) {
 }
 
 func (s *memSession) Turn(ctx context.Context, req backend.TurnRequest) (<-chan event.Event, error) {
+	select {
+	case <-s.done:
+		return nil, errors.New("session ended")
+	default:
+	}
 	s.record("turn:" + req.Prompt)
 	kind := s.b.next()
 	ch := make(chan event.Event)
@@ -132,11 +137,15 @@ func (s *memSession) Turn(ctx context.Context, req backend.TurnRequest) (<-chan 
 				ch <- event.Error{Msg: "interrupted", Kind: event.ErrInterrupted}
 			case <-ctx.Done():
 				s.end(&backend.ExitError{Code: -1})
+			case <-s.done:
 			}
 		case "ignore":
 			ch <- event.Text{S: "..."}
-			<-ctx.Done()
-			s.end(&backend.ExitError{Code: -1})
+			select {
+			case <-ctx.Done():
+				s.end(&backend.ExitError{Code: -1})
+			case <-s.done:
+			}
 		case "die":
 			ch <- event.Text{S: "..."}
 			s.end(&backend.ExitError{Code: 3, Stderr: "boom"})
@@ -152,11 +161,20 @@ func (s *memSession) SetMode(ctx context.Context, mode string) error {
 		s.end(&backend.ExitError{Code: -1})
 		return errors.New("backend refused: no")
 	case "silent":
-		<-ctx.Done()
-		s.end(&backend.ExitError{Code: -1})
-		return ctx.Err()
+		select {
+		case <-ctx.Done():
+			s.end(&backend.ExitError{Code: -1})
+			return ctx.Err()
+		case <-s.done:
+			return errors.New("backend exited")
+		}
 	}
 	return nil
+}
+
+func (s *memSession) Kill() {
+	s.record("kill")
+	s.end(&backend.ExitError{Code: -1})
 }
 
 func (s *memSession) Interrupt() error {
@@ -501,5 +519,43 @@ func TestMemNotWarmable(t *testing.T) {
 	r.Backend = "plainfake"
 	if end := h.m.Warm(r); end.Reason != ReasonNotWarmable {
 		t.Fatalf("%+v", end)
+	}
+}
+
+// An interrupt that arrives after the last pre-send check (here: while the
+// sent frame is being written) reaches the session after the turn, never
+// before it, where the backend would ignore it.
+func TestMemInterruptWhileSendingFollowsTurn(t *testing.T) {
+	h := newMem(t, "slow")
+	var evs []event.Event
+	end := h.m.ask(context.Background(), h.req("x"), nil,
+		func() error { h.m.Interrupt("k"); return nil },
+		func(e event.Event) error { evs = append(evs, e); return nil })
+	if e, ok := last(evs).(event.Error); !end.OK || !ok || e.Kind != event.ErrInterrupted {
+		t.Fatalf("%+v %#v", end, last(evs))
+	}
+	if got := h.b.session(0).entries(); got != "turn:x interrupt" {
+		t.Fatalf("log %q", got)
+	}
+}
+
+// An ignored interrupt kills the session at once even when no turn or mode
+// change is running yet (no graceful stop), and no turn is sent.
+func TestMemIgnoredInterruptBeforeTurnKills(t *testing.T) {
+	h := newMem(t, "ok", func(o *Options) { o.InterruptTimeout = 50 * time.Millisecond })
+	h.m.Warm(h.req(""))
+	s := h.b.session(0)
+	end := h.m.ask(context.Background(), h.req("x"), nil,
+		func() error {
+			h.m.Interrupt("k")
+			eventually(t, "kill", func() bool { return strings.Contains(s.entries(), "kill") })
+			return nil
+		},
+		func(event.Event) error { return nil })
+	if end.Reason != ReasonKilled || strings.Contains(s.entries(), "turn:") {
+		t.Fatalf("%+v log %q", end, s.entries())
+	}
+	if st := h.m.Status(); len(st) != 0 {
+		t.Fatalf("status %+v", st)
 	}
 }

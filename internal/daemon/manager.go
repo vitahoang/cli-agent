@@ -131,10 +131,10 @@ type warmProc struct {
 	turns           int // completed turns: the session exists on disk once > 0
 	lastUsed        time.Time
 	busy            bool
-	turnDone        chan struct{}      // closed when the current ask ends
-	abort           context.CancelFunc // abandons the current ask's SetMode/Turn
+	turnDone        chan struct{} // closed when the current ask ends
+	turnSent        bool          // the current ask's turn was handed to the session
 	interrupting    bool
-	killed          bool // abandoned because an interrupt was not honoured
+	killed          bool // killed because an interrupt was not honoured
 }
 
 func (p *warmProc) hasExited() bool {
@@ -432,11 +432,7 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() er
 		m.mu.Unlock()
 		return End{Reason: ReasonBusy}
 	}
-	// tctx is cancelled only to abandon the turn (an ignored interrupt);
-	// the client going away (ctx) interrupts it instead.
-	tctx, abort := context.WithCancel(context.Background())
-	defer abort()
-	m.beginLocked(p, abort)
+	m.beginLocked(p)
 	needMode := p.mode != req.Mode
 	m.mu.Unlock()
 	defer func() {
@@ -451,7 +447,7 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() er
 	}
 	if needMode {
 		var end *End
-		if p, end = m.changeMode(tctx, p, s); end != nil {
+		if p, end = m.changeMode(p, s); end != nil {
 			return *end
 		}
 	}
@@ -474,12 +470,12 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() er
 	if ctx.Err() != nil {
 		return End{Reason: reasonClientGone}
 	}
-	return m.runTurn(ctx, tctx, p, req.Prompt, emit)
+	return m.runTurn(ctx, p, req.Prompt, emit)
 }
 
-func (m *Manager) beginLocked(p *warmProc, abort context.CancelFunc) {
-	p.busy, p.interrupting, p.killed = true, false, false
-	p.turnDone, p.abort = make(chan struct{}), abort
+func (m *Manager) beginLocked(p *warmProc) {
+	p.busy, p.turnSent, p.interrupting, p.killed = true, false, false, false
+	p.turnDone = make(chan struct{})
 }
 
 // endTurn releases p after a turn. A session that ended meanwhile is
@@ -490,7 +486,6 @@ func (m *Manager) endTurn(p *warmProc) {
 	p.busy = false
 	p.lastUsed = m.o.Now()
 	close(p.turnDone)
-	p.abort = nil
 	if p.hasExited() {
 		m.dropLocked(p)
 		m.stop(p)
@@ -510,9 +505,9 @@ func (m *Manager) interrupted(ctx context.Context, p *warmProc) bool {
 // runs on: p itself once the backend confirmed the change, else a new busy
 // session started in that mode (p is released and closed). On failure p is
 // released and (nil, End) returned.
-func (m *Manager) changeMode(tctx context.Context, p *warmProc, s spawnSpec) (*warmProc, *End) {
+func (m *Manager) changeMode(p *warmProc, s spawnSpec) (*warmProc, *End) {
 	mode := s.req.Mode
-	ctx, cancel := context.WithTimeout(tctx, m.o.SetModeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), m.o.SetModeTimeout)
 	err := p.s.SetMode(ctx, mode)
 	cancel()
 	m.mu.Lock()
@@ -530,12 +525,11 @@ func (m *Manager) changeMode(tctx context.Context, p *warmProc, s spawnSpec) (*w
 	resume := p.resumed || p.turns > 0
 	sid := p.sessionID
 	interrupted := p.interrupting
-	abort := p.abort
 	p.busy = false
 	close(p.turnDone)
 	m.dropAndStopLocked(p)
 	if interrupted {
-		// interrupted while we waited (the watchdog may have abandoned it);
+		// interrupted while we waited (the watchdog may have killed it);
 		// the turn was never sent, start nothing
 		return nil, &End{Reason: ReasonKilled}
 	}
@@ -550,15 +544,24 @@ func (m *Manager) changeMode(tctx context.Context, p *warmProc, s spawnSpec) (*w
 		return nil, &e
 	}
 	m.procs[np.key] = np
-	m.beginLocked(np, abort)
+	m.beginLocked(np)
 	return np, nil
 }
 
-// runTurn sends the turn and streams its events. tctx abandons the turn.
-func (m *Manager) runTurn(ctx, tctx context.Context, p *warmProc, prompt string, emit func(event.Event) error) End {
-	events, err := p.s.Turn(tctx, backend.TurnRequest{Prompt: prompt})
+// runTurn sends the turn and streams its events.
+func (m *Manager) runTurn(ctx context.Context, p *warmProc, prompt string, emit func(event.Event) error) End {
+	events, err := p.s.Turn(context.Background(), backend.TurnRequest{Prompt: prompt})
 	if err != nil {
 		return m.died(p)
+	}
+	// An interrupt requested since the last pre-send check was held back
+	// (interruptTurn); the turn is queued now, so it can follow it.
+	m.mu.Lock()
+	p.turnSent = true
+	held := p.interrupting
+	m.mu.Unlock()
+	if held {
+		_ = p.s.Interrupt()
 	}
 	var sid string
 	var term event.Event
@@ -634,9 +637,12 @@ func (m *Manager) died(p *warmProc) End {
 }
 
 // interruptTurn requests an interrupt once per turn: it first starts the
-// watchdog that abandons the turn (and drops the session) if it has not
-// ended within InterruptTimeout, then asks the session to interrupt. It
-// never blocks the caller.
+// watchdog that kills the session (and drops it) if the ask has not ended
+// within InterruptTimeout, then asks the session to interrupt. Before the
+// turn was handed to the session the interrupt is held back: either the
+// pre-send check sees it and no turn is sent, or runTurn sends it right
+// after the turn (a backend ignores an interrupt that precedes its turn).
+// It never blocks the caller.
 func (m *Manager) interruptTurn(p *warmProc) {
 	m.mu.Lock()
 	if !p.busy || p.interrupting {
@@ -644,7 +650,7 @@ func (m *Manager) interruptTurn(p *warmProc) {
 		return
 	}
 	p.interrupting = true
-	td, abort := p.turnDone, p.abort
+	td, sent := p.turnDone, p.turnSent
 	m.mu.Unlock()
 	m.wg.Add(1)
 	go func() {
@@ -662,12 +668,14 @@ func (m *Manager) interruptTurn(p *warmProc) {
 			}
 			m.mu.Unlock()
 			if stuck {
-				abort()
+				p.s.Kill() // at once, whatever phase the ask is in
 				m.stop(p)
 			}
 		}
 	}()
-	_ = p.s.Interrupt()
+	if sent {
+		_ = p.s.Interrupt()
+	}
 }
 
 // Interrupt interrupts the turn running on key, if any.

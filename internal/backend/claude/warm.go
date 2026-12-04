@@ -42,7 +42,12 @@ func (c *Claude) Warm(_ context.Context, req backend.WarmRequest) (backend.WarmS
 	if err != nil {
 		return nil, err
 	}
-	return &session{c: c, p: p, out: bufio.NewReader(p.Stdout), id: req.SessionID}, nil
+	s := &session{c: c, p: p, out: bufio.NewReader(p.Stdout), id: req.SessionID, dead: make(chan struct{})}
+	go func() {
+		<-p.Done()
+		s.markDead()
+	}()
+	return s, nil
 }
 
 // session is a warm Claude process.
@@ -65,13 +70,20 @@ type session struct {
 	broken  bool          // killed, or its stream ended mid-turn: Close reports the exit
 	closed  bool
 
+	// dead is Done: closed once the process has exited or the session broke
+	// (killed), whichever comes first, so its owner drops it at once.
+	dead     chan struct{}
+	deadOnce sync.Once
+
 	closeOnce sync.Once
 	closeErr  error
 }
 
 func (s *session) SessionID() string     { return s.id }
 func (s *session) PID() int              { return s.p.PID() }
-func (s *session) Done() <-chan struct{} { return s.p.Done() }
+func (s *session) Done() <-chan struct{} { return s.dead }
+
+func (s *session) markDead() { s.deadOnce.Do(func() { close(s.dead) }) }
 
 func (s *session) nextID(prefix string) string {
 	return prefix + strconv.FormatInt(s.seq.Add(1), 10)
@@ -88,16 +100,24 @@ func (s *session) kill() {
 	s.mu.Lock()
 	s.broken = true
 	s.mu.Unlock()
+	s.markDead()
 	s.p.Kill()
 }
 
-// claim makes the caller the only reader of stdout.
+// Kill ends the session at once; see backend.WarmSession.
+func (s *session) Kill() { s.kill() }
+
+// claim makes the caller the only reader of stdout. A broken session is
+// refused before anything is sent (an exited one is not: what it printed
+// before exiting is still read).
 func (s *session) claim() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closed:
 		return errors.New("claude: session closed")
+	case s.broken:
+		return errors.New("claude: session broken")
 	case s.reading != nil:
 		return errors.New("claude: a turn is already running")
 	}
@@ -107,12 +127,15 @@ func (s *session) claim() error {
 
 func (s *session) release(broken bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if broken {
 		s.broken = true
 	}
 	close(s.reading)
 	s.reading = nil
+	s.mu.Unlock()
+	if broken {
+		s.markDead()
+	}
 }
 
 // Turn writes the turn line from a goroutine while the output is read, so
