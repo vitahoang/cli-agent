@@ -859,6 +859,32 @@ test_user_options() {
   is "$SHOW_BUF" 'hello there' || return 1
 }
 
+
+# Terminals with semantic-prompt integration (Ghostty, kitty, ...) erase the
+# "prompt" on resize. A reply runs inside zle, without preexec, so the plugin
+# must mark it as command output itself (OSC 133;C ... 133;D;<status>), else a
+# window resize or tab switch wipes the reply.
+typeset -g OSC_C=$'\e]133;C\a'
+test_semantic_marks_around_reply() {
+  t_start '_ghostty_state=0' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> " || return 1
+  local before=${RAW%%REPLY:hello*} after=${RAW#*REPLY:hello}
+  contains "$before" "$OSC_C" "133;C before the reply" || return 1
+  contains "$after" $'\e]133;D;0\a' "133;D;0 after the reply" || return 1
+  t_line fail2; t_expect "failure 2" || return 1; t_expect "PROMPT> " || return 1
+  contains "$RAW" $'\e]133;D;2\a' "133;D carries the exit status" || return 1
+}
+
+test_no_semantic_marks_without_integration() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> " || return 1
+  lacks "$RAW" $'\e]133;' "OSC 133 without a terminal integration" || return 1
+}
+
 # ---- runner ---------------------------------------------------------------------
 
 t_run_tests zsh "${1-}"

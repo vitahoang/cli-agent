@@ -422,6 +422,17 @@ cli-agent-newline() {
   LBUFFER+=$'\n'
 }
 
+# _cli_agent_semantic: is a terminal integration marking prompts with OSC 133
+# (Ghostty, kitty, WezTerm, VS Code, iTerm2)? Those terminals erase the prompt
+# on resize, expecting zsh to redraw it. A reply runs inside zle, where preexec
+# never runs, so we mark it as command output ourselves; otherwise a resize
+# (e.g. switching tabs) wipes the reply. Checked at run time: integrations may
+# load after the plugin.
+_cli_agent_semantic() {
+  (( ${+_ghostty_state} || ${+functions[_ksi_precmd]} || ${+functions[__vsc_precmd]} ||
+     ${+functions[iterm2_precmd]} || ${+functions[__wezterm_semantic_precmd]} ))
+}
+
 # Run `cli-agent <args>` below the typed line, then give back a fresh,
 # empty agent-mode line. Input for `ask` comes from $_cli_agent_stdin, a local
 # of the caller (_cli_agent_accept).
@@ -434,6 +445,8 @@ _cli_agent_run() {
   # Empty the line now (zle -I has drawn it): if the command is stopped
   # (Ctrl+Z), zsh leaves the widget early and would run the line (spec §4).
   BUFFER=""
+  local semantic=0 st
+  if _cli_agent_semantic; then semantic=1; print -n -- $'\e]133;C\a'; fi
   {
     # Ctrl+C reaches cli-agent (it stops the backend and exits 130). The trap
     # keeps zsh from aborting the widget on SIGINT, so the clean-up below
@@ -449,6 +462,8 @@ _cli_agent_run() {
       "$bin" "$@" </dev/null
     fi
   }
+  st=$?
+  (( semantic )) && print -n -- $'\e]133;D;'$st$'\a'
   _cli_agent_hist_idx=$(( $#_cli_agent_hist + 1 ))
   _cli_agent_hist_draft=""
   # A new line starts in the main keymap (vi insert mode), as after accept-line.
