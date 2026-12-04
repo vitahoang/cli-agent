@@ -295,11 +295,14 @@ The order and details come from the [design spec](docs/specs/2026-12-01-cli-agen
 
 ```sh
 make build     # bin/cli-agent
-make check     # go vet, Go tests, zsh integration tests (zpty), start-up budget test
+make check     # go vet, Go tests, zsh integration tests (zpty), start-up budget test, e2e
+make e2e       # end-to-end only: real plugin + binary + daemon, fake claude
+make e2e-real  # smoke test against the real Claude Code (uses your login and a little quota)
 make fmt
 ```
 
 - The zsh tests drive a real interactive zsh through `zpty` with a fake `cli-agent`, including one run with zsh-autosuggestions, zsh-syntax-highlighting and oh-my-zsh's vi-mode loaded.
+- The end-to-end tests (`test/e2e`) run the real plugin, binary and daemon in a pty against a fake `claude` (`test/e2e/fakeclaude`) that starts slowly like the real one: they check that pre-warmed replies skip the start-up, that one process serves a conversation, that toggling prints no job noise, that the daemon outlives a closed tab, and `/new`, Shift+Tab and Ctrl+C.
 - Backend adapters are tested against **recorded real runs** of each vendor CLI (`internal/backend/*/testdata`), scrubbed of personal data.
 
 ## License

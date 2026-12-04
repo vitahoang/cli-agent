@@ -9,25 +9,18 @@
 # logs its calls, and the plugin sourced from the repo root. Keys are written
 # to the pty and the output is read back with timeouts.
 emulate -R zsh
-setopt extended_glob pipe_fail
-zmodload zsh/zpty zsh/zselect zsh/datetime zsh/stat
-
 typeset -g ROOT=${0:A:h:h:h}
+source $ROOT/shell/test/pty.zsh
 typeset -g PLUGIN=$ROOT/cli-agent.plugin.zsh
 typeset -g REAL_HOME=$HOME
 typeset -g TMP=$(mktemp -d ${TMPDIR:-/tmp}/cli-agent-zsh-test.XXXXXX)
 trap 'zpty -d Z 2>/dev/null; rm -rf -- $TMP' EXIT
 mkdir -p $TMP/fakebin
+typeset -g DIR="" FAKE_LOG="" CMDOUT=""
+integer -g NSTART=0
 cp $ROOT/shell/test/fake-cli-agent $TMP/fakebin/cli-agent
 chmod +x $TMP/fakebin/cli-agent
 
-# Keys.
-typeset -g K_TOGGLE=$'\0' K_ENTER=$'\r' K_STAB=$'\e[Z' K_ALTA=$'\ea' \
-  K_UP=$'\e[A' K_DOWN=$'\e[B' K_CTRLC=$'\x03' K_CTRLJ=$'\n' K_ESC=$'\e' \
-  K_SHOW=$'\x18s'   # Ctrl+X s: test widget printing PREDISPLAY/BUFFER/...
-
-typeset -g OUT="" RAW="" BEFORE="" REASON="" DIR="" FAKE_LOG="" CMDOUT=""
-integer -g NSTART=0 TIMEOUT=5
 
 # ---- pty driver ---------------------------------------------------------------
 
@@ -60,49 +53,7 @@ EOF
   t_expect 'PROMPT> ' || { REASON="shell did not start: $REASON"; return 1 }
 }
 
-t_send() { zpty -w -n Z "$1" }
-t_line() { zpty -w -n Z "$1$K_ENTER" }
 
-_t_clean() {
-  local s=$1
-  s=${s//$'\e'\][^$'\a']#$'\a'/}                 # OSC ... BEL
-  s=${s//$'\e'\[[0-9;?]#[ -\/]#[@-~]/}           # CSI
-  s=${s//$'\e'[=>]/}
-  s=${s//$'\r'/}
-  while [[ $s == *[^$'\b\n']$'\b'* ]]; do s=${s//[^$'\b\n']$'\b'/}; done   # apply backspaces
-  REPLY=$s
-}
-
-# t_expect <literal> [timeout]: wait until <literal> appears in the cleaned
-# output; consume everything up to and including it. BEFORE holds what was
-# consumed before the match.
-t_expect() {
-  local lit=$1 chunk
-  local deadline=$(( EPOCHREALTIME + ${2:-$TIMEOUT} ))
-  while :; do
-    while zpty -rt Z chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
-    _t_clean $OUT
-    if [[ $REPLY == *"$lit"* ]]; then
-      BEFORE=${REPLY%%"$lit"*}
-      OUT=${REPLY#*"$lit"}
-      return 0
-    fi
-    if (( EPOCHREALTIME > deadline )); then
-      REASON="timeout waiting for ${(qqqq)lit}; output tail: ${(qqqq)${REPLY[-300,-1]}}"
-      return 1
-    fi
-    zselect -t 1
-  done
-}
-
-# Round trip to the shell: run a command and wait for its unique output, so
-# everything sent before it has been processed.
-integer -g NSYNC=0
-t_sync() {
-  (( NSYNC++ ))
-  t_line "print SYNC\$(( $NSYNC * 1000 ))"
-  t_expect "SYNC$(( NSYNC * 1000 ))"
-}
 
 # t_show: ask the test widget for the zle state, put the fields in SHOW_*.
 typeset -g SHOW_PD SHOW_BUF SHOW_RH SHOW_HL SHOW_AS
@@ -141,9 +92,6 @@ log_none() { # log_none <pattern>
 
 # ---- assertions -----------------------------------------------------------------
 
-is() { [[ $1 == $2 ]] || { REASON="expected ${(qqqq)2}, got ${(qqqq)1}${3:+ ($3)}"; return 1 } }
-contains() { [[ $1 == *"$2"* ]] || { REASON="expected ${(qqqq)1} to contain ${(qqqq)2}${3:+ ($3)}"; return 1 } }
-lacks() { [[ $1 != *"$2"* ]] || { REASON="expected ${(qqqq)1} not to contain ${(qqqq)2}${3:+ ($3)}"; return 1 } }
 
 typeset -g MARK_MANUAL='✦ claude [manual] ❯'
 typeset -g ASK='ask | --stdin | --backend | claude | --mode'
@@ -913,14 +861,4 @@ test_user_options() {
 
 # ---- runner ---------------------------------------------------------------------
 
-integer pass=0 fail=0
-local t
-for t in ${(ok)functions[(I)test_*]}; do
-  [[ -n ${1-} && $t != *$1* ]] && continue
-  REASON=""
-  if $t; then (( pass++ )); print -r -- "ok   ${t#test_}"
-  else (( fail++ )); print -r -- "FAIL ${t#test_}: $REASON"; fi
-  zpty -d Z 2>/dev/null
-done
-print -r -- "zsh: $pass passed, $fail failed"
-(( fail == 0 ))
+t_run_tests zsh "${1-}"

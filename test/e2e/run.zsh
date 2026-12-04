@@ -1,0 +1,234 @@
+#!/usr/bin/env zsh
+# End-to-end tests: the real zsh plugin, the real `cli-agent` binary and its
+# real daemon, driven through a pseudo-terminal like a user at a terminal.
+# Only `claude` is fake (test/e2e/fakeclaude), so no account or network is
+# needed. These cover what unit tests cannot: that the pieces work together.
+#
+#   zsh test/e2e/run.zsh            run every test
+#   zsh test/e2e/run.zsh PATTERN    run tests whose name matches *PATTERN*
+#
+# Each test gets its own HOME, XDG dirs and daemon, so nothing touches the
+# user's real sessions or daemon.
+emulate -R zsh
+typeset -g ROOT=${0:A:h:h:h}
+source $ROOT/shell/test/pty.zsh
+
+# A short base path: a unix socket path must fit in ~104 bytes.
+typeset -g TMP=$(mktemp -d /tmp/cae.XXXXXX)
+trap 't_teardown 2>/dev/null; zpty -d Z 2>/dev/null; [[ -n ${E2E_KEEP-} ]] && print -u2 "e2e: kept $TMP" || rm -rf -- $TMP' EXIT
+mkdir -p $TMP/bin
+( cd $ROOT && go build -o $TMP/bin/cli-agent ./cmd/cli-agent && go build -o $TMP/bin/claude ./test/e2e/fakeclaude ) ||
+  { print -u2 "e2e: build failed"; exit 1 }
+
+typeset -g DIR="" MARK='✦ claude [manual] ❯'
+typeset -ga T_ENV
+integer -g NSTART=0
+
+# t_start [extra env assignments...]: a fresh interactive zsh with the plugin,
+# in an empty project folder. The fake claude takes FAKE_STARTUP (default
+# 1.5s) to start, like Claude Code connecting its MCP servers.
+t_start() {
+  zpty -d Z 2>/dev/null
+  DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/proj $DIR/run
+  OUT="" RAW=""
+  cat > $DIR/.zshrc <<EOF
+PS1='PROMPT> '
+HISTFILE=$DIR/zhist HISTSIZE=100 SAVEHIST=100
+source ${(q)ROOT}/cli-agent.plugin.zsh
+cd ${(q)DIR}/proj
+EOF
+  T_ENV=(HOME=$DIR ZDOTDIR=$DIR XDG_RUNTIME_DIR=$DIR/run XDG_STATE_HOME=$DIR/state
+    XDG_CONFIG_HOME=$DIR/config CLI_AGENT_BIN=$TMP/bin/cli-agent
+    PATH=$TMP/bin:/usr/local/bin:/usr/bin:/bin TERM=xterm-256color LC_ALL=C.UTF-8
+    FAKE_SPAWN_LOG=$DIR/spawn.log FAKE_READY_LOG=$DIR/ready.log FAKE_STDIN_LOG=$DIR/stdin.log FAKE_STARTUP=1.5s
+    "$@")
+  local a; for a in $T_ENV; do local -x "$a"; done
+  local -x CLI_AGENT_NO_DAEMON CLI_AGENT_NO_WARM TMUX TMUX_PANE
+  unset CLI_AGENT_NO_DAEMON CLI_AGENT_NO_WARM TMUX TMUX_PANE
+  for a in "$@"; do local -x "$a"; done
+  zpty Z zsh -d -i
+  t_expect 'PROMPT> ' || { REASON="shell did not start: $REASON"; return 1 }
+}
+
+# Stop this test's daemon (and with it every warm claude process).
+t_teardown() {
+  [[ -n $DIR && -d $DIR/run ]] && env $T_ENV $TMP/bin/cli-agent daemon stop >/dev/null 2>&1
+  return 0
+}
+
+# cli <args...>: run the real binary with this test's environment.
+cli() { REPLY=$(cd $DIR/proj && env $T_ENV $TMP/bin/cli-agent "$@" 2>&1) }
+
+lines() { local -a l; [[ -s $1 ]] && l=(${(f)"$(<$1)"}); REPLY=$#l }
+spawns() { lines $DIR/spawn.log }
+
+# wait_until <seconds> <what> <command...>: poll until the command succeeds.
+wait_until() {
+  local secs=$1 what=$2; shift 2
+  local deadline=$(( EPOCHREALTIME + secs ))
+  while (( EPOCHREALTIME < deadline )); do "$@" && return 0; zselect -t 5; done
+  "$@" || { REASON="timed out after ${secs}s waiting for $what${REASON:+ ($REASON)}"; return 1 }
+}
+
+_ready() { lines $DIR/ready.log; (( REPLY >= $1 )) }
+# warm_ready [n]: n (default 1) claude processes have finished starting up.
+warm_ready() { wait_until 6 "${1:-1} claude process(es) to finish starting" _ready ${1:-1} }
+
+# ask <message> <expected reply> [max seconds]: send a message in agent mode
+# and wait for the reply; ELAPSED holds the seconds it took.
+typeset -gF ELAPSED
+ask() {
+  local s=$EPOCHREALTIME
+  t_line "$1"
+  t_expect "$2" ${3-} || return 1
+  ELAPSED=$(( EPOCHREALTIME - s ))
+  t_expect "PROMPT> " || return 1
+}
+
+pid_alive() { kill -0 $1 2>/dev/null }
+
+# =================================================================================
+# Tests
+# =================================================================================
+
+# Ctrl+Space starts claude in the background; questions then skip the
+# start-up and keep talking to the same process.
+test_warm_reply_is_fast_and_reuses_one_process() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  (( ELAPSED < 1.0 )) || { REASON="first reply took ${ELAPSED}s; claude start-up (1.5s) was not hidden"; return 1 }
+  ask "and again" "ECHO 2: and again" || return 1
+  (( ELAPSED < 1.0 )) || { REASON="second reply took ${ELAPSED}s"; return 1 }
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# Without warming, the first question pays the start-up but still works.
+test_first_question_without_prewarm() {
+  t_start CLI_AGENT_NO_WARM=1 || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  ask hello "ECHO 1: hello" 6 || return 1
+  ask again "ECHO 2: again" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# The failed command right before the question reaches claude as context.
+test_last_command_reaches_claude() {
+  t_start || return 1
+  t_line '(exit 3)'; t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  ask why "ECHO 1: why CTX<" 6 || return 1
+  contains "$BEFORE" '$ (exit 3)  (exit 3)>' "context" || return 1
+}
+
+# `cli-agent daemon status` shows the one warm process for this folder.
+test_daemon_status_shows_one_process() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  t_send $K_TOGGLE; t_sync || return 1
+  t_line "cli-agent daemon status"
+  t_sync || return 1
+  contains "$BEFORE" "daemon running (pid " || return 1
+  local -a rows=(${(M)${(f)BEFORE}:#claude *})
+  is "$#rows" 1 "claude rows in: $BEFORE" || return 1
+  contains "$rows[1]" "manual" || return 1
+}
+
+# Toggling agent mode over and over prints no job-control noise ("[1] done")
+# and never starts a second claude process.
+test_toggle_repeatedly_is_quiet() {
+  t_start || return 1
+  local i
+  for i in {1..6}; do t_send $K_TOGGLE; zselect -t 20; done
+  warm_ready || return 1     # six toggles: agent mode is off again
+  t_sync || return 1
+  _t_clean $RAW
+  lacks "$REPLY" "[1]" "job notice" || return 1
+  lacks "$REPLY" "done" "job notice" || return 1
+  lacks "$REPLY" "cli-agent:" "error output" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# Closing the terminal tab (SIGHUP to the shell, pty gone) leaves the daemon
+# and its warm claude running; a new tab carries on the same conversation.
+test_daemon_survives_closed_tab() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  cli daemon status
+  local dpid=${${REPLY#*\(pid }%%\)*}
+  local cpid=${${(M)${(f)REPLY}:#claude *}[1]}; cpid=${${(z)cpid}[6]}
+  [[ $dpid == <-> && $cpid == <-> ]] || { REASON="cannot read pids from: $REPLY"; return 1 }
+  t_line '!print SHELLPID=$$'; t_expect "SHELLPID=" || return 1
+  t_expect "PROMPT> " || return 1
+  local spid=${${BEFORE%%[^0-9]*}}
+  [[ $spid == <-> ]] && kill -HUP $spid
+  zpty -d Z
+  zselect -t 50
+  pid_alive $dpid || { REASON="daemon $dpid died with the tab"; return 1 }
+  pid_alive $cpid || { REASON="claude $cpid died with the tab"; return 1 }
+  # a new tab, same folder: the same process, the conversation continues
+  OUT="" RAW=""
+  zpty Z env $T_ENV zsh -d -i
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  ask "still there?" "ECHO 2: still there?" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# /new starts a fresh conversation, pre-warmed so it is fast too.
+test_slash_new_starts_fresh_warm_conversation() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  t_line /new; t_expect "new conversation" || return 1
+  wait_until 6 "a second claude process" eval 'spawns; (( REPLY == 2 ))' || return 1
+  warm_ready 2 || return 1
+  ask fresh "ECHO 1: fresh" || return 1
+  (( ELAPSED < 1.0 )) || { REASON="reply after /new took ${ELAPSED}s"; return 1 }
+  local -a ids=(${(f)"$(grep -o -- '"--session-id","[^"]*"' $DIR/spawn.log)"})
+  (( $#ids == 2 )) && [[ $ids[1] != $ids[2] ]] || { REASON="session ids: $ids"; return 1 }
+}
+
+# Shift+Tab changes the permission mode on the running process, no restart.
+test_shift_tab_changes_mode_in_place() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  t_send $K_STAB; t_expect "acceptEdits] ❯" || return 1
+  ask edit "ECHO 1: edit" || return 1
+  grep -q '"set_permission_mode","mode":"acceptEdits"' $DIR/stdin.log ||
+    grep -q '"mode":"acceptEdits","subtype":"set_permission_mode"' $DIR/stdin.log ||
+    { REASON="no set_permission_mode acceptEdits in: $(<$DIR/stdin.log)"; return 1 }
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# Ctrl+C stops a reply; the process survives for the next question.
+test_ctrl_c_interrupts_and_process_survives() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  t_line "slow please"
+  wait_until 3 "the turn to reach claude" grep -q 'slow please' $DIR/stdin.log || return 1
+  zselect -t 20
+  t_send $K_CTRLC
+  t_expect "interrupted" || return 1
+  t_expect "PROMPT> " || return 1
+  grep -q '"interrupt"' $DIR/stdin.log || { REASON="no interrupt request sent"; return 1 }
+  ask after "ECHO 2: after" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# With the daemon turned off, questions still work the cold way.
+test_cold_path_without_daemon() {
+  t_start CLI_AGENT_NO_DAEMON=1 CLI_AGENT_NO_WARM=1 FAKE_STARTUP=0s || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  ask hello "ECHO 1: hello" || return 1
+  [[ ! -e $DIR/run/cli-agent/daemon.sock ]] || { REASON="a daemon was started"; return 1 }
+}
+
+t_run_tests e2e "${1-}"
