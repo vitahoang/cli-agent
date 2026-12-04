@@ -130,6 +130,10 @@ type WarmSession interface {
 	// Interrupt asks the running turn to stop. It never blocks. A turn that
 	// is being sent reaches the backend before the interrupt does.
 	Interrupt() error
+	// Kill ends the session at once, without a grace period: a running Turn
+	// or SetMode ends as if the session had died. Close must still be
+	// called, and reports the exit.
+	Kill()
 	// Close ends the session and returns once it is gone. A healthy session
 	// gets a short grace period to exit on its own. If the session had
 	// already died or broken (a failed SetMode, an abandoned turn, a dead
@@ -140,7 +144,10 @@ type WarmSession interface {
 	SessionID() string
 	// PID is the id of the session's process, 0 if it has none.
 	PID() int
-	// Done is closed once the session has ended, by Close or on its own.
+	// Done is closed once the session has ended (by Close or on its own) or
+	// was broken (killed, a failed SetMode, a turn stream cut short), in
+	// which case Turn fails before sending anything. Close still waits for
+	// the process itself.
 	Done() <-chan struct{}
 }
 

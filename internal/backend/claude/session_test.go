@@ -29,6 +29,8 @@ import (
 //	FAKE_SETMODE  "" success (after a noise line and a stray response);
 //	              "fail" warm_setmode_error.jsonl's refusal; "silent" no answer
 //	FAKE_STDIN    file every stdin line is appended to
+//	FAKE_NOREAD   if set: print turn 1 at once, never read stdin
+//	FAKE_EOF      "hang": keep running after stdin ends
 func TestMain(m *testing.M) {
 	if os.Getenv("CLAUDE_FAKE_WARM") != "" {
 		fakeClaude()
@@ -63,6 +65,10 @@ func fakeClaude() {
 
 	plan := strings.Split(os.Getenv("FAKE_TURNS"), ",")
 	out := os.Stdout
+	if os.Getenv("FAKE_NOREAD") != "" {
+		out.WriteString(turns[0]) // answers without ever reading stdin
+		time.Sleep(time.Hour)
+	}
 	in := bufio.NewReader(os.Stdin)
 	type msg struct {
 		Type      string `json:"type"`
@@ -83,6 +89,9 @@ func fakeClaude() {
 				}
 			}
 			if err != nil {
+				if os.Getenv("FAKE_EOF") == "hang" {
+					time.Sleep(time.Hour) // ignores the end of stdin; only a kill ends it
+				}
 				os.Exit(0)
 			}
 			var m msg
@@ -359,5 +368,48 @@ func TestValidSessionID(t *testing.T) {
 		if got := New().ValidSessionID(id); got != want {
 			t.Errorf("%q: %v", id, got)
 		}
+	}
+}
+
+// A turn answered before its line was fully written (the process does not
+// read stdin) kills the session after writeGrace; the broken session ends at
+// once for its owner and refuses the next turn before sending anything.
+func TestSessionHalfWrittenLineBreaksSession(t *testing.T) {
+	r := startFake(t, "t1", "FAKE_NOREAD=1")
+	evs := turnOK(t, r.s, strings.Repeat("a", 1<<20)) // far more than a pipe holds
+	if _, ok := terminal(evs).(event.Done); !ok {
+		t.Fatalf("terminal %#v", terminal(evs))
+	}
+	select {
+	case <-r.s.Done():
+	default:
+		t.Fatal("a killed session is not done when its turn ends")
+	}
+	if _, err := r.s.Turn(context.Background(), backend.TurnRequest{Prompt: "x"}); err == nil {
+		t.Fatal("turn accepted on a broken session")
+	}
+	var ee *backend.ExitError
+	if err := r.s.Close(); !errors.As(err, &ee) {
+		t.Fatalf("close %v", err)
+	}
+}
+
+// Kill ends even an idle, healthy session at once (no grace period: this
+// fake would otherwise outlive the end of its stdin).
+func TestSessionKill(t *testing.T) {
+	r := startFake(t, "t1", "FAKE_EOF=hang")
+	turnOK(t, r.s, "x")
+	r.s.Kill()
+	select {
+	case <-r.s.Done():
+	case <-time.After(time.Second):
+		t.Fatal("not killed at once")
+	}
+	if _, err := r.s.Turn(context.Background(), backend.TurnRequest{Prompt: "y"}); err == nil {
+		t.Fatal("turn accepted after kill")
+	}
+	var ee *backend.ExitError
+	if err := r.s.Close(); !errors.As(err, &ee) || ee.Code != -1 {
+		t.Fatalf("close %v", err)
 	}
 }
