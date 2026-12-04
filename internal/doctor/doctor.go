@@ -117,7 +117,7 @@ func checkConfig(in Inputs) Check {
 func checkPlugin(in Inputs) Check {
 	const hint = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc and restart the shell"
 	if in.PluginVersion == "" {
-		return Check{Name: "shell plugin", Status: Fail, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint}
+		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint + " (fine when running doctor from another shell or a script)"}
 	}
 	n, err := strconv.Atoi(in.PluginVersion)
 	if err != nil {

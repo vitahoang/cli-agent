@@ -259,12 +259,14 @@ test_doctor_in_the_shell() {
 }
 
 # Without the plugin loaded, doctor fails and exits 1.
-test_doctor_fails_without_plugin() {
+# Outside a plugin shell (bash, scripts, cron) a missing plugin is only a
+# warning: doctor must not fail there.
+test_doctor_warns_without_plugin() {
   t_start || return 1
-  cli doctor
+  cli doctor; local st=$?
   # `cli` runs the binary outside the plugin's shell, so no version is exported
-  contains "$REPLY" "FAIL  shell plugin" || return 1
-  contains "$REPLY" "Try: " || return 1
+  contains "$REPLY" "WARN  shell plugin" || return 1
+  lacks "$REPLY" "FAIL" || return 1
 }
 
 # With the daemon turned off, questions still work the cold way.

@@ -61,7 +61,7 @@ func TestPluginChecks(t *testing.T) {
 	cases := []struct {
 		val  string
 		want Status
-	}{{"1", Pass}, {"", Fail}, {"0", Fail}, {"x", Fail}, {"99", Fail}}
+	}{{"1", Pass}, {"", Warn}, {"0", Fail}, {"x", Fail}, {"99", Fail}}
 	for _, k := range cases {
 		in := base()
 		in.PluginVersion = k.val
@@ -69,7 +69,7 @@ func TestPluginChecks(t *testing.T) {
 		if c.Status != k.want {
 			t.Errorf("%q: %+v", k.val, c)
 		}
-		if k.want == Fail && c.Hint == "" {
+		if k.want != Pass && c.Hint == "" {
 			t.Errorf("%q: no hint", k.val)
 		}
 	}
@@ -106,7 +106,7 @@ func TestSocketCheck(t *testing.T) {
 
 func TestVerdictNamesFirstFailureAndExit(t *testing.T) {
 	in := base()
-	in.PluginVersion = ""
+	in.PluginVersion = "99"
 	in.ConfigErr = errors.New("bad")
 	r := Run(in)
 	if !r.Failed() {
@@ -134,7 +134,7 @@ func TestWarnDoesNotFail(t *testing.T) {
 
 func TestTextOutput(t *testing.T) {
 	in := base()
-	in.PluginVersion = ""
+	in.PluginVersion = "99"
 	var b strings.Builder
 	Run(in).WriteText(&b)
 	out := b.String()
@@ -147,7 +147,7 @@ func TestTextOutput(t *testing.T) {
 
 func TestJSONOutput(t *testing.T) {
 	in := base()
-	in.PluginVersion = ""
+	in.PluginVersion = "99"
 	var b strings.Builder
 	if err := Run(in).WriteJSON(&b); err != nil {
 		t.Fatal(err)

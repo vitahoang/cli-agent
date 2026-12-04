@@ -42,8 +42,18 @@ func TestDoctorPassesWithPluginAndNoDaemon(t *testing.T) {
 	}
 }
 
-func TestDoctorFailsWithoutPlugin(t *testing.T) {
+func TestDoctorWarnsWithoutPlugin(t *testing.T) {
 	env, out, _ := doctorEnv(t, "")
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	if !strings.Contains(out.String(), "WARN  shell plugin") {
+		t.Fatalf("%s", out)
+	}
+}
+
+func TestDoctorFailsOnPluginMismatch(t *testing.T) {
+	env, out, _ := doctorEnv(t, "99")
 	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 1 {
 		t.Fatalf("code %d\n%s", code, out)
 	}
