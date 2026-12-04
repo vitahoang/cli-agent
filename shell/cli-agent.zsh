@@ -32,6 +32,10 @@
 
 typeset -g _cli_agent_root=${${${(%):-%x}:-$0}:A:h:h}
 
+# The plugin/binary protocol number, read by `cli-agent doctor`. Keep it equal
+# to doctor.PluginProtocol (a Go test checks that). A plain export: no process.
+export CLI_AGENT_PLUGIN_VERSION=1
+
 # ---- state --------------------------------------------------------------------
 
 # Every variable is created only if missing, so re-sourcing keeps the state.

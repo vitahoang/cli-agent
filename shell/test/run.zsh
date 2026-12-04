@@ -187,6 +187,14 @@ test_off_runs_shell_command() {
   log_none '*' || return 1
 }
 
+# The plugin exports its protocol number for `cli-agent doctor`; children of
+# the shell (the binary) see it.
+test_plugin_exports_protocol_version() {
+  t_start || return 1
+  t_line 'echo PV=$(printenv CLI_AGENT_PLUGIN_VERSION)'
+  t_expect "PV=1" || return 1
+}
+
 test_empty_line_does_nothing() {
   t_start || return 1
   t_send $K_TOGGLE
