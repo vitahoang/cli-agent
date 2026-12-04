@@ -32,6 +32,7 @@ import (
 	"github.com/vitahoang/cli-agent/internal/backend"
 	"github.com/vitahoang/cli-agent/internal/config"
 	"github.com/vitahoang/cli-agent/internal/event"
+	"github.com/vitahoang/cli-agent/internal/herdr"
 	"github.com/vitahoang/cli-agent/internal/proc"
 	"github.com/vitahoang/cli-agent/internal/render"
 	"github.com/vitahoang/cli-agent/internal/session"
@@ -212,7 +213,16 @@ func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
 	return &askTarget{cfg: cfg, name: name, be: be, mode: mode, bin: bin, st: st, key: key}, 0
 }
 
+// runAsk runs one ask and tells herdr (when we run in one of its panes) that
+// the agent is working until it ends, whatever way it ends.
 func runAsk(env Env, args []string) int {
+	h := herdr.New(env.Getenv, env.LookPath)
+	h.Working()
+	defer h.Idle()
+	return runAskTurn(env, args)
+}
+
+func runAskTurn(env Env, args []string) int {
 	o, ok := parseAsk(env, args)
 	if !ok {
 		return exitUsage
