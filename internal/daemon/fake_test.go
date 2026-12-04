@@ -277,7 +277,7 @@ func newHarness(t *testing.T, turns string, opts ...hopt) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	o := Options{InterruptTimeout: 2 * time.Second, StopGrace: 2 * time.Second}
+	o := Options{InterruptTimeout: 2 * time.Second}
 	for _, f := range opts {
 		f(&o)
 	}

@@ -887,7 +887,7 @@ func (w *warmEnv) spawnPID() int {
 	return m.PID
 }
 
-// The old daemon stops its backends (up to StopGrace) after closing its
+// The old daemon stops its backends (a grace period of a few seconds) after closing its
 // socket and before releasing its lock: the restart waits for it and the
 // ask still runs warm.
 func TestAskVersionRestartWaitsForSlowStop(t *testing.T) {

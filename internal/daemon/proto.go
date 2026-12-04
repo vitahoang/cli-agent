@@ -30,7 +30,8 @@
 // reading for WriteTimeout, 60 s): the daemon then interrupts the turn and
 // closes the connection, and the client sees EOF.
 //
-// warm/ask: "session_id" must be a UUID and "model" must not start with "-"
+// warm/ask: "session_id" must be an id the backend accepts (Claude: a UUID),
+// "mode" one of its modes, and "model" must not start with "-"
 // (else bad_request). The mode is applied by ask only (warm never changes a
 // live process's mode).
 //
