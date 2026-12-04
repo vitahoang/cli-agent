@@ -3,7 +3,11 @@
 - **Agent mode** — a shell state toggled by a key (default `Ctrl+Space`). While on, pressing Enter sends the typed line to the active backend instead of running it as a shell command. Off by default in every new shell.
 - **Backend** — an AI coding CLI that `cli-agent` drives in headless mode (Claude Code, Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, or a user-defined *custom* backend). Each backend logs in with its own vendor CLI; `cli-agent` never stores API keys.
 - **Permission mode** — the backend's *own* approval/sandbox setting, under its *native* name (e.g. Claude's `manual`, `acceptEdits`, `plan`, `auto`). Not unified across backends. `Shift+Tab` cycles the modes the active backend actually supports.
-- **Conversation** — one backend session, scoped to a (folder, backend) pair. Follow-up messages resume it; `/new` forgets it.
+- **Conversation** — one backend session. By default it is the backend's *main session*; with `session.scope = "folder"` it is scoped to a (folder, backend) pair. Follow-up messages resume it; `/new` starts a new one; `/resume` goes back to a recent one.
+- **Main session** — the default conversation: one per backend, shared by every shell and folder, with the backend running in `$HOME`. Each message says which folder (and git repo/branch) the shell is in. See [ADR 5](adr/0005-main-session.md).
+- **Setup check** — `cli-agent doctor`: ordered PASS/FAIL checks of the install, daemon, logins and key conflicts, in tiers (offline, `--login`, `--full`).
+- **Key conflict** — one of cli-agent's keys (e.g. `Ctrl+Space`) that the terminal or OS takes before the shell sees it.
+- **Cold cache** — a turn where the provider built its prompt cache instead of reading it, which makes the reply slower and costlier.
 - **Shell integration** — the thin per-shell layer (zsh, bash, fish, PowerShell) that owns keybinds, the prompt marker and Enter handling, and calls the `cli-agent` core binary.
 - **Core** — the single Go binary `cli-agent`: config, backend adapters, conversations, terminal context, output rendering.
 - **Marker** — the indicator shown before the input while agent mode is on, e.g. `✦ claude [manual] ❯`.
