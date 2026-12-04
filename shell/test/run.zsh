@@ -893,6 +893,57 @@ test_no_semantic_marks_without_integration() {
   lacks "$RAW" $'\e]133;' "OSC 133 without a terminal integration" || return 1
 }
 
+# ---- key conflicts (spec 5.1) ---------------------------------------------------
+
+# The plugin exports its effective keys for `cli-agent doctor` and the daemon's scan.
+test_exports_effective_keys() {
+  t_start || return 1
+  t_line 'echo KEYS=$(printenv CLI_AGENT_KEYS)E'
+  t_expect 'KEYS=toggle=^@ mode=^[[Z backend=^[a newline=^[^ME' || return 1
+}
+
+test_exports_overridden_keys() {
+  t_start "CLI_AGENT_KEY_TOGGLE='^G' CLI_AGENT_KEY_MODE='^[m' CLI_AGENT_KEY_BACKEND='^[b'" || return 1
+  t_line 'echo KEYS=$(printenv CLI_AGENT_KEYS)E'
+  t_expect 'KEYS=toggle=^G mode=^[m backend=^[b newline=^[^ME' || return 1
+}
+
+# Prepares a cached signature (the daemon writes keymap.sig) before the plugin loads.
+typeset -g SIG_ARG='mkdir -p $XDG_STATE_HOME/cli-agent; print -r -- abc123def456 > $XDG_STATE_HOME/cli-agent/keymap.sig'
+typeset -g KEYNOTE='cli-agent doctor'
+
+test_key_conflict_notice_once_per_signature() {
+  t_start $SIG_ARG || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_expect "$KEYNOTE" || { REASON="no notice on first toggle-on: $REASON"; return 1 }
+  local warned=$DIR/state/cli-agent/keymap.warned
+  [[ $(<$warned) == abc123def456 ]] || { REASON="warned file: $(<$warned)"; return 1 }
+  # the same signature never warns again, on or off
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_SHOW; t_expect "SHOW PD<" || return 1
+  lacks "$BEFORE" "$KEYNOTE" "second toggle-on, same signature" || return 1
+  # a new signature warns once more
+  print -r -- 0123456789ab > $DIR/state/cli-agent/keymap.sig
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_expect "$KEYNOTE" || { REASON="no notice for a new signature: $REASON"; return 1 }
+  [[ $(<$warned) == 0123456789ab ]] || { REASON="warned file: $(<$warned)"; return 1 }
+}
+
+test_key_conflict_silent_when_none_or_missing() {
+  t_start 'mkdir -p $XDG_STATE_HOME/cli-agent; print -r -- none > $XDG_STATE_HOME/cli-agent/keymap.sig' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_SHOW; t_expect "SHOW PD<" || return 1
+  lacks "$BEFORE" "$KEYNOTE" "signature none" || return 1
+  # "none" is recorded, so a conflict that comes back warns again
+  [[ $(<$DIR/state/cli-agent/keymap.warned) == none ]] || { REASON="none not recorded"; return 1 }
+  zpty -d Z 2>/dev/null
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_SHOW; t_expect "SHOW PD<" || return 1
+  lacks "$BEFORE" "$KEYNOTE" "no cache at all" || return 1
+  [[ ! -e $DIR/state/cli-agent/keymap.warned ]] || { REASON="warned written without a cache"; return 1 }
+}
+
 # ---- runner ---------------------------------------------------------------------
 
 t_run_tests zsh "${1-}"

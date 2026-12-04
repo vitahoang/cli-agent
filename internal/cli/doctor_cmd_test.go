@@ -5,6 +5,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,10 @@ func doctorEnv(t *testing.T, plugin string) (Env, *bytes.Buffer, *bytes.Buffer) 
 		"CLI_AGENT_CONFIG":         filepath.Join(d, "config.toml"),
 		"CLI_AGENT_PLUGIN_VERSION": plugin,
 	}
-	return Env{Stdout: &out, Stderr: &errb, Getenv: func(k string) string { return vars[k] }}, &out, &errb
+	vars["XDG_STATE_HOME"] = filepath.Join(d, "state")
+	// no Ghostty on PATH unless a test provides one: never scan the real one
+	noPath := func(string) (string, error) { return "", errors.New("not found") }
+	return Env{Stdout: &out, Stderr: &errb, Getenv: func(k string) string { return vars[k] }, LookPath: noPath}, &out, &errb
 }
 
 func TestDoctorPassesWithPluginAndNoDaemon(t *testing.T) {
@@ -35,7 +39,7 @@ func TestDoctorPassesWithPluginAndNoDaemon(t *testing.T) {
 	if code := NewRoot("9.9").Run([]string{"doctor"}, env); code != 0 {
 		t.Fatalf("code %d\n%s%s", code, out, errb)
 	}
-	for _, w := range []string{"PASS  binary", "cli-agent 9.9", "PASS  shell plugin", "WARN  daemon", "not running", "PASS  socket", "skip  key conflicts"} {
+	for _, w := range []string{"PASS  binary", "cli-agent 9.9", "PASS  shell plugin", "WARN  daemon", "not running", "PASS  socket", "PASS  key conflicts", "nothing to check"} {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("missing %q in:\n%s", w, out)
 		}
@@ -102,5 +106,60 @@ func TestDoctorBadConfigAndUsage(t *testing.T) {
 	}
 	if code := NewRoot("dev").Run([]string{"doctor", "--bogus"}, env); code != 2 {
 		t.Fatalf("usage code %d", code)
+	}
+}
+
+// fakeGhostty is a script that prints a binding on ctrl+space.
+func fakeGhostty(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "ghostty")
+	body := "#!/bin/sh\necho 'keybind = ctrl+space=toggle_quick_terminal'\n"
+	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestDoctorReportsKeyConflictsAndCaches(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	gh := fakeGhostty(t)
+	env.LookPath = func(n string) (string, error) {
+		if n == "ghostty" {
+			return gh, nil
+		}
+		return "", errors.New("not found")
+	}
+	env.Getenv = withVars(env.Getenv, map[string]string{"CLI_AGENT_KEYS": "toggle=^@ mode=^[[Z backend=^[a newline=^[^M"})
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("a conflict is a warning, not a failure: %d\n%s", code, out)
+	}
+	for _, w := range []string{"WARN  key conflicts", "toggle ctrl+space is taken by Ghostty: toggle_quick_terminal",
+		"set CLI_AGENT_KEY_TOGGLE (etc.) to another key, or unbind it in Ghostty/macOS"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("missing %q in:\n%s", w, out)
+		}
+	}
+	cache := filepath.Join(env.Getenv("XDG_STATE_HOME"), "cli-agent", "keymap.json")
+	st, err := os.Stat(cache)
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("cache: %v %v", st, err)
+	}
+	// a second run reads the fresh cache: Ghostty is not asked again
+	if err := os.Remove(gh); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	NewRoot("dev").Run([]string{"doctor"}, env)
+	if !strings.Contains(out.String(), "toggle ctrl+space is taken by Ghostty") {
+		t.Errorf("cache not used:\n%s", out)
+	}
+}
+
+func withVars(get func(string) string, extra map[string]string) func(string) string {
+	return func(k string) string {
+		if v, ok := extra[k]; ok {
+			return v
+		}
+		return get(k)
 	}
 }

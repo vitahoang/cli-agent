@@ -15,6 +15,8 @@
 #   CLI_AGENT_KEY_TOGGLE   default '^@'   (Ctrl+Space)
 #   CLI_AGENT_KEY_MODE     default '^[[Z' (Shift+Tab)
 #   CLI_AGENT_KEY_BACKEND  default '^[a'  (Alt+A)
+# Exported for `cli-agent doctor` and the key-conflict scan: CLI_AGENT_KEYS,
+# the effective bindings ("toggle=... mode=... backend=... newline=...").
 # Read at use:
 #   CLI_AGENT_COLOR        marker colour, default 208
 #   CLI_AGENT_BIN          path of the cli-agent binary
@@ -71,6 +73,10 @@ export CLI_AGENT_PLUGIN_VERSION=1
   fi
   (( ${+_cli_agent_hl} )) || typeset -g _cli_agent_hl=""
 }
+
+# The effective keys, for `cli-agent doctor` and the daemon's key scan. Built
+# from the variables above: no process.
+export CLI_AGENT_KEYS="toggle=${CLI_AGENT_KEY_TOGGLE:-^@} mode=$_cli_agent_key_mode backend=$_cli_agent_key_backend newline=^[^M"
 
 # ---- helpers (no zle needed) ----------------------------------------------------
 
@@ -373,6 +379,27 @@ cli-agent-toggle() {
   else _cli_agent_turn_on || return 0
   fi
   _cli_agent_marker
+  (( _cli_agent_on )) && _cli_agent_keys_notice
+  return 0
+}
+
+# Key conflicts (the daemon's daily scan writes keymap.sig, a signature of the
+# conflict set; "none" when there are none). On toggle-on, if it differs from
+# the last one we mentioned (keymap.warned), say so once and remember it. Only
+# zsh builtins: no process, and no scan here.
+_cli_agent_keys_notice() {
+  emulate -L zsh
+  local dir sig warned
+  if [[ $XDG_STATE_HOME == /* ]]; then dir=$XDG_STATE_HOME; else dir=$HOME/.local/state; fi
+  dir=$dir/cli-agent
+  [[ -r $dir/keymap.sig ]] || return 0
+  read -r sig < $dir/keymap.sig 2>/dev/null
+  [[ -n $sig ]] || return 0
+  [[ -r $dir/keymap.warned ]] && read -r warned < $dir/keymap.warned 2>/dev/null
+  [[ $sig == $warned ]] && return 0
+  print -r -- $sig > $dir/keymap.warned 2>/dev/null
+  [[ $sig == none ]] && return 0
+  zle -M "cli-agent: a key is taken by your terminal or the system. Run: cli-agent doctor"
 }
 
 cli-agent-cycle-mode() {
