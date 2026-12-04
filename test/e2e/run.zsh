@@ -213,7 +213,7 @@ test_ctrl_c_interrupts_and_process_survives() {
   t_send $K_TOGGLE; t_expect "$MARK" || return 1
   warm_ready || return 1
   t_line "slow please"
-  wait_until 3 "the turn to reach claude" grep -q 'slow please' $DIR/stdin.log || return 1
+  wait_until 3 "the turn to reach claude" grep -qs 'slow please' $DIR/stdin.log || return 1
   zselect -t 20
   t_send $K_CTRLC
   t_expect "interrupted" || return 1
