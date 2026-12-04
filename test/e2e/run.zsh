@@ -269,6 +269,43 @@ test_doctor_warns_without_plugin() {
   lacks "$REPLY" "FAIL" || return 1
 }
 
+# doctor --login asks the (fake) claude whether it is logged in; the email in
+# its answer never reaches the report.
+test_doctor_login_pass() {
+  t_start || return 1
+  cli doctor --login; local st=$?
+  is $st 0 "exit status" || return 1
+  contains "$REPLY" "PASS  login: claude" || return 1
+  contains "$REPLY" "logged in (claude.ai)" || return 1
+  lacks "$REPLY" "example.com" || return 1
+  spawns; is "$REPLY" 0 "claude sessions started" || return 1
+}
+
+test_doctor_login_fail_names_the_login_command() {
+  t_start FAKE_AUTH=loggedout || return 1
+  cli doctor --login; local st=$?
+  is $st 1 "exit status" || return 1
+  contains "$REPLY" "FAIL  login: claude" || return 1
+  contains "$REPLY" "-> claude auth login" || return 1
+}
+
+# doctor --full: one real turn through the daemon. The reply is the fake's
+# echo of the prompt, which contains "pong". The user's conversation for this
+# folder is not touched and no warm process is left behind.
+test_doctor_full_passes_and_leaves_no_conversation() {
+  t_start FAKE_STARTUP=0s || return 1
+  cli doctor --full; local st=$?
+  is $st 0 "exit status" || return 1
+  contains "$REPLY" "uses a little quota" || return 1
+  contains "$REPLY" "PASS  login: claude" || return 1
+  contains "$REPLY" "PASS  real turn" || return 1
+  spawns; is "$REPLY" 1 "claude sessions started" || return 1
+  cli session; [[ -z $REPLY ]] || { REASON="doctor --full stored a conversation: $REPLY"; return 1 }
+  cli daemon status
+  lacks "$REPLY" "claude" "a warm session was left behind" || return 1
+  [[ -z $(print -r -- $DIR/state/cli-agent/sessions/*(N)) ]] || { REASON="sessions dir not empty"; return 1 }
+}
+
 # With the daemon turned off, questions still work the cold way.
 test_cold_path_without_daemon() {
   t_start CLI_AGENT_NO_DAEMON=1 CLI_AGENT_NO_WARM=1 FAKE_STARTUP=0s || return 1

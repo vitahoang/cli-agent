@@ -19,6 +19,8 @@
 //	FAKE_STDIN_LOG  append every stdin line (warm)
 //	FAKE_STARTUP    a Go duration slept before reading stdin (MCP connect)
 //	FAKE_READY_LOG  append the pid once start-up is over
+//	FAKE_AUTH       what `claude auth status` reports: loggedin (default) or
+//	                loggedout (JSON like the real one, exit status 1)
 package main
 
 import (
@@ -63,6 +65,9 @@ func emit(v any) {
 type obj = map[string]any
 
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "auth" && os.Args[2] == "status" {
+		authStatus() // not a session: no spawn log
+	}
 	b, _ := json.Marshal(obj{"argv": os.Args, "pid": os.Getpid()})
 	appendTo(os.Getenv("FAKE_SPAWN_LOG"), string(b)+"\n")
 
@@ -187,4 +192,16 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 	emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": text}}, "session_id": sid})
 	emit(obj{"type": "assistant", "message": obj{"role": "assistant", "content": []obj{{"type": "text", "text": text}}}, "session_id": sid})
 	emit(obj{"type": "result", "subtype": "success", "is_error": false, "session_id": sid, "result": text})
+}
+
+// authStatus answers `claude auth status` like the real one: JSON on stdout,
+// status 1 when logged out. The email is there on purpose: cli-agent must not
+// show it.
+func authStatus() {
+	if os.Getenv("FAKE_AUTH") == "loggedout" {
+		emit(obj{"loggedIn": false, "authMethod": "none"})
+		os.Exit(1)
+	}
+	emit(obj{"loggedIn": true, "authMethod": "claude.ai", "email": "someone@example.com"})
+	os.Exit(0)
 }
