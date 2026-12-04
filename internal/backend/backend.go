@@ -169,6 +169,31 @@ type Runner interface {
 	Run(ctx context.Context, req Request) (<-chan event.Event, error)
 }
 
+// LoginState is what a login check found out.
+type LoginState int
+
+const (
+	// LoginUnknown: the check could not tell (command failed, odd output).
+	LoginUnknown LoginState = iota
+	LoggedIn
+	LoggedOut
+)
+
+// LoginStatus is the outcome of CheckLogin. Detail is one short line and
+// never identifies the user: no tokens, emails or organisation names.
+type LoginStatus struct {
+	State  LoginState
+	Detail string
+}
+
+// LoginChecker is implemented by backends that can tell, without spending
+// quota, whether the user is logged in. Callers type-assert a Backend.
+// env is the environment to run the check with ("K=V"; nil means the
+// process's own). A non-nil error means the check itself could not run.
+type LoginChecker interface {
+	CheckLogin(ctx context.Context, env []string) (LoginStatus, error)
+}
+
 var (
 	mu       sync.Mutex
 	registry = map[string]Backend{}

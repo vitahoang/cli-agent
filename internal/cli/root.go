@@ -32,6 +32,9 @@ type Env struct {
 	// Signals delivers interrupt requests (Ctrl+C) to ask. Nil means
 	// SIGINT/SIGTERM from the operating system.
 	Signals <-chan os.Signal
+	// SessionDir overrides the session store directory. Empty means the
+	// default one. `doctor --full` points it at a throw-away folder.
+	SessionDir string
 	// ForceTTY makes ask treat Stdout as a terminal (colour and the live
 	// status line, still subject to NO_COLOR). For tests.
 	ForceTTY bool
@@ -60,7 +63,7 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "ask", Summary: "send a message to the AI backend (ask [--backend B] [--mode M] -- MSG)", Run: runAsk})
 	r.Register(Command{Name: "warm", Summary: "pre-start a warm backend process for this folder (warm [--backend B] [--mode M])", Run: runWarm})
 	r.Register(Command{Name: "daemon", Summary: "the warm-session daemon (daemon [status|stop])", Run: runDaemon})
-	r.Register(Command{Name: "doctor", Summary: "check the setup: binary, config, shell plugin, daemon, socket (doctor [--json])", Run: r.runDoctor})
+	r.Register(Command{Name: "doctor", Summary: "check the setup: binary, config, shell plugin, daemon, socket; --login adds logins, --full one real turn (doctor [--login] [--full] [--json])", Run: r.runDoctor})
 	r.Register(Command{Name: "backends", Summary: "list backends and whether they are installed", Run: runBackends})
 	r.Register(Command{Name: "modes", Summary: "list a backend's modes (modes B)", Run: runModes})
 	return r

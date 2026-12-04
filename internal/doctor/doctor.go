@@ -5,11 +5,16 @@
 package doctor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
+	"time"
+
+	"github.com/vitahoang/cli-agent/internal/backend"
 )
 
 // PluginProtocol is the protocol number the shell plugin must export as
@@ -62,6 +67,30 @@ type Inputs struct {
 	// ErrNotRunning means none answers.
 	Probe  func() (Daemon, error)
 	Socket Socket
+
+	// Login adds one check per entry of Backends (doctor --login).
+	Login    bool
+	Backends []LoginProbe
+	// Full, when set, runs one real turn (doctor --full) and reports it.
+	Full func() FullResult
+}
+
+// LoginProbe is one backend's part of the login tier.
+type LoginProbe struct {
+	Name        string
+	Installed   bool // its binary was found on PATH
+	InstallHint string
+	LoginHint   string
+	// Check is the backend's LoginChecker; nil when it has none.
+	Check func(context.Context) (backend.LoginStatus, error)
+}
+
+// FullResult is what the real turn produced. Reply is the visible answer.
+type FullResult struct {
+	Backend string
+	Elapsed time.Duration
+	Reply   string
+	Err     error // the turn could not be run or ended in failure
 }
 
 // Report is the ordered checks and the verdict.
@@ -90,6 +119,14 @@ func Run(in Inputs) Report {
 		checkSocket(in),
 		{Name: "key conflicts", Status: Skip, Detail: "coming soon"},
 	}}
+	if in.Login {
+		for _, p := range in.Backends {
+			r.Checks = append(r.Checks, checkLogin(p))
+		}
+	}
+	if in.Full != nil {
+		r.Checks = append(r.Checks, checkFull(in.Full()))
+	}
 	r.Verdict = verdict(r.Checks)
 	return r
 }
@@ -155,6 +192,47 @@ func checkSocket(in Inputs) Check {
 			Detail: fmt.Sprintf("fallback %s (preferred %s is %d bytes, over the OS limit)", s.Path, s.Preferred, len(s.Preferred))}
 	}
 	return Check{Name: "socket", Status: Pass, Detail: "preferred " + s.Path}
+}
+
+func checkLogin(p LoginProbe) Check {
+	name := "login: " + p.Name
+	if !p.Installed {
+		return Check{Name: name, Status: Skip, Detail: "not installed (" + p.InstallHint + ")"}
+	}
+	if p.Check == nil {
+		return Check{Name: name, Status: Skip, Detail: "no login check for this backend"}
+	}
+	// the backend bounds its own time; this is only a backstop
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := p.Check(ctx)
+	hint := "run `" + p.LoginHint + "` if questions fail with a login error"
+	switch {
+	case err != nil:
+		return Check{Name: name, Status: Warn, Detail: "could not check: " + err.Error(), Hint: hint}
+	case st.State == backend.LoggedIn:
+		return Check{Name: name, Status: Pass, Detail: st.Detail}
+	case st.State == backend.LoggedOut:
+		return Check{Name: name, Status: Fail, Detail: st.Detail, Hint: p.LoginHint}
+	}
+	return Check{Name: name, Status: Warn, Detail: "unknown: " + st.Detail, Hint: hint}
+}
+
+// pong is what the real turn must answer.
+const pong = "pong"
+
+func checkFull(f FullResult) Check {
+	const name = "real turn"
+	secs := fmt.Sprintf("%.1fs", f.Elapsed.Seconds())
+	switch {
+	case f.Err != nil:
+		return Check{Name: name, Status: Fail, Detail: f.Backend + ": " + f.Err.Error() + " (after " + secs + ")",
+			Hint: "run `cli-agent ask -- hello` to see the error in full"}
+	case !strings.Contains(strings.ToLower(f.Reply), pong):
+		return Check{Name: name, Status: Fail, Detail: f.Backend + " answered without \"" + pong + "\" (after " + secs + ")",
+			Hint: "run `cli-agent ask -- Reply with exactly the word: pong` and look at the reply"}
+	}
+	return Check{Name: name, Status: Pass, Detail: f.Backend + " answered in " + secs}
 }
 
 func verdict(cs []Check) string {

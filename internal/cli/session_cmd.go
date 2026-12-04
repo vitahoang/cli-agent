@@ -62,7 +62,11 @@ func sessionFor(env Env, backendName string) (st *session.Store, key, folder str
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return nil, "", "", 1
 	}
-	st = session.New(session.DefaultDir(env.Getenv, runtime.GOOS, homeDir(env)))
+	dir := env.SessionDir
+	if dir == "" {
+		dir = session.DefaultDir(env.Getenv, runtime.GOOS, homeDir(env))
+	}
+	st = session.New(dir)
 	return st, session.Key(folder, backendName), folder, 0
 }
 
