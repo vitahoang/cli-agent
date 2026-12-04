@@ -223,6 +223,50 @@ test_ctrl_c_interrupts_and_process_survives() {
   spawns; is "$REPLY" 1 "claude processes started" || return 1
 }
 
+# A runtime dir so long that its socket path is over the OS limit (~104
+# bytes) used to break the daemon silently ("connect: invalid argument"):
+# every question went the cold way. Now the socket falls back to
+# /tmp/cli-agent-<uid>/ and replies stay warm. (The fallback path is the same
+# for every user-owned daemon, so this test stops its daemon at the end.)
+test_long_runtime_dir_still_gets_warm_replies() {
+  local long=$TMP/t$(( NSTART + 1 ))/run/$(printf 'x%.0s' {1..100})
+  mkdir -p $long
+  t_start XDG_RUNTIME_DIR=$long || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  (( ELAPSED < 1.0 )) || { REASON="reply took ${ELAPSED}s: fell back to the cold path"; return 1 }
+  ask again "ECHO 2: again" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+  [[ -S /tmp/cli-agent-$UID/daemon.sock ]] || { REASON="no daemon socket at the fallback path"; return 1 }
+  cli doctor
+  contains "$REPLY" "fallback /tmp/cli-agent-$UID/daemon.sock" "doctor socket line" || return 1
+  contains "$REPLY" "PASS  daemon" "doctor daemon line" || return 1
+}
+
+# `cli-agent doctor` in the shell with the plugin: PASS lines, and a daemon
+# that is not running is only a warning (doctor never starts it).
+test_doctor_in_the_shell() {
+  t_start CLI_AGENT_NO_WARM=1 || return 1
+  t_line "cli-agent doctor; echo EXIT=\$?"
+  t_expect "EXIT=0" || return 1
+  contains "$BEFORE" "PASS  binary" || return 1
+  contains "$BEFORE" "PASS  shell plugin" || return 1
+  contains "$BEFORE" "WARN  daemon" || return 1
+  contains "$BEFORE" "PASS  socket" || return 1
+  contains "$BEFORE" "skip  key conflicts" || return 1
+  [[ ! -S $DIR/run/cli-agent/daemon.sock ]] || { REASON="doctor started a daemon"; return 1 }
+}
+
+# Without the plugin loaded, doctor fails and exits 1.
+test_doctor_fails_without_plugin() {
+  t_start || return 1
+  cli doctor
+  # `cli` runs the binary outside the plugin's shell, so no version is exported
+  contains "$REPLY" "FAIL  shell plugin" || return 1
+  contains "$REPLY" "Try: " || return 1
+}
+
 # With the daemon turned off, questions still work the cold way.
 test_cold_path_without_daemon() {
   t_start CLI_AGENT_NO_DAEMON=1 CLI_AGENT_NO_WARM=1 FAKE_STARTUP=0s || return 1

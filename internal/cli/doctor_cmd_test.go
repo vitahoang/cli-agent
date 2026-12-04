@@ -1,0 +1,96 @@
+//go:build !windows
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vitahoang/cli-agent/internal/doctor"
+)
+
+func doctorEnv(t *testing.T, plugin string) (Env, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	d, err := os.MkdirTemp("", "cad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	var out, errb bytes.Buffer
+	vars := map[string]string{
+		"XDG_RUNTIME_DIR":          d,
+		"HOME":                     d,
+		"CLI_AGENT_CONFIG":         filepath.Join(d, "config.toml"),
+		"CLI_AGENT_PLUGIN_VERSION": plugin,
+	}
+	return Env{Stdout: &out, Stderr: &errb, Getenv: func(k string) string { return vars[k] }}, &out, &errb
+}
+
+func TestDoctorPassesWithPluginAndNoDaemon(t *testing.T) {
+	env, out, errb := doctorEnv(t, "1")
+	if code := NewRoot("9.9").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("code %d\n%s%s", code, out, errb)
+	}
+	for _, w := range []string{"PASS  binary", "cli-agent 9.9", "PASS  shell plugin", "WARN  daemon", "not running", "PASS  socket", "skip  key conflicts"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("missing %q in:\n%s", w, out)
+		}
+	}
+}
+
+func TestDoctorFailsWithoutPlugin(t *testing.T) {
+	env, out, _ := doctorEnv(t, "")
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 1 {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	if !strings.Contains(out.String(), "FAIL  shell plugin") {
+		t.Fatalf("%s", out)
+	}
+}
+
+func TestDoctorJSON(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	if code := NewRoot("dev").Run([]string{"doctor", "--json"}, env); code != 0 {
+		t.Fatalf("code %d", code)
+	}
+	var got struct {
+		OK     bool           `json:"ok"`
+		Checks []doctor.Check `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || !got.OK || len(got.Checks) != 6 {
+		t.Fatalf("%v %s", err, out)
+	}
+}
+
+func TestDoctorLongRuntimeDirReportsFallback(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	long := "/" + strings.Repeat("a", 120)
+	g := env.Getenv
+	env.Getenv = func(k string) string {
+		if k == "XDG_RUNTIME_DIR" {
+			return long
+		}
+		return g(k)
+	}
+	NewRoot("dev").Run([]string{"doctor"}, env)
+	if !strings.Contains(out.String(), "fallback /tmp/cli-agent-") {
+		t.Fatalf("%s", out)
+	}
+}
+
+func TestDoctorBadConfigAndUsage(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	if err := os.WriteFile(env.Getenv("CLI_AGENT_CONFIG"), []byte("default_backend = ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 1 || !strings.Contains(out.String(), "FAIL  config") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	if code := NewRoot("dev").Run([]string{"doctor", "--bogus"}, env); code != 2 {
+		t.Fatalf("usage code %d", code)
+	}
+}

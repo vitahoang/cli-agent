@@ -1,0 +1,195 @@
+// Package doctor checks that the pieces of a cli-agent setup fit together:
+// the binary, the config, the shell plugin, the daemon and its socket. Every
+// check is a pure function of Inputs, so tests inject fakes; the command
+// gathers the real values. The offline tier never starts anything.
+package doctor
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+)
+
+// PluginProtocol is the protocol number the shell plugin must export as
+// CLI_AGENT_PLUGIN_VERSION. Bump it (here and in shell/cli-agent.zsh) when
+// the plugin and binary stop understanding each other.
+const PluginProtocol = 1
+
+// Status is the outcome of one check.
+type Status string
+
+const (
+	Pass Status = "PASS"
+	Fail Status = "FAIL"
+	Warn Status = "WARN"
+	Skip Status = "skip"
+)
+
+// Check is one line of the report.
+type Check struct {
+	Name   string `json:"name"`
+	Status Status `json:"status"`
+	Detail string `json:"detail"`
+	Hint   string `json:"hint,omitempty"` // what to try; set on FAIL and WARN
+}
+
+// ErrNotRunning is what Inputs.Probe returns when no daemon answers.
+var ErrNotRunning = errors.New("no daemon answers")
+
+// Daemon is what a running daemon reported.
+type Daemon struct {
+	Version   int // protocol version
+	Processes int
+}
+
+// Socket says which socket path is in use and why.
+type Socket struct {
+	Path, Preferred string
+	FellBack        bool
+}
+
+// Inputs is everything the checks look at.
+type Inputs struct {
+	Version       string // the binary's version
+	Exe           string // path of the running binary
+	ConfigPath    string
+	ConfigErr     error  // nil when the config parses
+	PluginVersion string // $CLI_AGENT_PLUGIN_VERSION, "" when unset
+	DaemonVersion int    // the protocol version this binary speaks
+	// Probe asks a running daemon about itself. It must never start one;
+	// ErrNotRunning means none answers.
+	Probe  func() (Daemon, error)
+	Socket Socket
+}
+
+// Report is the ordered checks and the verdict.
+type Report struct {
+	Checks  []Check
+	Verdict string
+}
+
+// Failed reports whether any check is FAIL (the exit status is then 1).
+func (r Report) Failed() bool {
+	for _, c := range r.Checks {
+		if c.Status == Fail {
+			return true
+		}
+	}
+	return false
+}
+
+// Run executes the offline checks in order.
+func Run(in Inputs) Report {
+	r := Report{Checks: []Check{
+		checkBinary(in),
+		checkConfig(in),
+		checkPlugin(in),
+		checkDaemon(in),
+		checkSocket(in),
+		{Name: "key conflicts", Status: Skip, Detail: "coming soon"},
+	}}
+	r.Verdict = verdict(r.Checks)
+	return r
+}
+
+func checkBinary(in Inputs) Check {
+	d := "cli-agent " + in.Version
+	if in.Exe != "" {
+		d += " at " + in.Exe
+	}
+	return Check{Name: "binary", Status: Pass, Detail: d}
+}
+
+func checkConfig(in Inputs) Check {
+	if in.ConfigErr != nil {
+		return Check{Name: "config", Status: Fail, Detail: in.ConfigErr.Error(),
+			Hint: "fix the file with `cli-agent config edit` (or delete it to use the defaults)"}
+	}
+	d := "defaults (no file)"
+	if in.ConfigPath != "" {
+		d = "parses: " + in.ConfigPath
+	}
+	return Check{Name: "config", Status: Pass, Detail: d}
+}
+
+func checkPlugin(in Inputs) Check {
+	const hint = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc and restart the shell"
+	if in.PluginVersion == "" {
+		return Check{Name: "shell plugin", Status: Fail, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint}
+	}
+	n, err := strconv.Atoi(in.PluginVersion)
+	if err != nil {
+		return Check{Name: "shell plugin", Status: Fail, Detail: "CLI_AGENT_PLUGIN_VERSION=" + strconv.Quote(in.PluginVersion) + " is not a number", Hint: hint}
+	}
+	if n != PluginProtocol {
+		return Check{Name: "shell plugin", Status: Fail,
+			Detail: fmt.Sprintf("plugin protocol %d, this binary expects %d", n, PluginProtocol),
+			Hint:   "update the plugin and the binary together, then restart the shell (`exec zsh`)"}
+	}
+	return Check{Name: "shell plugin", Status: Pass, Detail: fmt.Sprintf("loaded, protocol %d", n)}
+}
+
+func checkDaemon(in Inputs) Check {
+	d, err := in.Probe()
+	switch {
+	case errors.Is(err, ErrNotRunning):
+		return Check{Name: "daemon", Status: Warn, Detail: "not running",
+			Hint: "it starts with the first question or agent-mode toggle; nothing to do unless replies stay slow"}
+	case err != nil:
+		return Check{Name: "daemon", Status: Fail, Detail: err.Error(),
+			Hint: "run `cli-agent daemon stop`, then try again"}
+	case d.Version != in.DaemonVersion:
+		return Check{Name: "daemon", Status: Fail,
+			Detail: fmt.Sprintf("speaks protocol %d, this binary speaks %d", d.Version, in.DaemonVersion),
+			Hint:   "run `cli-agent daemon stop`; the next question starts a matching one"}
+	}
+	return Check{Name: "daemon", Status: Pass, Detail: fmt.Sprintf("running, protocol %d, %d warm session(s)", d.Version, d.Processes)}
+}
+
+func checkSocket(in Inputs) Check {
+	s := in.Socket
+	if s.FellBack {
+		return Check{Name: "socket", Status: Pass,
+			Detail: fmt.Sprintf("fallback %s (preferred %s is %d bytes, over the OS limit)", s.Path, s.Preferred, len(s.Preferred))}
+	}
+	return Check{Name: "socket", Status: Pass, Detail: "preferred " + s.Path}
+}
+
+func verdict(cs []Check) string {
+	for _, c := range cs {
+		if c.Status == Fail {
+			return "FAIL: " + c.Name + ": " + c.Detail + ". Try: " + c.Hint
+		}
+	}
+	for _, c := range cs {
+		if c.Status == Warn {
+			return "OK with a warning: " + c.Name + ": " + c.Detail + ". " + c.Hint
+		}
+	}
+	return "OK"
+}
+
+// WriteText prints one line per check (a hint on the line below when the
+// check did not pass), then the verdict.
+func (r Report) WriteText(w io.Writer) {
+	for _, c := range r.Checks {
+		fmt.Fprintf(w, "%-4s  %-14s %s\n", c.Status, c.Name, c.Detail)
+		if c.Hint != "" {
+			fmt.Fprintf(w, "      -> %s\n", c.Hint)
+		}
+	}
+	fmt.Fprintf(w, "\n%s\n", r.Verdict)
+}
+
+// WriteJSON prints {"ok","verdict","checks"}.
+func (r Report) WriteJSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(struct {
+		OK      bool    `json:"ok"`
+		Verdict string  `json:"verdict"`
+		Checks  []Check `json:"checks"`
+	}{!r.Failed(), r.Verdict, r.Checks})
+}

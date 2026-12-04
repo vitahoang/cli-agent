@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +32,59 @@ func TestSocketPath(t *testing.T) {
 		if got := SocketPath(env(c.env), c.goos); got != c.want {
 			t.Errorf("%s: got %s want %s", c.name, got, c.want)
 		}
+	}
+}
+
+func TestSocketPathFallsBackWhenTooLong(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	// "/cli-agent/daemon.sock" is 22 bytes: a 78-byte runtime dir gives exactly 100.
+	ok := "/" + strings.Repeat("a", 77)
+	long := ok + "b"
+	if got := SocketPath(env(map[string]string{"XDG_RUNTIME_DIR": ok}), "linux"); len(got) != 100 || !strings.HasPrefix(got, ok) {
+		t.Fatalf("100 bytes must stay preferred, got %d bytes: %s", len(got), got)
+	}
+	want := "/tmp/cli-agent-" + strconv.Itoa(os.Getuid()) + "/daemon.sock"
+	if got := SocketPath(env(map[string]string{"XDG_RUNTIME_DIR": long}), "linux"); got != want {
+		t.Fatalf("got %s want %s", got, want)
+	}
+	// the state-dir path is subject to the same rule
+	home := "/" + strings.Repeat("h", 100)
+	if got := SocketPath(env(map[string]string{"HOME": home}), "linux"); got != want {
+		t.Fatalf("state fallback: got %s want %s", got, want)
+	}
+}
+
+func TestResolveSocketReportsWhy(t *testing.T) {
+	long := "/" + strings.Repeat("a", 90)
+	r := ResolveSocket(func(k string) string {
+		if k == "XDG_RUNTIME_DIR" {
+			return long
+		}
+		return ""
+	}, "linux", 1234)
+	if !r.FellBack || r.Path != "/tmp/cli-agent-1234/daemon.sock" || r.Preferred != long+"/cli-agent/daemon.sock" {
+		t.Fatalf("%+v", r)
+	}
+	r = ResolveSocket(func(k string) string { return map[string]string{"XDG_RUNTIME_DIR": "/run/u"}[k] }, "linux", 1234)
+	if r.FellBack || r.Path != "/run/u/cli-agent/daemon.sock" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// The fallback directory follows the same rules as any socket directory: a
+// foreign-owned one is refused, a loose one is tightened to 0700.
+func TestListenOnFallbackPathRules(t *testing.T) {
+	dir := filepath.Join(shortDir(t), "cli-agent-x")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Listen(filepath.Join(dir, "daemon.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	if fi, _ := os.Stat(dir); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", fi.Mode())
 	}
 }
 
