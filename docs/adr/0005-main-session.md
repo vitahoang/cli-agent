@@ -13,5 +13,5 @@
 - One warm process per backend, and context carries over between tabs and folders.
 - `/new` resets the conversation for every shell.
 - Claude Code's file access is rooted at `$HOME`. Paths outside it follow the backend's own permission rules.
-- A message from a shell with a different environment restarts the shared process with that environment (the user chose "restart on change" over keeping the first shell's environment), so tabs with different `AWS_PROFILE` or virtualenvs pay one cold start when they alternate.
+- The user decided: "log every env to that master env file and the session should know which env to use", and "knows which tab the command came from to load the right env". Every tab's environment is recorded, and the shared process runs each turn's commands with the sending tab's environment, through a Bash PreToolUse hook for Claude Code and its own environment API for a backend that has one. There are no restarts. The recorded env files hold secrets, so they are private (0600) and deleted when their shell is gone.
 - Two tabs can no longer work in parallel on the same backend. Their turns run one after another.

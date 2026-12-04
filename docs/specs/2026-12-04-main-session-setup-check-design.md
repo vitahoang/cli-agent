@@ -241,7 +241,19 @@ All **[builder]** unless marked otherwise.
    - **Effect:** `/resume N` sets the stored id for the current key for every shell, the same as `/new`. It also clears a pending id. A turn still running in another shell finishes first, because queued turns run in order.
    - **Index entries:** written when a turn has reported its session id (successful or not), so pre-warmed ids that were never used aren't listed. M1 conversations aren't backfilled.
 
-6a. **Environment [user].** The shared session keeps ADR 4's environment fingerprint. A message from a shell whose environment differs, once the queue reaches it, restarts the warm process with that shell's environment and resumes the same conversation: "restart on change". That message pays one cold start, and a command never runs with another tab's environment (`AWS_PROFILE`, `VIRTUAL_ENV`, …). The `busy` answer goes away: such a turn waits in the queue like any other.
+6a. **Environment: one process, each tab's own environment [user].** The user wants every tab's environment recorded, with the session knowing which tab a message came from and loading that tab's environment. There is no restart on an environment change.
+    - **Recording [user].** Each `ask` records its tab's environment in the cli-agent env folder, `$XDG_STATE_HOME/cli-agent/env/`.
+      - One file per tab, named by a tab id (shell pid plus tty) that the plugin passes along.
+      - The files hold `export` lines; ADR 4's volatile variables (`PWD`, `SHLVL`, `TERM`, `CLI_AGENT_*`, …) are left out.
+      - [builder] The folder is mode 0700 and the files 0600. They hold whatever the shell exported, secrets included. They are never logged or shown, and a tab's file is deleted once its shell process is gone (checked at each write).
+    - **Loading the right one [user].** Before writing a turn, the daemon copies the sending tab's file to `env/current.sh`, atomically. Turns of a conversation run one at a time, so `current.sh` always belongs to the running turn.
+    - **Claude Code [builder, tested on the real CLI 2026-12-04]:**
+      - The warm process gets a PreToolUse hook for Bash through its own `--settings`, never the user's settings. The hook is `cli-agent hook bash-env`, which prefixes each command with `. <env>/current.sh >/dev/null 2>&1;`.
+      - Tested: the file is read on every command, so a change between turns is seen. `manual` mode still refuses the command, because the hook approves nothing.
+      - `CLAUDE_ENV_FILE` does *not* work for this: Claude Code reads it only once, at start-up.
+    - **Backends with a session environment API** set it before each turn instead (e.g. the private backend, §11).
+    - **No restarts [builder].** The environment is no longer part of the warm process's fingerprint in main scope. The process itself (and so its MCP servers and its own proxy/API settings) keeps the environment it started with until `/new` or its idle timeout. Only commands follow the tab. The `busy` answer goes away: a turn just waits its turn.
+    - **Working folder [builder].** Commands don't `cd` to the tab's folder: that would undo Claude's own `cd` between commands. The location line gives the folder instead.
 
 **Daemon upgrade (replaces §7 steps 1–3)**
 
