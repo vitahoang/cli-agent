@@ -24,6 +24,14 @@ type Config struct {
 	Context             Context           `toml:"context"`
 	Daemon              Daemon            `toml:"daemon"`
 	Backends            Backends          `toml:"backends"`
+	Render              Render            `toml:"render"`
+}
+
+// Render configures output rendering.
+type Render struct {
+	// ColdCacheNote is the prompt-cache write size, in tokens, above which a
+	// TTY reply is followed by a "cold cache" note. 0 turns the note off.
+	ColdCacheNote int `toml:"cold_cache_note"`
 }
 
 // Daemon configures the warm-session daemon.
@@ -57,6 +65,7 @@ func Defaults() Config {
 		Context:        Context{Enabled: true, MaxLines: 50, MaxBytes: 8192},
 		Daemon:         Daemon{IdleMinutes: 10},
 		Backends:       Backends{Claude: Claude{MCP: true}},
+		Render:         Render{ColdCacheNote: 2000},
 	}
 }
 
@@ -173,6 +182,9 @@ func (c Config) validate(path string) error {
 	if c.Daemon.IdleMinutes < 1 {
 		return fmt.Errorf("%s: daemon.idle_minutes must be at least 1, got %d", path, c.Daemon.IdleMinutes)
 	}
+	if c.Render.ColdCacheNote < 0 {
+		return fmt.Errorf("%s: render.cold_cache_note must be at least 0, got %d", path, c.Render.ColdCacheNote)
+	}
 	return nil
 }
 
@@ -277,6 +289,9 @@ func typed(key string, parts []string, value string, file map[string]any) (any, 
 		}
 		if n < 1 && (key == "context.max_lines" || key == "context.max_bytes" || key == "daemon.idle_minutes") {
 			return nil, &ValueError{fmt.Sprintf("%s must be at least 1, got %q", key, value)}
+		}
+		if n < 0 && key == "render.cold_cache_note" {
+			return nil, &ValueError{fmt.Sprintf("%s must be at least 0, got %q", key, value)}
 		}
 		return n, nil
 	}

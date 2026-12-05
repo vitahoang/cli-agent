@@ -354,6 +354,36 @@ func TestDaemonAndClaudeFromFile(t *testing.T) {
 	}
 }
 
+func TestColdCacheNoteKey(t *testing.T) {
+	c, err := Load(write(t, ""))
+	if err != nil || c.Render.ColdCacheNote != 2000 {
+		t.Fatalf("default: %+v %v", c, err)
+	}
+	c, err = Load(write(t, "[render]\ncold_cache_note=0\n"))
+	if err != nil || c.Render.ColdCacheNote != 0 {
+		t.Fatalf("0 must be allowed (off): %+v %v", c, err)
+	}
+	if _, err := Load(write(t, "[render]\ncold_cache_note=-1\n")); err == nil || !strings.Contains(err.Error(), "render.cold_cache_note") {
+		t.Fatalf("negative accepted: %v", err)
+	}
+	p := write(t, "")
+	if v, ok, _ := Get(p, "render.cold_cache_note"); !ok || v != "2000" {
+		t.Fatalf("get default %q %v", v, ok)
+	}
+	if err := Set(p, "render.cold_cache_note", "-5"); err == nil || !IsValueError(err) {
+		t.Fatalf("Set -5: %v", err)
+	}
+	if err := Set(p, "render.cold_cache_note", "abc"); err == nil || !IsValueError(err) {
+		t.Fatalf("Set abc: %v", err)
+	}
+	if err := Set(p, "render.cold_cache_note", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := Get(p, "render.cold_cache_note"); v != "0" {
+		t.Fatalf("got %q", v)
+	}
+}
+
 func TestIdleMinutesValidation(t *testing.T) {
 	if _, err := Load(write(t, "[daemon]\nidle_minutes=0\n")); err == nil || !strings.Contains(err.Error(), "daemon.idle_minutes") {
 		t.Fatalf("err=%v", err)

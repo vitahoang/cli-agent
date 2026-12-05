@@ -269,7 +269,7 @@ func runAskTurn(env Env, args []string) int {
 	out := &ignoreErrWriter{w: env.Stdout}
 	// The live status line needs a colour-capable TTY and no opt-out.
 	status := color && env.Getenv("CLI_AGENT_NO_STATUS") == ""
-	r := render.New(out, render.Options{Color: color, Status: status})
+	r := render.New(out, render.Options{Color: color, Status: status, TTY: tty, ColdCacheNote: cfg.Render.ColdCacheNote})
 	defer r.Close()
 	note := func(s string) {
 		if color {

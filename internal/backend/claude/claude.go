@@ -114,6 +114,48 @@ type envelope struct {
 	Result            json.RawMessage `json:"result"`
 	Errors            json.RawMessage `json:"errors"`
 	PermissionDenials json.RawMessage `json:"permission_denials"`
+	Usage             json.RawMessage `json:"usage"`
+	ModelUsage        json.RawMessage `json:"model_usage_since_last_result"`
+}
+
+// cacheUsage extracts the turn's prompt-cache token counts from a result
+// line: the classic top-level usage object (snake_case) if present, else the
+// sum of the per-model model_usage_since_last_result entries (camelCase) that
+// current Claude Code versions emit. ok is false when neither is present.
+func cacheUsage(l envelope) (u event.Usage, ok bool) {
+	var snake struct {
+		Creation *int `json:"cache_creation_input_tokens"`
+		Read     *int `json:"cache_read_input_tokens"`
+	}
+	if json.Unmarshal(l.Usage, &snake) == nil && (snake.Creation != nil || snake.Read != nil) {
+		if snake.Creation != nil {
+			u.CacheWrite = *snake.Creation
+		}
+		if snake.Read != nil {
+			u.CacheRead = *snake.Read
+		}
+		return u, true
+	}
+	var models map[string]struct {
+		Read     *int `json:"cacheReadInputTokens"`
+		Creation *int `json:"cacheCreationInputTokens"`
+	}
+	if json.Unmarshal(l.ModelUsage, &models) != nil {
+		return u, false
+	}
+	for _, m := range models {
+		if m.Creation == nil && m.Read == nil {
+			continue
+		}
+		ok = true
+		if m.Creation != nil {
+			u.CacheWrite += *m.Creation
+		}
+		if m.Read != nil {
+			u.CacheRead += *m.Read
+		}
+	}
+	return u, ok
 }
 
 // Parse converts Claude's stream-json output into events until EOF. See
@@ -238,6 +280,9 @@ func (p *parser) handle(raw string) (terminal bool) {
 	case "result":
 		if d := denied(l.PermissionDenials); len(d) > 0 {
 			out <- event.Denied{Tools: d}
+		}
+		if u, ok := cacheUsage(l); ok {
+			out <- u
 		}
 		if !l.IsError {
 			out <- event.Done{}

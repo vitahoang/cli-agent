@@ -41,7 +41,16 @@ type Options struct {
 	Status bool
 	// Now is the clock for the status line's elapsed time. Nil means time.Now.
 	Now func() time.Time
+	// TTY is true when the output is a terminal (colour may still be off
+	// because of NO_COLOR). The cold-cache note needs it.
+	TTY bool
+	// ColdCacheNote is the cache-write token threshold of the cold-cache
+	// note; 0 turns it off. See the note in Handle's event.Done case.
+	ColdCacheNote int
 }
+
+// coldCacheNote is printed after a reply that had to build the prompt cache.
+const coldCacheNote = "(cold cache: this reply built the prompt cache, so it was slower)"
 
 // ColorEnabled reports whether ANSI colour should be used: the output must be
 // a TTY and NO_COLOR must be unset or empty (https://no-color.org).
@@ -79,6 +88,11 @@ type Renderer struct {
 	since    time.Time
 	drawn    bool // the status line is currently on screen, cursor right after it
 	frame    int
+
+	// cold-cache note: shown only on a TTY, for a turn whose cache writes
+	// exceed both the threshold and the cache reads.
+	coldAt int // threshold; 0 = off, also forced to 0 off a TTY
+	usage  *event.Usage
 }
 
 // New returns a Renderer writing to w.
@@ -87,7 +101,11 @@ func New(w io.Writer, o Options) *Renderer {
 	if now == nil {
 		now = time.Now
 	}
-	return &Renderer{w: w, color: o.Color, atBOL: true, statusOn: o.Status && o.Color, now: now}
+	r := &Renderer{w: w, color: o.Color, atBOL: true, statusOn: o.Status && o.Color, now: now}
+	if o.TTY && o.ColdCacheNote > 0 {
+		r.coldAt = o.ColdCacheNote
+	}
+	return r
 }
 
 // Tick redraws the status line, advancing the spinner, if a status is current
@@ -191,15 +209,25 @@ func (r *Renderer) Handle(e event.Event) {
 			len(e.Tools), strings.Join(uniqueSorted(clean), ", ")))
 	case event.Error:
 		terminal = true
+		r.usage = nil
 		r.breakLine(&b)
 		if e.Kind == event.ErrInterrupted {
 			r.styled(&b, ansiDim, "⏹ interrupted\n")
 			break
 		}
 		r.styled(&b, ansiRed, "✗ "+strings.TrimRight(clean(e.Msg), "\r\n")+"\n")
+	case event.Usage:
+		if r.coldAt > 0 {
+			u := e
+			r.usage = &u
+		}
 	case event.Done:
 		terminal = true
 		r.finish(&b)
+		if u := r.usage; u != nil && u.CacheWrite > r.coldAt && u.CacheWrite > u.CacheRead {
+			r.styled(&b, ansiDim, coldCacheNote+"\n")
+		}
+		r.usage = nil
 	}
 	if terminal {
 		r.active = false

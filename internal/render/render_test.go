@@ -25,6 +25,64 @@ func run(color bool, evs ...event.Event) string {
 	return b.String()
 }
 
+const coldNote = "(cold cache: this reply built the prompt cache, so it was slower)"
+
+func runCold(o Options, evs ...event.Event) string {
+	var b bytes.Buffer
+	r := New(&b, o)
+	for _, e := range evs {
+		r.Handle(e)
+	}
+	r.Close()
+	return b.String()
+}
+
+func TestColdCacheNote(t *testing.T) {
+	reply := func(u event.Usage) []event.Event {
+		return []event.Event{event.Text{S: "hi\n"}, u, event.Done{}}
+	}
+	tty := Options{Color: true, TTY: true, ColdCacheNote: 2000}
+	tests := []struct {
+		name string
+		o    Options
+		u    event.Usage
+		want bool
+	}{
+		{"above threshold, writes > reads", tty, event.Usage{CacheRead: 100, CacheWrite: 5000}, true},
+		{"reads equal writes", tty, event.Usage{CacheRead: 5000, CacheWrite: 5000}, false},
+		{"reads exceed writes", tty, event.Usage{CacheRead: 9000, CacheWrite: 5000}, false},
+		{"writes equal threshold", tty, event.Usage{CacheWrite: 2000}, false},
+		{"below threshold", tty, event.Usage{CacheWrite: 1999}, false},
+		{"threshold 0 is off", Options{Color: true, TTY: true}, event.Usage{CacheWrite: 90000}, false},
+		{"non-TTY never", Options{ColdCacheNote: 2000}, event.Usage{CacheWrite: 90000}, false},
+		{"non-TTY colour never", Options{Color: true, ColdCacheNote: 2000}, event.Usage{CacheWrite: 90000}, false},
+		{"TTY without colour is plain", Options{TTY: true, ColdCacheNote: 2000}, event.Usage{CacheWrite: 90000}, true},
+	}
+	for _, tc := range tests {
+		got := runCold(tc.o, reply(tc.u)...)
+		if has := strings.Contains(got, coldNote); has != tc.want {
+			t.Errorf("%s: note present=%v want %v: %q", tc.name, has, tc.want, got)
+		}
+	}
+	got := runCold(tty, reply(event.Usage{CacheWrite: 5000})...)
+	if want := "hi\n" + dim + coldNote + reset + "\n"; got != want {
+		t.Errorf("coloured layout:\n got %q\nwant %q", got, want)
+	}
+	got = runCold(Options{TTY: true, ColdCacheNote: 1}, reply(event.Usage{CacheWrite: 5000})...)
+	if want := "hi\n" + coldNote + "\n"; got != want {
+		t.Errorf("plain layout:\n got %q\nwant %q", got, want)
+	}
+	// An error turn gets no note; the note comes once per turn.
+	got = runCold(tty, event.Usage{CacheWrite: 5000}, event.Error{Msg: "x"})
+	if strings.Contains(got, coldNote) {
+		t.Errorf("note on error turn: %q", got)
+	}
+	got = runCold(tty, event.Usage{CacheWrite: 5000}, event.Done{}, event.Done{})
+	if strings.Count(got, coldNote) != 1 {
+		t.Errorf("note repeated: %q", got)
+	}
+}
+
 func texts(ss ...string) []event.Event {
 	var out []event.Event
 	for _, s := range ss {

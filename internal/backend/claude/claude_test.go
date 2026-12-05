@@ -125,7 +125,7 @@ func fixture(t *testing.T, name string) []event.Event {
 func TestFixtureText(t *testing.T) {
 	want := []event.Event{event.Session{ID: "8cacf842-1565-4067-b0bb-e76415f96dc4"},
 		event.Status{Phase: event.Connecting}, event.Status{Phase: event.Thinking},
-		event.Status{Phase: event.Answering}, event.Text{S: "hello from claude"}, event.Done{}}
+		event.Status{Phase: event.Answering}, event.Text{S: "hello from claude"}, event.Usage{CacheRead: 11837, CacheWrite: 17335}, event.Done{}}
 	if got := fixture(t, "text.jsonl"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v", got)
 	}
@@ -137,8 +137,8 @@ func TestFixtureToolDenied(t *testing.T) {
 		t.Fatalf("first %#v", got[0])
 	}
 	n := len(got)
-	if !reflect.DeepEqual(got[n-2:], []event.Event{event.Denied{Tools: []string{"Write"}}, event.Done{}}) {
-		t.Fatalf("tail %#v", got[n-2:])
+	if !reflect.DeepEqual(got[n-3:], []event.Event{event.Denied{Tools: []string{"Write"}}, event.Usage{CacheRead: 40919, CacheWrite: 18103}, event.Done{}}) {
+		t.Fatalf("tail %#v", got[n-3:])
 	}
 	var tools, denied int
 	for _, e := range got {
@@ -161,7 +161,7 @@ const charIdx = 7
 
 func TestFixtureToolDeniedSequence(t *testing.T) {
 	got := fixture(t, "tool_denied.jsonl")
-	if len(got) != 10 {
+	if len(got) != 11 {
 		t.Fatalf("got %#v", got)
 	}
 	if _, ok := got[charIdx].(event.Text); !ok {
@@ -173,7 +173,7 @@ func TestFixtureToolDeniedSequence(t *testing.T) {
 		event.Tool{Name: "Write", Summary: "/tmp/project/note.txt"},
 		event.Status{Phase: event.Thinking}, // after the tool result; the thinking block adds nothing new
 		event.Status{Phase: event.Answering},
-		got[charIdx], event.Denied{Tools: []string{"Write"}}, event.Done{}}
+		got[charIdx], event.Denied{Tools: []string{"Write"}}, event.Usage{CacheRead: 40919, CacheWrite: 18103}, event.Done{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v", got)
 	}

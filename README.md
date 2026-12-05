@@ -177,6 +177,9 @@ max_bytes = 8192
 [daemon]
 idle_minutes = 10                   # stop a warm backend process after this long unused
 
+[render]
+cold_cache_note = 2000              # on a TTY, note when a reply built the prompt cache (writes above this many tokens); 0 = off
+
 [backends.claude]
 mcp = true                          # false: start Claude without MCP servers (faster cold start)
 model = ""                          # e.g. "sonnet" or "haiku"; empty = Claude Code's default

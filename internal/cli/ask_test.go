@@ -602,7 +602,9 @@ func TestAskStatusLineWhenTTY(t *testing.T) {
 	if ci < 0 || ki < ci || hi < ki {
 		t.Fatalf("want connecting, then a clear, then the reply: %q", got)
 	}
-	if !strings.HasSuffix(got, "hello from claude\n") {
+	// the fixture's turn wrote more cache than it read, so the dim
+	// cold-cache note follows the reply
+	if !strings.HasSuffix(got, "hello from claude\n\x1b[2m(cold cache: this reply built the prompt cache, so it was slower)\x1b[0m\n") {
 		t.Fatalf("got %q", got)
 	}
 }
