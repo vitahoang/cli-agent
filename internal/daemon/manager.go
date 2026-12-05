@@ -822,8 +822,12 @@ func (m *Manager) Status() []ProcInfo {
 	now := m.o.Now()
 	out := make([]ProcInfo, 0, len(m.procs))
 	for _, p := range m.procs {
+		queued := 0
+		if q := m.queues[p.key]; q != nil {
+			queued = len(q.waiting)
+		}
 		out = append(out, ProcInfo{Key: p.key, Backend: p.backend, Mode: p.mode, SessionID: p.sessionID,
-			IdleSeconds: int(now.Sub(p.lastUsed) / time.Second), Busy: p.busy, PID: p.s.PID()})
+			IdleSeconds: int(now.Sub(p.lastUsed) / time.Second), Busy: p.busy, Queued: queued, PID: p.s.PID()})
 	}
 	slices.SortFunc(out, func(a, b ProcInfo) int { return strings.Compare(a.Key, b.Key) })
 	return out

@@ -99,7 +99,11 @@ func runReset(env Env, args []string) int {
 	if st == nil {
 		return rc
 	}
-	unlock, err := st.Lock(context.Background(), key, resetLockTimeout)
+	// waits for a turn running in another shell: it would otherwise store
+	// the old conversation's id again when it ends
+	unlock, err := takeLock(context.Background(), st, key, resetLockTimeout, func() {
+		fmt.Fprintln(env.Stderr, "cli-agent: waiting for the reply in another shell to finish…")
+	})
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err) // ErrBusy: "conversation busy in another shell"
 		return 1
@@ -149,5 +153,6 @@ func tildeHome(p, home string) string {
 	return p
 }
 
-// resetLockTimeout is how long reset waits for the conversation lock.
-var resetLockTimeout = session.DefaultLockTimeout
+// resetLockTimeout limits how long reset waits for the conversation lock;
+// zero (the default) means no limit (Ctrl+C ends the wait).
+var resetLockTimeout time.Duration

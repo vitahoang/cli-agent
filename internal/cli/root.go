@@ -26,8 +26,9 @@ type Env struct {
 	Getwd func() (string, error)
 	// LookPath finds an executable on PATH. Nil means exec.LookPath.
 	LookPath func(string) (string, error)
-	// LockTimeout is how long ask waits for the conversation lock. Zero means
-	// session.DefaultLockTimeout.
+	// LockTimeout limits how long ask waits for the conversation lock
+	// (tests). Zero means no limit: a turn running in another shell is
+	// waited for (spec §12.2).
 	LockTimeout time.Duration
 	// Signals delivers interrupt requests (Ctrl+C) to ask. Nil means
 	// SIGINT/SIGTERM from the operating system.

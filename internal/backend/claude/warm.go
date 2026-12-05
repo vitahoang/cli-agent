@@ -27,6 +27,11 @@ const (
 	// writeGrace: how long a turn line may still take to be written once
 	// its turn has ended (the backend answered without reading it all).
 	writeGrace = 2 * time.Second
+	// killReadGrace: once the process was killed or exited, how long its
+	// remaining output is still read. A stray process outside its group
+	// (an escaped background job) may hold stdout open forever; the read
+	// then fails and the turn ends as a dead one.
+	killReadGrace = 2 * time.Second
 )
 
 // Warm starts `claude -p --input-format stream-json` (Command's argv plus
@@ -138,10 +143,35 @@ func (s *session) release(broken bool) {
 	}
 }
 
+// boundRead ends a read of stdout that outlives the process: once the
+// session is dead (exited or killed) and the read has not ended within
+// killReadGrace, the pipe's read deadline is set so the read fails. Until
+// then what the process printed is still read. Call the returned func when
+// the read has ended.
+func (s *session) boundRead() (ended func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.dead:
+		case <-done:
+			return
+		}
+		t := time.NewTimer(killReadGrace)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			_ = s.p.Stdout.SetReadDeadline(time.Now())
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
 // Turn writes the turn line from a goroutine while the output is read, so
 // neither a process that does not read stdin nor one that fills stdout first
 // can block. Cancelling ctx kills the process (a stream cannot be resynced
-// mid-turn); its output is still read to the end.
+// mid-turn); its output is still read to the end, for at most
+// killReadGrace after it died.
 func (s *session) Turn(ctx context.Context, req backend.TurnRequest) (<-chan event.Event, error) {
 	if err := s.claim(); err != nil {
 		return nil, err
@@ -164,7 +194,9 @@ func (s *session) Turn(ctx context.Context, req backend.TurnRequest) (<-chan eve
 	go func() {
 		defer close(events)
 		stop := context.AfterFunc(ctx, s.kill)
+		ended := s.boundRead()
 		err := parseTurn(s.out, events)
+		ended()
 		stop()
 		select {
 		case <-wrote:

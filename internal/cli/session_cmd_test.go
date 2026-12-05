@@ -157,7 +157,7 @@ func TestResetBusy(t *testing.T) {
 }
 
 func TestResetTimeoutDefault(t *testing.T) {
-	if resetLockTimeout != session.DefaultLockTimeout {
+	if resetLockTimeout != 0 {
 		t.Fatalf("resetLockTimeout=%v", resetLockTimeout)
 	}
 }

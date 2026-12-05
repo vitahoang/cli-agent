@@ -279,11 +279,22 @@ func runAskTurn(env Env, args []string) int {
 		fmt.Fprintln(out, s)
 	}
 
+	// The conversation lock is held through the whole ask, warm or cold, and
+	// taken before the request is built: a turn running in another shell
+	// ends (and stores its id) before this one reads the stored id, so it
+	// continues that conversation. reset takes the same lock. The daemon's
+	// own queue is only a safety net (spec §12.2).
+	unlock, rc := lockConversation(env, st, key, r, status, sigs)
+	if unlock == nil {
+		return rc
+	}
+	defer unlock()
+
 	var stored, pendingID string
+	var hasStored bool
 	var req backend.Request
 	// load reads the conversation's stored (or pending) id into req.
 	load := func() error {
-		var hasStored bool
 		var err error
 		if stored, hasStored, err = st.Get(key); err != nil {
 			return err
@@ -301,8 +312,13 @@ func runAskTurn(env Env, args []string) int {
 		}
 		return nil
 	}
-	// remember stores id as the conversation's and clears any pending id.
+	// remember stores id as the conversation's and clears any pending id. It
+	// never overwrites an id stored meanwhile by someone not holding the
+	// lock (we do): the stored id is still the one loaded, or none.
 	remember := func(id string) error {
+		if cur, has, err := st.Get(key); err == nil && has && (!hasStored || cur != stored) {
+			return nil
+		}
 		err := st.Put(key, id)
 		_ = st.Delete(pendingKey(key))
 		return err
@@ -320,20 +336,7 @@ func runAskTurn(env Env, args []string) int {
 		}
 	}
 
-	// The conversation lock serialises cold runs only. On the warm path the
-	// daemon is the queue: turns of a conversation run one at a time there,
-	// so a second shell's ask waits its turn instead of failing (spec §12.2).
-	timeout := env.LockTimeout
-	if timeout == 0 {
-		timeout = session.DefaultLockTimeout
-	}
-	unlock, err := st.Lock(ctx, key, timeout)
-	if err != nil {
-		errf("cli-agent: %v", err) // ErrBusy: "conversation busy in another shell"
-		return exitBackendErr
-	}
-	defer unlock()
-	// read again under the lock (the warm attempt may have changed it)
+	// read again (the warm attempt may have changed it)
 	if err := load(); err != nil {
 		errf("cli-agent: %v", err)
 		return exitBackendErr
@@ -606,4 +609,71 @@ func newUUID() (string, error) {
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
+}
+
+// lockWaitHook, when set (tests), is called when a command starts waiting
+// for a conversation lock another process holds.
+var lockWaitHook func()
+
+// takeLock takes key's conversation lock. If another process holds it,
+// waiting is called and the wait lasts until the lock is free, ctx ends, or
+// limit (if > 0) passes (session.ErrBusy).
+func takeLock(ctx context.Context, st *session.Store, key string, limit time.Duration, waiting func()) (func(), error) {
+	if unlock, err := st.Lock(ctx, key, time.Nanosecond); !errors.Is(err, session.ErrBusy) {
+		return unlock, err
+	}
+	if waiting != nil {
+		waiting()
+	}
+	if lockWaitHook != nil {
+		lockWaitHook()
+	}
+	return st.Lock(ctx, key, limit)
+}
+
+// lockConversation takes the conversation lock for an ask. While another
+// shell's turn holds it, the live status shows "connecting…" (the wait has
+// no limit unless env.LockTimeout says so); an interrupt request ends the
+// wait with exit 130 and nothing sent.
+func lockConversation(env Env, st *session.Store, key string, r *render.Renderer, status bool, sigs <-chan os.Signal) (unlock func(), rc int) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		unlock func()
+		err    error
+	}
+	waiting := make(chan struct{}, 1)
+	done := make(chan result, 1)
+	go func() {
+		u, err := takeLock(ctx, st, key, env.LockTimeout, func() { waiting <- struct{}{} })
+		done <- result{u, err}
+	}()
+	var tick <-chan time.Time
+	for {
+		select {
+		case <-waiting:
+			if status {
+				r.Handle(event.Status{Phase: event.Connecting})
+				tk := time.NewTicker(statusInterval)
+				defer tk.Stop()
+				tick = tk.C
+			}
+		case now := <-tick:
+			r.Tick(now)
+		case <-sigs:
+			cancel()
+			if res := <-done; res.err == nil {
+				res.unlock() // got it just now; not wanted any more
+			}
+			r.Close()
+			return nil, exitInterrupted
+		case res := <-done:
+			if res.err != nil {
+				r.Close()
+				fmt.Fprintf(env.Stderr, "cli-agent: %v\n", res.err) // ErrBusy: "conversation busy in another shell"
+				return nil, exitBackendErr
+			}
+			return res.unlock, 0
+		}
+	}
 }
