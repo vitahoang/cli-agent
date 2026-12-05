@@ -364,6 +364,9 @@ func TestEnsureWaitsWhileDaemonLockHeld(t *testing.T) {
 		go func() { // the successor listens once the old daemon lets go
 			time.Sleep(1500 * time.Millisecond)
 			lock.Close()
+			// the real hand-over has a gap: the old daemon has let go, the
+			// successor has not taken the lock or listened yet
+			time.Sleep(300 * time.Millisecond)
 			ln, err := Listen(sock)
 			if err != nil {
 				return

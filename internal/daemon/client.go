@@ -47,6 +47,11 @@ const RestartWait = 8 * time.Second
 // closed its socket is still stopping its processes, or the new one is
 // about to listen): giving up then would run the turn cold next to a
 // process that may still hold its session.
+// handoverGrace is how long Ensure keeps polling after the daemon lock was
+// last seen held, so the gap between the old daemon letting go and its
+// successor taking the lock and listening is not mistaken for a failure.
+const handoverGrace = 2 * time.Second
+
 func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait time.Duration) error {
 	if c, err := Dial(socket); err == nil {
 		c.Close()
@@ -70,13 +75,22 @@ func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait t
 	}
 	start := time.Now()
 	deadline := start.Add(wait)
+	var lastHeld time.Time // when a daemon (old or successor) last held daemon.lock
 	for {
 		c, err := Dial(socket)
 		if err == nil {
 			c.Close()
 			return nil
 		}
-		if now := time.Now(); now.After(deadline) && (now.After(start.Add(RestartWait)) || !daemonLockHeld(dir)) {
+		now := time.Now()
+		if daemonLockHeld(dir) {
+			lastHeld = now
+		}
+		// Past our own wait, keep polling (up to RestartWait) while a daemon
+		// holds the lock, and for handoverGrace after it let go: the old
+		// daemon releases the lock before its successor takes it and listens.
+		handingOver := !lastHeld.IsZero() && now.Sub(lastHeld) < handoverGrace
+		if now.After(deadline) && (now.After(start.Add(RestartWait)) || (!daemonLockHeld(dir) && !handingOver)) {
 			return fmt.Errorf("daemon did not start: %w", err)
 		}
 		select {
