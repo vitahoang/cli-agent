@@ -69,6 +69,7 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "daemon", Summary: "the warm-session daemon (daemon [status|stop])", Run: runDaemon})
 	r.Register(Command{Name: "doctor", Summary: "check the setup: binary, config, shell plugin, daemon, socket; --login adds logins, --full one real turn (doctor [--login] [--full] [--json])", Run: r.runDoctor})
 	r.Register(Command{Name: "backends", Summary: "list backends and whether they are installed", Run: runBackends})
+	r.Register(Command{Name: "hook", Summary: "internal: the main session's Claude Code hook (hook bash-env)", Run: runHook})
 	r.Register(Command{Name: "modes", Summary: "list a backend's modes (modes B)", Run: runModes})
 	return r
 }

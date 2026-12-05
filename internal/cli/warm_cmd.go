@@ -50,6 +50,7 @@ func runWarm(env Env, args []string) int {
 	req := daemon.Request{Op: daemon.OpWarm, Key: tg.key, Backend: tg.name, Mode: tg.mode, Cwd: cwd}
 	req.Model, req.NoMCP = modelAndMCP(tg.cfg, tg.name)
 	req.Env = clientEnv()
+	req.Settings = tabEnvSettings(env, tg) // the same process as ask's
 
 	stored, has, err := tg.st.Get(tg.key)
 	if err != nil {

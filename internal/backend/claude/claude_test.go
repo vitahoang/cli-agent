@@ -3,6 +3,7 @@ package claude
 import (
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -357,5 +358,34 @@ func TestStatusEvents(t *testing.T) {
 		if got := parse(t, tc.in); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: got %#v", name, got)
 		}
+	}
+}
+
+// The main session's process gets the per-tab env hook through its own
+// --settings file, cold and warm; without one, no flag.
+func TestSettingsFlag(t *testing.T) {
+	b := New()
+	req := backend.Request{Mode: "manual", SessionID: sid, Settings: "/state/cli-agent/env/claude-settings.json"}
+	for _, warm := range []bool{false, true} {
+		argv, err := b.argv(req, warm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.Index(argv, "--settings")
+		if i < 0 || i+1 >= len(argv) || argv[i+1] != req.Settings {
+			t.Errorf("warm=%v: %v", warm, argv)
+		}
+	}
+	argv, _ := b.argv(backend.Request{Mode: "manual", SessionID: sid}, true)
+	if slices.Contains(argv, "--settings") {
+		t.Errorf("no settings: %v", argv)
+	}
+	req.Settings = "relative.json"
+	if _, err := b.argv(req, true); err == nil {
+		t.Error("a relative settings path must be refused")
+	}
+	req.Settings = "-x"
+	if _, err := b.Command(req); err == nil {
+		t.Error("a settings path starting with - must be refused")
 	}
 }

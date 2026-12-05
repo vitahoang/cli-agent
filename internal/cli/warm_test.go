@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/daemon"
+	"github.com/vitahoang/cli-agent/internal/envtab"
 	"github.com/vitahoang/cli-agent/internal/session"
 )
 
@@ -239,7 +240,7 @@ func (w *warmEnv) runningOutside(t *testing.T) (cl daemon.Client, done func()) {
 	go func() {
 		defer wg.Done()
 		cl.Ask(context.Background(), daemon.Request{V: daemon.Version, Op: daemon.OpAsk, Key: w.key(), Backend: "claude",
-			Mode: "manual", SessionID: pend, Cwd: w.home, Prompt: "long", Env: os.Environ()}, daemon.AskHandler{})
+			Mode: "manual", SessionID: pend, Cwd: w.home, Prompt: "long", Env: os.Environ(), Settings: w.settings()}, daemon.AskHandler{})
 	}()
 	for i := 0; i < 500; i++ {
 		if _, err := os.Stat(ready); err == nil {
@@ -248,6 +249,12 @@ func (w *warmEnv) runningOutside(t *testing.T) (cl daemon.Client, done func()) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return cl, wg.Wait
+}
+
+// settings is the main session's hook settings file, as ask sends it (so a
+// raw request reaches the same warm process).
+func (w *warmEnv) settings() string {
+	return filepath.Join(w.state, "cli-agent", "env", envtab.SettingsName)
 }
 
 // queuedN waits until n asks wait in the daemon's queue for the running turn.

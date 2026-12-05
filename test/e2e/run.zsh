@@ -440,4 +440,52 @@ test_slash_new_in_main_scope_affects_other_shell() {
   spawns; is "$REPLY" 2 "claude processes started" || return 1
 }
 
+# Main session, one claude process, two tabs with different environments:
+# each tab's commands see its own value (the Bash hook sources the sending
+# tab's recorded environment), and a change in a tab is seen on its next
+# question, without a restart. The recorded files are private.
+test_main_scope_each_tab_its_own_env() {
+  t_start || return 1
+  t_line "export X=one"; t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask "envprobe X" "ENVPROBE X=one" || return 1
+  second_shell || return 1
+  on Z2 t_line "export X=two"; on Z2 t_expect "PROMPT> " || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
+  on Z2 ask "envprobe X" "ENVPROBE X=two" || return 1
+  ask "envprobe X" "ENVPROBE X=one" || return 1
+  t_line '!export X="three 3"'; t_expect "PROMPT> " || return 1
+  ask "envprobe X" "ENVPROBE X=three 3" || return 1
+  on Z2 ask "envprobe X" "ENVPROBE X=two" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+  grep -q -- '--settings' $DIR/spawn.log || { REASON="no --settings: $(<$DIR/spawn.log)"; return 1 }
+  # private: folder 0700, files 0600
+  zmodload -F zsh/stat b:zstat
+  local f envd=$DIR/state/cli-agent/env
+  local -a m
+  zstat -o -A m +mode $envd; [[ $m[1] == *700 ]] || { REASON="env folder mode $m[1]"; return 1 }
+  for f in $envd/*(N.); do
+    zstat -o -A m +mode $f; [[ $m[1] == *600 ]] || { REASON="$f mode $m[1]"; return 1 }
+  done
+  # values never reach status
+  cli daemon status
+  [[ $REPLY != *three* && $REPLY != *two* ]] || { REASON="status shows env values: $REPLY"; return 1 }
+}
+
+# Folder scope keeps M1's behaviour: no hook, and a changed environment
+# replaces the idle process (its commands then see the new value).
+test_folder_scope_env_change_restarts() {
+  t_start || return 1
+  folder_scope
+  t_line "export X=one"; t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask "envprobe X" "ENVPROBE X=one" || return 1
+  t_line '!export X=two'; t_expect "PROMPT> " || return 1
+  ask "envprobe X" "ENVPROBE X=two" 6 || return 1
+  spawns; is "$REPLY" 2 "claude processes started" || return 1
+  ! grep -q -- '--settings' $DIR/spawn.log || { REASON="folder scope got --settings"; return 1 }
+}
+
 t_run_tests e2e "${1-}"

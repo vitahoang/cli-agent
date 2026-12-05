@@ -36,6 +36,10 @@ type Request struct {
 	Resume    bool
 	Model     string // optional model name; empty means the CLI default
 	NoMCP     bool   // do not load MCP servers from user/project config
+	// Settings: an absolute path of a settings file the process loads on
+	// top of the user's (Claude: --settings). The main session uses it for
+	// the per-tab environment hook (spec §12 item 6a). Empty: none.
+	Settings string
 }
 
 // Invocation is a process to run: Argv[0] is the binary; Stdin, when not

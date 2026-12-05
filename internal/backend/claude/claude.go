@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -90,6 +91,13 @@ func (c *Claude) argv(req backend.Request, warm bool) ([]string, error) {
 	}
 	if req.NoMCP {
 		argv = append(argv, "--strict-mcp-config")
+	}
+	if req.Settings != "" {
+		// only our hook; the user's own settings still load as usual
+		if !filepath.IsAbs(req.Settings) {
+			return nil, fmt.Errorf("claude: settings path %q is not absolute", req.Settings)
+		}
+		argv = append(argv, "--settings", req.Settings)
 	}
 	return argv, nil
 }

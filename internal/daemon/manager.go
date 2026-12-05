@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/envtab"
 	"github.com/vitahoang/cli-agent/internal/event"
 )
 
@@ -195,10 +196,15 @@ func (m *Manager) waiting(key string) int {
 
 // fingerprint is what a warm session was started with, besides the session
 // id and the mode. A request with another fingerprint replaces an idle one.
+//
+// In the main session (settings set) the environment is not part of it:
+// the process keeps the environment it started with, and each turn's
+// commands take the sending tab's from the hook (spec §12 item 6a).
 type fingerprint struct {
 	backend, cwd, model string
 	noMCP               bool
-	env                 string // hash of the environment, never the environment
+	settings            string
+	env                 string // hash of the environment, never the environment; "" with settings
 }
 
 // warmProc is one warm backend session.
@@ -260,6 +266,8 @@ func (m *Manager) prepare(req Request) (spawnSpec, *End) {
 		return fail(badRequest("cwd must be absolute"))
 	case strings.HasPrefix(req.Model, "-"):
 		return fail(badRequest("model must not start with '-'"))
+	case req.Settings != "" && !filepath.IsAbs(req.Settings):
+		return fail(badRequest("settings must be absolute"))
 	}
 	be, ok := m.o.Backends(req.Backend)
 	if !ok {
@@ -280,43 +288,20 @@ func (m *Manager) prepare(req Request) (spawnSpec, *End) {
 		env = os.Environ()
 	}
 	req.Env, req.Prompt = nil, "" // the spec outlives the request; keep neither around
-	return spawnSpec{req: req, w: w, env: env, fp: fingerprint{backend: req.Backend, cwd: req.Cwd,
-		model: req.Model, noMCP: req.NoMCP, env: envHash(env)}}, nil
+	fp := fingerprint{backend: req.Backend, cwd: req.Cwd, model: req.Model, noMCP: req.NoMCP, settings: req.Settings}
+	if req.Settings == "" {
+		fp.env = envHash(env)
+	}
+	return spawnSpec{req: req, w: w, env: env, fp: fp}, nil
 }
 
-// volatileEnv and volatileEnvPrefixes are the environment variables left out
-// of a warm process's fingerprint (spec §11, ADR 0004). They differ between
-// otherwise identical invocations: shell bookkeeping ("_", the last command;
-// OLDPWD, PWD, SHLVL), per-terminal or per-pane ids (tmux, kitty, WezTerm,
-// iTerm2, Terminal.app, Ghostty, X11 window), SSH connection details, the
-// terminal size, zsh's line-editor state, and cli-agent's own variables
-// (CLI_AGENT_LAST_CMD and friends, already part of the prompt). Were they
-// hashed, a process pre-warmed from one shell would be replaced by the ask
-// from another, or by the ask right after a command ran. They are still
-// passed to a process that is spawned. This is the one place to extend.
-var (
-	volatileEnv = map[string]bool{
-		"_": true, "OLDPWD": true, "PWD": true, "SHLVL": true,
-		"TMUX_PANE": true, "WINDOWID": true, "KITTY_WINDOW_ID": true,
-		"TERM_SESSION_ID": true, "ITERM_SESSION_ID": true,
-		"SSH_CONNECTION": true, "SSH_CLIENT": true, "SSH_TTY": true,
-		"COLUMNS": true, "LINES": true,
-	}
-	volatileEnvPrefixes = []string{"CLI_AGENT_", "ZLE_", "GHOSTTY_", "WEZTERM_"}
-)
-
-// volatile reports whether the "K=V" entry kv is left out of the fingerprint.
+// volatile reports whether the "K=V" entry kv is left out of the
+// fingerprint: shell bookkeeping, per-terminal ids, the terminal size,
+// cli-agent's own variables... (ADR 0004). They are still passed to a
+// process that is spawned. The list lives in envtab.Volatile.
 func volatile(kv string) bool {
 	k, _, _ := strings.Cut(kv, "=")
-	if volatileEnv[k] {
-		return true
-	}
-	for _, p := range volatileEnvPrefixes {
-		if strings.HasPrefix(k, p) {
-			return true
-		}
-	}
-	return false
+	return envtab.Volatile(k)
 }
 
 // envHash identifies an environment without keeping it (order-insensitive),
@@ -371,8 +356,9 @@ func (m *Manager) ensureLocked(s spawnSpec) (*warmProc, *End) {
 func (m *Manager) spawnLocked(s spawnSpec) (*warmProc, error) {
 	req := s.req
 	ws, err := s.w.Warm(context.Background(), backend.WarmRequest{
-		Request: backend.Request{Mode: req.Mode, SessionID: req.SessionID, Resume: req.Resume, Model: req.Model, NoMCP: req.NoMCP},
-		Cwd:     req.Cwd, Env: backend.WithInTurn(s.env)})
+		Request: backend.Request{Mode: req.Mode, SessionID: req.SessionID, Resume: req.Resume, Model: req.Model, NoMCP: req.NoMCP,
+			Settings: req.Settings},
+		Cwd: req.Cwd, Env: backend.WithInTurn(s.env)})
 	if err != nil {
 		return nil, err
 	}

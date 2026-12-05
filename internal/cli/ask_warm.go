@@ -205,7 +205,7 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 			return exitInterrupted, false
 		}
 		dreq := daemon.Request{Op: daemon.OpAsk, Key: key, Backend: w.tg.name, Mode: req.Mode,
-			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: clientEnv()}
+			SessionID: req.SessionID, Resume: req.Resume, Cwd: cwd, Model: req.Model, NoMCP: req.NoMCP, Prompt: req.Prompt, Env: clientEnv(), Settings: req.Settings}
 		res := w.turn(cl, dreq)
 
 		switch {
