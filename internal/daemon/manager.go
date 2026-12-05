@@ -63,17 +63,23 @@ type Options struct {
 
 // Manager owns the warm sessions, one per conversation key.
 //
-// While a turn runs (busy) only that turn's Ask calls SetMode and Turn on the
-// session; others may only call Interrupt or Close. Warm never changes the
-// mode, so a mode change is always verified by the Ask that needs it.
+// Turns of one conversation run one at a time, in arrival order: an ask
+// first takes its key's turn (turnQueue), waiting behind the asks before it,
+// and only then looks at the session. While an ask holds the turn only it
+// calls SetMode and Turn on the session; others may only call Interrupt or
+// Close. Warm never changes the mode and leaves a conversation whose turn is
+// held alone, so a mode change is always verified by the Ask that needs it.
 type Manager struct {
 	o Options
 
 	mu         sync.Mutex
 	procs      map[string]*warmProc
+	queues     map[string]*turnQueue // present while an ask holds the key's turn
+	nextTurn   uint64                // last turn id handed out
 	emptySince time.Time
 	closed     bool
-	live       int // started sessions not yet ended
+	closedc    chan struct{} // closed by shutdown: wakes queued asks
+	live       int           // started sessions not yet ended
 
 	wg    sync.WaitGroup // background goroutines (waiters, closers, watchdogs)
 	stopc chan struct{}  // closed by the stop op
@@ -104,7 +110,87 @@ func NewManager(o Options) *Manager {
 		o.PeerUID = peerUID
 		o.UID = os.Getuid()
 	}
-	return &Manager{o: o, procs: map[string]*warmProc{}, emptySince: o.Now(), stopc: make(chan struct{})}
+	return &Manager{o: o, procs: map[string]*warmProc{}, queues: map[string]*turnQueue{}, emptySince: o.Now(),
+		stopc: make(chan struct{}), closedc: make(chan struct{})}
+}
+
+// turnQueue is a conversation's turn: one ask holds it (the queue exists),
+// the asks in waiting wait for it in arrival order. Guarded by Manager.mu.
+type turnQueue struct {
+	waiting []chan struct{} // closed to hand the turn to that ask
+}
+
+// takeTurn waits until the ask may run its turn on key (FIFO). An ask that
+// has to wait first calls queued (the client then knows it is not wedged).
+// It returns an End, and holds nothing, when the client went away (or
+// queued failed) or the daemon shuts down meanwhile; otherwise the caller
+// holds key's turn and must releaseTurn it.
+func (m *Manager) takeTurn(ctx context.Context, key string, queued func() error) *End {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return &End{Reason: ReasonShuttingDown}
+	}
+	q := m.queues[key]
+	if q == nil {
+		m.queues[key] = &turnQueue{}
+		m.mu.Unlock()
+		return nil
+	}
+	w := make(chan struct{})
+	q.waiting = append(q.waiting, w)
+	m.mu.Unlock()
+
+	var end End
+	if queued != nil && queued() != nil {
+		end = End{Reason: reasonClientGone}
+	} else {
+		select {
+		case <-w:
+			return nil
+		case <-ctx.Done():
+			end = End{Reason: reasonClientGone}
+		case <-m.closedc:
+			end = End{Reason: ReasonShuttingDown}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	select {
+	case <-w: // handed to us meanwhile: pass it on
+		m.releaseTurnLocked(key)
+	default:
+		q.waiting = slices.DeleteFunc(q.waiting, func(c chan struct{}) bool { return c == w })
+	}
+	return &end
+}
+
+// releaseTurn hands key's turn to the next waiting ask, if any.
+func (m *Manager) releaseTurn(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseTurnLocked(key)
+}
+
+func (m *Manager) releaseTurnLocked(key string) {
+	q := m.queues[key]
+	if len(q.waiting) == 0 {
+		delete(m.queues, key)
+		return
+	}
+	w := q.waiting[0]
+	q.waiting = q.waiting[1:]
+	close(w)
+}
+
+// waiting is the number of asks queued on key (not counting the running one).
+func (m *Manager) waiting(key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if q := m.queues[key]; q != nil {
+		return len(q.waiting)
+	}
+	return 0
 }
 
 // fingerprint is what a warm session was started with, besides the session
@@ -131,6 +217,7 @@ type warmProc struct {
 	turns           int // completed turns: the session exists on disk once > 0
 	lastUsed        time.Time
 	busy            bool
+	turn            uint64        // the current (or last) ask's turn id
 	turnDone        chan struct{} // closed when the current ask ends
 	turnSent        bool          // the current ask's turn was handed to the session
 	interrupting    bool
@@ -246,11 +333,12 @@ func envHash(env []string) string {
 }
 
 // ensureLocked returns the session for s.req.Key, starting it if needed. A
-// listed session that has ended is replaced (unless a turn still owns it).
-// An idle session bound to another conversation (s.req.SessionID is neither
-// the id it was started with nor the one it reported) or with another
-// fingerprint is replaced; a busy one gives ReasonBusy. The mode is not part
-// of this: Ask changes it on the live session. m.mu is held.
+// listed session that has ended is replaced, and so is one bound to another
+// conversation (s.req.SessionID is neither the id it was started with nor
+// the one it reported) or with another fingerprint. The caller holds the
+// key's turn (or, for Warm, checked that nobody does), so the session is
+// idle. The mode is not part of this: Ask changes it on the live session.
+// m.mu is held.
 func (m *Manager) ensureLocked(s spawnSpec) (*warmProc, *End) {
 	if m.closed {
 		return nil, &End{Reason: ReasonShuttingDown}
@@ -260,10 +348,8 @@ func (m *Manager) ensureLocked(s spawnSpec) (*warmProc, *End) {
 	if p != nil {
 		differs := req.SessionID != p.sessionID && req.SessionID != p.spawnID || p.fp != s.fp
 		switch {
-		case p.busy && differs:
-			return nil, &End{Reason: ReasonBusy}
-		case p.busy:
-			return p, nil
+		case p.busy: // cannot happen: busy only while an ask holds the turn
+			return nil, &End{Reason: ReasonInternal}
 		case p.hasExited(), differs:
 			m.dropAndStopLocked(p)
 			p = nil
@@ -349,6 +435,12 @@ func (m *Manager) closeSession(p *warmProc) error {
 // Warm makes sure a session exists for req.Key (starting or replacing it as
 // Ask would) and returns without waiting for the backend to initialise.
 //
+// While an ask holds the conversation's turn (one runs or waits) Warm
+// changes nothing and answers OK with ReasonBusy: the asks run in order,
+// and each replaces the session when it is idle and differs, as Ask always
+// does. (The client then forgets a pending id it just made up: the running
+// turn uses another one.)
+//
 // Warm never changes the mode of an existing session: an unverified change
 // could leave a turn running in the wrong mode, and only the ask owning the
 // session may wait for the backend's confirmation. A differing mode is
@@ -361,17 +453,25 @@ func (m *Manager) Warm(req Request) End {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return End{Reason: ReasonShuttingDown}
+	}
+	if m.queues[req.Key] != nil {
+		if p := m.procs[req.Key]; p != nil {
+			return End{OK: true, Reason: ReasonBusy, SessionID: p.sessionID}
+		}
+		return End{OK: true, Reason: ReasonBusy}
+	}
 	p, end := m.ensureLocked(s)
 	if end != nil {
 		return *end
 	}
-	if !p.busy {
-		p.lastUsed = m.o.Now()
-	}
+	p.lastUsed = m.o.Now()
 	return End{OK: true, SessionID: p.sessionID}
 }
 
-// Drop stops and forgets key's session if it is idle.
+// Drop stops and forgets key's session if it is idle (no ask holds or
+// waits for the conversation's turn; else ReasonBusy).
 func (m *Manager) Drop(key string) End {
 	if key == "" {
 		return badRequest("missing key")
@@ -380,10 +480,10 @@ func (m *Manager) Drop(key string) End {
 	defer m.mu.Unlock()
 	p := m.procs[key]
 	switch {
+	case m.queues[key] != nil:
+		return End{Reason: ReasonBusy}
 	case p == nil:
 		return End{OK: true, Reason: ReasonNotRunning}
-	case p.busy:
-		return End{Reason: ReasonBusy}
 	}
 	m.dropAndStopLocked(p)
 	return End{OK: true}
@@ -394,7 +494,8 @@ func (m *Manager) Drop(key string) End {
 const reasonClientGone = "client gone"
 
 // Ask runs one turn on req.Key's warm session, calling emit for every event
-// as it arrives. If ctx ends (client gone) or emit fails, the turn is
+// as it arrives. Turns of one conversation run one at a time, in arrival
+// order: Ask first waits for the turns before it (until ctx ends). If ctx ends (client gone) or emit fails, the turn is
 // interrupted and drained; the session stays warm. See End for the result.
 //
 // Mode: if the session runs in another mode, Ask changes it and waits
@@ -410,29 +511,44 @@ const reasonClientGone = "client gone"
 // End{Reason: ReasonUnknownSession} is returned; the client then forgets the
 // stored id and retries with a new preset id, like the cold path.
 func (m *Manager) Ask(ctx context.Context, req Request, emit func(event.Event) error) End {
-	return m.ask(ctx, req, nil, nil, emit)
+	return m.ask(ctx, req, askHooks{}, emit)
 }
 
-// ask is Ask with two callbacks: accepted, called once the request is valid
-// and the session slot is reserved (before any backend start-up or mode
-// change), and sent, called right before the turn is sent to the backend.
-// If either fails, nothing is sent to the backend.
-func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() error, emit func(event.Event) error) End {
+// askHooks are the callbacks of an ask besides its events (nil ones are
+// skipped). If one fails, nothing is sent to the backend.
+type askHooks struct {
+	// queued: the request is valid but another turn of the conversation
+	// runs (or waits); this one waits for it. Not called otherwise.
+	queued func() error
+	// accepted: the ask holds the conversation's turn and its session slot
+	// is reserved (before any backend start-up or mode change). turn
+	// identifies it for InterruptTurn.
+	accepted func(turn uint64) error
+	// sent: right before the turn is sent to the backend.
+	sent func() error
+}
+
+// ask is Ask with hooks.
+func (m *Manager) ask(ctx context.Context, req Request, hk askHooks, emit func(event.Event) error) End {
+	accepted, sent := hk.accepted, hk.sent
 	s, end := m.prepare(req)
 	if end != nil {
 		return *end
 	}
+	if end := m.takeTurn(ctx, req.Key, hk.queued); end != nil {
+		return *end
+	}
+	// runs after endTurn below: the next ask finds the session idle
+	defer m.releaseTurn(req.Key)
 	m.mu.Lock()
 	p, end := m.ensureLocked(s)
 	if end != nil {
 		m.mu.Unlock()
 		return *end
 	}
-	if p.busy {
-		m.mu.Unlock()
-		return End{Reason: ReasonBusy}
-	}
-	m.beginLocked(p)
+	m.nextTurn++
+	turn := m.nextTurn
+	m.beginLocked(p, turn)
 	needMode := p.mode != req.Mode
 	m.mu.Unlock()
 	defer func() {
@@ -441,7 +557,7 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() er
 		}
 	}()
 	if accepted != nil {
-		if err := accepted(); err != nil {
+		if err := accepted(turn); err != nil {
 			return End{Reason: reasonClientGone}
 		}
 	}
@@ -473,8 +589,9 @@ func (m *Manager) ask(ctx context.Context, req Request, accepted, sent func() er
 	return m.runTurn(ctx, p, req.Prompt, emit)
 }
 
-func (m *Manager) beginLocked(p *warmProc) {
+func (m *Manager) beginLocked(p *warmProc, turn uint64) {
 	p.busy, p.turnSent, p.interrupting, p.killed = true, false, false, false
+	p.turn = turn
 	p.turnDone = make(chan struct{})
 }
 
@@ -525,6 +642,7 @@ func (m *Manager) changeMode(p *warmProc, s spawnSpec) (*warmProc, *End) {
 	resume := p.resumed || p.turns > 0
 	sid := p.sessionID
 	interrupted := p.interrupting
+	turn := p.turn
 	p.busy = false
 	close(p.turnDone)
 	m.dropAndStopLocked(p)
@@ -544,7 +662,7 @@ func (m *Manager) changeMode(p *warmProc, s spawnSpec) (*warmProc, *End) {
 		return nil, &e
 	}
 	m.procs[np.key] = np
-	m.beginLocked(np)
+	m.beginLocked(np, turn)
 	return np, nil
 }
 
@@ -571,7 +689,7 @@ func (m *Manager) runTurn(ctx context.Context, p *warmProc, prompt string, emit 
 		select {
 		case <-done:
 			done, emitting = nil, false
-			m.interruptTurn(p)
+			m.interruptTurn(p, 0)
 		case e, ok := <-events:
 			if !ok {
 				events = nil
@@ -593,7 +711,7 @@ func (m *Manager) runTurn(ctx context.Context, p *warmProc, prompt string, emit 
 					emitting = false
 					if done != nil {
 						done = nil
-						m.interruptTurn(p)
+						m.interruptTurn(p, 0)
 					}
 				}
 			}
@@ -642,10 +760,10 @@ func (m *Manager) died(p *warmProc) End {
 // turn was handed to the session the interrupt is held back: either the
 // pre-send check sees it and no turn is sent, or runTurn sends it right
 // after the turn (a backend ignores an interrupt that precedes its turn).
-// It never blocks the caller.
-func (m *Manager) interruptTurn(p *warmProc) {
+// turn != 0 limits it to that turn. It never blocks the caller.
+func (m *Manager) interruptTurn(p *warmProc, turn uint64) {
 	m.mu.Lock()
-	if !p.busy || p.interrupting {
+	if !p.busy || p.interrupting || turn != 0 && p.turn != turn {
 		m.mu.Unlock()
 		return
 	}
@@ -679,15 +797,20 @@ func (m *Manager) interruptTurn(p *warmProc) {
 }
 
 // Interrupt interrupts the turn running on key, if any.
-func (m *Manager) Interrupt(key string) End {
+func (m *Manager) Interrupt(key string) End { return m.InterruptTurn(key, 0) }
+
+// InterruptTurn interrupts the turn running on key if it is turn (the id
+// its ask was accepted with; 0: whichever runs). An interrupt that arrives
+// after its turn ended never reaches the next queued turn.
+func (m *Manager) InterruptTurn(key string, turn uint64) End {
 	m.mu.Lock()
 	p := m.procs[key]
-	busy := p != nil && p.busy
+	busy := p != nil && p.busy && (turn == 0 || p.turn == turn)
 	m.mu.Unlock()
 	if !busy {
 		return End{OK: true, Reason: ReasonNotRunning}
 	}
-	m.interruptTurn(p)
+	m.interruptTurn(p, turn)
 	return End{OK: true}
 }
 
@@ -727,6 +850,9 @@ func (m *Manager) requestStop() { m.stop1.Do(func() { close(m.stopc) }) }
 func (m *Manager) shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.closed {
+		close(m.closedc)
+	}
 	m.closed = true
 	for _, p := range m.procs {
 		m.dropAndStopLocked(p)

@@ -228,7 +228,7 @@ func (s *server) handle(nc net.Conn) {
 	case OpAsk:
 		s.ask(c, br, req)
 	case OpInterrupt:
-		c.end(s.m.Interrupt(req.Key))
+		c.end(s.m.InterruptTurn(req.Key, req.Turn))
 	case OpDrop:
 		c.end(s.m.Drop(req.Key))
 	case OpStatus:
@@ -243,7 +243,9 @@ func (s *server) handle(nc net.Conn) {
 	}
 }
 
-// ask streams one turn: {"accepted":true} once the slot is reserved,
+// ask streams one turn: {"queued":true} at once if another turn of the
+// conversation runs or waits, {"accepted":true,"turn":N} once its turn
+// starts and the slot is reserved,
 // {"sent":true} right before the turn is written to the backend, the
 // events, then End. Anything the client sends after its request, or the
 // client closing its end (including a half-close), counts as a disconnect
@@ -258,9 +260,12 @@ func (s *server) ask(c *conn, br *bufio.Reader, req Request) {
 		_, _ = br.ReadByte()
 		cancel()
 	}()
-	accepted := func() error { return c.send(Frame{Accepted: true}) }
-	sent := func() error { return c.send(Frame{Sent: true}) }
-	end := s.m.ask(ctx, req, accepted, sent, func(e event.Event) error {
+	hooks := askHooks{
+		queued:   func() error { return c.send(Frame{Queued: true}) },
+		accepted: func(turn uint64) error { return c.send(Frame{Accepted: true, Turn: turn}) },
+		sent:     func() error { return c.send(Frame{Sent: true}) },
+	}
+	end := s.m.ask(ctx, req, hooks, func(e event.Event) error {
 		f, err := EncodeEvent(e)
 		if err != nil || f == nil {
 			return nil // nothing the client could decode; skip it

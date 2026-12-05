@@ -236,17 +236,6 @@ func runAskTurn(env Env, args []string) int {
 		return rc
 	}
 	cfg, name, be, mode, bin, st, key := tg.cfg, tg.name, tg.be, tg.mode, tg.bin, tg.st, tg.key
-	var err error
-	timeout := env.LockTimeout
-	if timeout == 0 {
-		timeout = session.DefaultLockTimeout
-	}
-	unlock, err := st.Lock(ctx, key, timeout)
-	if err != nil {
-		errf("cli-agent: %v", err) // ErrBusy: "conversation busy in another shell"
-		return exitBackendErr
-	}
-	defer unlock()
 
 	prompt := o.msg
 	if cfg.Context.Enabled {
@@ -290,22 +279,27 @@ func runAskTurn(env Env, args []string) int {
 		fmt.Fprintln(out, s)
 	}
 
-	stored, hasStored, err := st.Get(key)
-	if err != nil {
-		errf("cli-agent: %v", err)
-		return exitBackendErr
-	}
-
-	req := backend.Request{Prompt: prompt, Mode: mode}
-	req.Model, req.NoMCP = modelAndMCP(cfg, name)
-	pendingID := ""
-	if hasStored {
-		// TODO(M3): honour ModeChangeOnResume (start a new session when the
-		// backend cannot change mode on resume and the mode differs).
-		req.SessionID, req.Resume = stored, true
-	} else if be.SessionStyle() == backend.Preset {
-		// an id `warm` preset for this conversation (a new session)
-		pendingID, _, _ = st.Get(pendingKey(key))
+	var stored, pendingID string
+	var req backend.Request
+	// load reads the conversation's stored (or pending) id into req.
+	load := func() error {
+		var hasStored bool
+		var err error
+		if stored, hasStored, err = st.Get(key); err != nil {
+			return err
+		}
+		req = backend.Request{Prompt: prompt, Mode: mode}
+		req.Model, req.NoMCP = modelAndMCP(cfg, name)
+		pendingID = ""
+		if hasStored {
+			// TODO(M3): honour ModeChangeOnResume (start a new session when the
+			// backend cannot change mode on resume and the mode differs).
+			req.SessionID, req.Resume = stored, true
+		} else if be.SessionStyle() == backend.Preset {
+			// an id `warm` preset for this conversation (a new session)
+			pendingID, _, _ = st.Get(pendingKey(key))
+		}
+		return nil
 	}
 	// remember stores id as the conversation's and clears any pending id.
 	remember := func(id string) error {
@@ -315,11 +309,34 @@ func runAskTurn(env Env, args []string) int {
 	}
 
 	if useDaemon(env, be) {
+		if err := load(); err != nil {
+			errf("cli-agent: %v", err)
+			return exitBackendErr
+		}
 		wa := &warmAsk{env: env, tg: tg, req: req, stored: stored, pendingID: pendingID,
 			r: r, out: out, status: status, color: color, sigs: sigs, note: note, remember: remember}
 		if rc, fallback := wa.run(); !fallback {
 			return rc
 		}
+	}
+
+	// The conversation lock serialises cold runs only. On the warm path the
+	// daemon is the queue: turns of a conversation run one at a time there,
+	// so a second shell's ask waits its turn instead of failing (spec §12.2).
+	timeout := env.LockTimeout
+	if timeout == 0 {
+		timeout = session.DefaultLockTimeout
+	}
+	unlock, err := st.Lock(ctx, key, timeout)
+	if err != nil {
+		errf("cli-agent: %v", err) // ErrBusy: "conversation busy in another shell"
+		return exitBackendErr
+	}
+	defer unlock()
+	// read again under the lock (the warm attempt may have changed it)
+	if err := load(); err != nil {
+		errf("cli-agent: %v", err)
+		return exitBackendErr
 	}
 
 	inUseRetried := false

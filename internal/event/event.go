@@ -1,7 +1,7 @@
 // Package event defines the backend-neutral events a renderer consumes.
 package event
 
-// Event is one of Text, Tool, Denied, Error, Session, Status or Done.
+// Event is one of Text, Tool, Denied, Error, Session, Status, Usage or Done.
 //
 // Turn contract: a backend's Parse emits exactly one terminal event per turn,
 // Done on success or Error on failure, after any Denied. The turn ends when
@@ -68,6 +68,13 @@ type Error struct {
 // Session reports the backend session id; it renders nothing.
 type Session struct{ ID string }
 
+// Usage reports the turn's prompt-cache token counts (from the backend's
+// final result, cumulative for the turn). It renders nothing by itself and
+// is optional: backends may never emit it.
+type Usage struct {
+	CacheRead, CacheWrite int
+}
+
 // Done marks the successful end of the turn (terminal; no Error follows).
 type Done struct{}
 
@@ -78,3 +85,4 @@ func (Error) isEvent()   {}
 func (Session) isEvent() {}
 func (Done) isEvent()    {}
 func (Status) isEvent()  {}
+func (Usage) isEvent()   {}
