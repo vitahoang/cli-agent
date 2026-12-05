@@ -5,8 +5,11 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -277,7 +280,7 @@ func TestNeedsUpgrade(t *testing.T) {
 		want  bool
 	}{
 		{"same build", rel("1.0", "/a", t0), rel("1.0", "/a", t0), false},
-		{"daemon reports no build (older)", rel("1.0", "/a", t0), Build{}, true},
+		{"the daemon cannot tell its executable", rel("1.0", "/a", t1), Build{Version: "0.9", PID: 7}, false},
 		{"we cannot tell who we are", Build{}, rel("1.0", "/a", t0), false},
 		{"rebuilt in place (dev)", rel("dev", "/a", t1), rel("dev", "/a", t0), true},
 		{"rebuilt in place, new version", rel("1.1", "/a", t1), rel("1.0", "/a", t0), true},
@@ -285,11 +288,98 @@ func TestNeedsUpgrade(t *testing.T) {
 		{"same file time, other version", rel("1.1", "/a", t0), rel("1.0", "/a", t0), true},
 		{"dev build at another path", rel("dev", "/b", t1), rel("dev", "/a", t0), false},
 		{"dev build vs a release elsewhere", rel("dev", "/b", t1), rel("1.0", "/a", t0), false},
-		{"release, another path, other version", rel("1.1", "/b", t0), rel("1.0", "/a", t1), true},
-		{"release, another path, same version", rel("1.0", "/b", t1), rel("1.0", "/a", t0), false},
+		{"release elsewhere, ours newer", rel("1.1", "/b", t0), rel("1.0", "/a", t1), true},
+		{"release elsewhere, ours older (no ping-pong)", rel("1.0", "/b", t1), rel("1.1", "/a", t0), false},
+		{"release elsewhere, same version", rel("1.0", "/b", t1), rel("1.0", "/a", t0), false},
+		{"release elsewhere, numeric order", rel("v1.10.0", "/b", t0), rel("1.2.0", "/a", t0), true},
+		{"release elsewhere, numeric order reversed", rel("1.2.0", "/b", t0), rel("v1.10.0", "/a", t0), false},
+		{"release elsewhere, ours the release of their rc", rel("1.1.0", "/b", t0), rel("1.1.0-rc1", "/a", t0), true},
+		{"release elsewhere, ours an rc of their release", rel("1.1.0-rc1", "/b", t0), rel("1.1.0", "/a", t0), false},
+		{"release elsewhere, ours a newer rc", rel("1.1.0-rc2", "/b", t0), rel("1.1.0-rc1", "/a", t0), true},
+		{"release elsewhere, daemon a dev build", rel("1.0", "/b", t0), rel("dev", "/a", t0), false},
+		{"release elsewhere, unparsable", rel("nightly", "/b", t1), rel("1.0", "/a", t0), false},
 	} {
 		if got := NeedsUpgrade(c.me, c.d); got != c.want {
 			t.Errorf("%s: got %v", c.name, got)
 		}
+	}
+}
+
+// A daemon reporting no build predates the upgrade op: it is older. One
+// that reports a build but could not tell its executable is not replaced
+// on every command.
+func TestProbeStale(t *testing.T) {
+	me := Build{Version: "1.0", Exe: "/a", ModTime: time.Unix(1700000000, 0)}
+	r, err := probeWith(t, `{"status":{"processes":[]}}`+"\n"+`{"end":{"ok":true}}`)
+	if err != nil || !r.Stale(me) {
+		t.Fatalf("no build: %+v %v", r, err)
+	}
+	r, err = probeWith(t, `{"status":{"processes":[],"build":{"version":"0.9","exe":"","mtime":"0001-01-01T00:00:00Z","pid":7}}}`+"\n"+`{"end":{"ok":true}}`)
+	if err != nil || r.Stale(me) {
+		t.Fatalf("build without exe: %+v %v", r, err)
+	}
+}
+
+// An upgrade that lands after an ask took its conversation's turn but
+// before the turn started: the ask starts nothing (no session either) and
+// is held like any other (with a queued frame), then told to retry.
+func TestUpgradeAfterTakeTurnStartsNothing(t *testing.T) {
+	s := serveMem(t, "ok")
+	s.m.afterTakeTurn = func() { s.m.Upgrade() }
+	a := s.ask("k", "one")
+	a.wait(t)
+	if a.err != nil || a.end.Reason != ReasonUpgrading || closed(a.accepted) || s.b.spawned() != 0 {
+		t.Fatalf("end=%+v err=%v accepted=%v spawned=%d", a.end, a.err, closed(a.accepted), s.b.spawned())
+	}
+	if !closed(a.queued) {
+		t.Fatal("held without a queued frame: the client would take the daemon for wedged")
+	}
+	if !s.exited(5 * time.Second) {
+		t.Fatal("the daemon did not exit")
+	}
+}
+
+// A daemon finishing its drain has closed its socket but still holds the
+// daemon lock while its processes stop: Ensure keeps polling (up to
+// RestartWait) instead of giving up after its usual wait.
+func TestEnsureWaitsWhileDaemonLockHeld(t *testing.T) {
+	dir := shortDir(t)
+	sock := filepath.Join(dir, "daemon.sock")
+	lock, err := os.OpenFile(filepath.Join(dir, LockName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan net.Listener, 1)
+	t.Cleanup(func() {
+		select {
+		case ln := <-served:
+			ln.Close()
+		case <-time.After(3 * time.Second):
+		}
+	})
+	spawn := func() error {
+		go func() { // the successor listens once the old daemon lets go
+			time.Sleep(1500 * time.Millisecond)
+			lock.Close()
+			ln, err := Listen(sock)
+			if err != nil {
+				return
+			}
+			served <- ln
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		return nil
+	}
+	if err := EnsureWithin(context.Background(), sock, spawn, time.Second); err != nil {
+		t.Fatalf("Ensure gave up while the old daemon was stopping: %v", err)
 	}
 }

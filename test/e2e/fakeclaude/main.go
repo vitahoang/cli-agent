@@ -173,6 +173,22 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 		os.Exit(0) // stdin closed while waiting
 	}
 
+	if strings.HasPrefix(msg, "hold") {
+		// "HOLD started", then nothing until the file $FAKE_RELEASE exists,
+		// then "HOLD done" and the end of the turn: a reply that streams for
+		// exactly as long as a test needs.
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_start", "index": 0, "content_block": obj{"type": "text", "text": ""}}, "session_id": sid})
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": "HOLD started\n"}}, "session_id": sid})
+		for {
+			if _, err := os.Stat(os.Getenv("FAKE_RELEASE")); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": "HOLD done\n"}}, "session_id": sid})
+		emit(obj{"type": "result", "subtype": "success", "is_error": false, "session_id": sid, "result": "hold done"})
+		return
+	}
 	if strings.HasPrefix(msg, "drip") {
 		// 30 text lines over ~3 s, then a tool call, then 3 s of silence
 		// (status line spinning), then the end of the turn.

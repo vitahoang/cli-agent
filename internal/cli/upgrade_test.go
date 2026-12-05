@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,4 +293,75 @@ func TestAskNewerProtocolDaemonRunsColdWithNotice(t *testing.T) {
 	if len(w.spawns()) != 0 {
 		t.Fatalf("spawns %d", len(w.spawns()))
 	}
+}
+
+// A hung daemon (it takes the connection and never answers) costs the
+// status probe's timeout once, then the ask runs cold at once: it is not
+// also sent to the daemon to wait for its accept timeout.
+func TestAskHungDaemonRunsColdQuickly(t *testing.T) {
+	// a long accept timeout: waiting for it too would be unmistakable
+	acceptTimeout = 10 * time.Second
+	t.Cleanup(func() { acceptTimeout = daemon.DefaultAcceptTimeout })
+	a := newAskEnv(t)
+	var mu sync.Mutex
+	var ops []string
+	useFakeDaemon(t, a, func(line string, c net.Conn) {
+		defer c.Close()
+		if _, rest, ok := strings.Cut(line, `"op":"`); ok {
+			op, _, _ := strings.Cut(rest, `"`)
+			mu.Lock()
+			ops = append(ops, op)
+			mu.Unlock()
+		}
+		time.Sleep(10 * time.Second) // says nothing
+	})
+	start := time.Now()
+	if rc := a.run("ask", "--mode", "manual", "--", "hi"); rc != 0 || len(a.calls(t)) != 1 {
+		t.Fatalf("rc=%d cold=%d err=%s", rc, len(a.calls(t)), a.err.String())
+	}
+	if d := time.Since(start); d > 6*time.Second { // the probe's 2 s plus the cold run
+		t.Fatalf("took %v against a hung daemon", d)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, op := range ops {
+		if op == daemon.OpAsk {
+			t.Fatalf("the ask was sent to the hung daemon too: %v", ops)
+		}
+	}
+	if !strings.Contains(a.err.String(), "did not respond") {
+		t.Fatalf("err=%q", a.err.String())
+	}
+}
+
+// The most common upgrade: the daemon of an older build is idle, holding a
+// warm process. The next ask drains it (nothing to finish), and is answered
+// warm by a new daemon of this build; the old daemon and its process are
+// gone.
+func TestAskReplacesIdleOlderDaemon(t *testing.T) {
+	w := newWarmEnv(t, "t1")
+	w.startDaemonAs(t, "0.9")
+	old := w.daemonBuild(t)
+	end, err := daemon.Client{Socket: w.sock}.Warm(context.Background(), daemon.Request{Key: w.key(), Backend: "claude",
+		Mode: "manual", SessionID: "44444444-4444-4444-8444-444444444444", Cwd: w.home, Env: os.Environ(), Settings: w.settings()})
+	if err != nil || !end.OK {
+		t.Fatalf("warm %+v %v", end, err)
+	}
+	eventuallyT(t, "the old warm process", func() bool { return len(w.spawns()) == 1 })
+	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
+		t.Fatalf("rc=%d err=%s", rc, w.err.String())
+	}
+	if !strings.Contains(w.out.String(), "Got it: plum.") || strings.Contains(w.err.String(), "unavailable") {
+		t.Fatalf("out=%q err=%q", w.out.String(), w.err.String())
+	}
+	now := w.daemonBuild(t)
+	if now.PID == old.PID || now.Version != "dev" || len(w.spawns()) != 2 {
+		t.Fatalf("old %+v now %+v spawns %d", old, now, len(w.spawns()))
+	}
+	// the old daemon exits right after releasing its lock (and is reaped by
+	// startDaemonAs); its process ended before that
+	if syscall.Kill(w.spawnPID(), 0) == nil {
+		t.Fatalf("the old warm process %d still runs", w.spawnPID())
+	}
+	eventuallyT(t, "the old daemon to exit", func() bool { return syscall.Kill(old.PID, 0) != nil })
 }

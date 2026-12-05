@@ -11,6 +11,19 @@ type ProbeResult struct {
 	Processes int   // warm processes it holds (0 if it refused our version)
 	Build     Build // zero when the daemon does not report one (older daemons)
 	Draining  bool  // it is draining for an upgrade
+	// ReportsBuild: status carried a build (daemons before the upgrade op
+	// send none).
+	ReportsBuild bool
+}
+
+// Stale reports whether a client built as me should replace this daemon
+// (same protocol): one that reports no build at all predates the upgrade
+// op and is older; otherwise NeedsUpgrade decides.
+func (p ProbeResult) Stale(me Build) bool {
+	if !p.ReportsBuild {
+		return true
+	}
+	return NeedsUpgrade(me, p.Build)
 }
 
 // Probe asks a running daemon for its protocol version and build. It never
@@ -37,7 +50,7 @@ func (c Client) ProbeContext(ctx context.Context) (ProbeResult, error) {
 	}
 	r := ProbeResult{Version: Version, Processes: len(st.Processes), Draining: st.Draining}
 	if st.Build != nil {
-		r.Build = *st.Build
+		r.Build, r.ReportsBuild = *st.Build, true
 	}
 	return r, nil
 }

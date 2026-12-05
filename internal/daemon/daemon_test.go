@@ -292,9 +292,19 @@ func TestBackendDiesMidTurn(t *testing.T) {
 func TestClientDisconnectInterrupts(t *testing.T) {
 	h := newHarness(t, "slow,t1")
 	c, r := h.conn(h.ask("long"))
-	if _, err := ReadFrame(r); err != nil {
-		t.Fatal(err)
+	// Close only once the turn reached the backend: a client gone before
+	// that (e.g. right after accepted) gets no turn at all, so there would
+	// be nothing to interrupt (the daemon's pre-send checks).
+	for {
+		f, err := ReadFrame(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.Sent {
+			break
+		}
 	}
+	eventually(t, "the turn on stdin", func() bool { return h.stdinHas("long") })
 	c.Close()
 	eventually(t, "interrupt on stdin", func() bool { return h.stdinHas(`"subtype":"interrupt"`) })
 	eventually(t, "turn end", func() bool {

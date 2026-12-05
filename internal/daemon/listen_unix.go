@@ -44,10 +44,14 @@ func Listen(path string) (net.Listener, error) {
 }
 
 // lockWait is how long listen waits for the daemon lock while no daemon
-// answers on the socket: a daemon that is stopping (a version-mismatch
-// restart) closes its socket first and releases the lock only after its
-// warm processes are stopped (a few seconds at most).
-var lockWait = 3 * time.Second
+// answers on the socket: a daemon that is stopping (a stop, or the end of
+// an upgrade's drain) closes its socket first and releases the lock only
+// after its warm processes have ended, which it waits for up to
+// sessionsGoneWait (5 s; Claude's processes end within their 2 s grace
+// period plus the kill). 7 s covers that with room for the rest of its
+// shutdown; it is only ever spent while a daemon holds the lock without
+// answering.
+var lockWait = 7 * time.Second
 
 // flockWaiting takes the exclusive daemon lock. Held by another process, it
 // gives ErrRunning at once if a daemon answers on path, else retries for up

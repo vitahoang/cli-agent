@@ -37,12 +37,16 @@ func Ensure(ctx context.Context, socket string, spawn func() error) error {
 	return EnsureWithin(ctx, socket, spawn, spawnWait)
 }
 
-// RestartWait is how long EnsureWithin should poll after stopping a daemon
-// (version-mismatch restart): the new daemon may wait up to lockWait for
-// the old one to release the daemon lock.
-const RestartWait = 4 * time.Second
+// RestartWait is how long EnsureWithin polls while an old daemon is still
+// stopping (after a stop, at the end of an upgrade's drain): the new daemon
+// may wait up to lockWait (7 s) for the old one to release the daemon lock.
+const RestartWait = 8 * time.Second
 
-// EnsureWithin is Ensure polling a freshly spawned daemon for up to wait.
+// EnsureWithin is Ensure polling a freshly spawned daemon for up to wait,
+// or up to RestartWait while the daemon lock is held (an old daemon that
+// closed its socket is still stopping its processes, or the new one is
+// about to listen): giving up then would run the turn cold next to a
+// process that may still hold its session.
 func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait time.Duration) error {
 	if c, err := Dial(socket); err == nil {
 		c.Close()
@@ -64,14 +68,15 @@ func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait t
 	if err := spawn(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(wait)
+	start := time.Now()
+	deadline := start.Add(wait)
 	for {
 		c, err := Dial(socket)
 		if err == nil {
 			c.Close()
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if now := time.Now(); now.After(deadline) && (now.After(start.Add(RestartWait)) || !daemonLockHeld(dir)) {
 			return fmt.Errorf("daemon did not start: %w", err)
 		}
 		select {
@@ -127,7 +132,7 @@ func (c Client) Ask(ctx context.Context, req Request, h AskHandler) (End, error)
 	req.V = Version
 	conn, err := Dial(c.Socket)
 	if err != nil {
-		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+		return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -201,7 +206,7 @@ func (c Client) Stop() error {
 func (c Client) simple(ctx context.Context, req Request, onFrame func(Frame) error) (End, error) {
 	conn, err := Dial(c.Socket)
 	if err != nil {
-		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+		return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(shortTimeout))
@@ -214,7 +219,7 @@ func (c Client) simple(ctx context.Context, req Request, onFrame func(Frame) err
 // accepted), then reads frames without a deadline until the end frame.
 func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 	if err := writeLine(conn, req); err != nil {
-		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+		return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 	}
 	t := c.AcceptTimeout
 	if t <= 0 {
@@ -229,7 +234,7 @@ func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 			if first && errors.As(err, &ne) && ne.Timeout() {
 				return End{}, ErrNotAccepted
 			}
-			return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+			return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 		}
 		if first {
 			_ = conn.SetReadDeadline(time.Time{})
@@ -260,13 +265,13 @@ func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 // exchange writes req and reads frames until the end frame.
 func exchange(conn net.Conn, req Request, onFrame func(Frame) error) (End, error) {
 	if err := writeLine(conn, req); err != nil {
-		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+		return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 	}
 	br := bufio.NewReader(conn)
 	for {
 		f, err := ReadFrame(br)
 		if err != nil {
-			return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
+			return End{}, fmt.Errorf("%w: %w", ErrConnection, err)
 		}
 		if f.End != nil {
 			return *f.End, nil

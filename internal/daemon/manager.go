@@ -36,9 +36,10 @@ const (
 	DefaultDrainTimeout = 10 * time.Minute
 	// sessionsGoneWait bounds how long a stopping daemon waits for its
 	// sessions' processes to end before it answers the asks it held and
-	// releases its lock (Close kills a process group after its grace
-	// period, so this is a backstop).
-	sessionsGoneWait = 15 * time.Second
+	// releases its lock. Close kills a process group after its grace period
+	// (Claude: 2 s after stdin closed), so this is a backstop. It must stay
+	// below lockWait, which a successor spends waiting for the lock.
+	sessionsGoneWait = 5 * time.Second
 )
 
 // Options configures a Manager (and the Serve loop that runs it). Zero values
@@ -101,6 +102,9 @@ type Manager struct {
 	drainc   chan struct{}
 	drainedc chan struct{}
 	drained  bool
+
+	// afterTakeTurn (tests) runs right after an ask took its turn.
+	afterTakeTurn func()
 
 	wg    sync.WaitGroup // background goroutines (waiters, closers, watchdogs)
 	stopc chan struct{}  // closed by the stop op
@@ -602,9 +606,20 @@ func (m *Manager) ask(ctx context.Context, req Request, hk askHooks, emit func(e
 	if end := m.takeTurn(ctx, req.Key, hk.queued); end != nil {
 		return *end
 	}
+	if m.afterTakeTurn != nil {
+		m.afterTakeTurn()
+	}
+	m.mu.Lock()
+	if m.draining {
+		// the upgrade came after we took the turn but before it started:
+		// start nothing here (not even a session); hold like any other
+		// (queued again so the client applies no accept timeout)
+		m.releaseTurnLocked(req.Key)
+		m.mu.Unlock()
+		return *m.hold(ctx, hk.queued)
+	}
 	// runs after endTurn below: the next ask finds the session idle
 	defer m.releaseTurn(req.Key)
-	m.mu.Lock()
 	p, end := m.ensureLocked(s)
 	if end != nil {
 		m.mu.Unlock()

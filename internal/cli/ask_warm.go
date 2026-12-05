@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -546,13 +547,27 @@ type daemonCheck struct {
 // error, an early v3 one with bad_request) is stopped instead, once, and a
 // new one started (restartDaemon). A daemon already draining is left to it.
 // A probe that fails is ignored (the request itself finds out), except one
-// the daemon does not answer within acceptTimeout: errWedged.
+// the daemon does not answer in time (its control-request deadline, or
+// acceptTimeout if shorter): errWedged, so the ask runs cold at once
+// instead of also waiting for the daemon's accept timeout.
+//
+//	daemon says                          → client does
+//	no answer in time                    → cold now (errWedged)
+//	other probe error                    → send the request; it finds out
+//	newer protocol                       → cold, one dim notice; never replaced
+//	draining                             → send the request: held, then retried on the successor
+//	upgrade already sent by this command → send the request
+//	same protocol, not Stale             → send the request
+//	older protocol, or Stale             → upgrade (once); then send the request
+//	  upgrade refused (v2, early v3)     → stop (once) + start a new daemon
+//	  upgrade: version error, newer      → cold, one dim notice
 func checkDaemon(cl daemon.Client, spawn func() error, dc *daemonCheck) (cold string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), acceptTimeout)
 	pr, err := cl.ProbeContext(ctx)
 	cancel()
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var ne net.Error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
 			return "", errWedged
 		}
 		return "", nil
@@ -563,7 +578,7 @@ func checkDaemon(cl daemon.Client, spawn func() error, dc *daemonCheck) (cold st
 		return newer(pr.Version), nil
 	case pr.Draining, dc.upgraded:
 		return "", nil
-	case pr.Version == daemon.Version && !daemon.NeedsUpgrade(dc.self, pr.Build):
+	case pr.Version == daemon.Version && !pr.Stale(dc.self):
 		return "", nil
 	}
 	dc.upgraded = true

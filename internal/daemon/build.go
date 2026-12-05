@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -53,28 +54,84 @@ func DevBuild(version string) bool {
 }
 
 // NeedsUpgrade reports whether a client built as me should replace a
-// daemon built as d, both speaking the same protocol (spec 2026-12-04
-// §12.7, §12.9):
+// daemon built as d, both speaking the same protocol, when the daemon
+// reports a build at all (one reporting none predates the upgrade op and is
+// replaced: ProbeResult.Stale) (spec 2026-12-04 §12.7, §12.9):
 //
-//   - a daemon that reports no build predates the upgrade op: replace it;
-//   - a client that cannot tell its own build replaces nothing;
+//   - either side cannot tell its executable: replace nothing (else it
+//     would be replaced on every command);
 //   - same executable path: replace when our file is newer than the one the
 //     daemon runs (a rebuild or reinstall in place), or as old but of
 //     another version; never when the daemon runs the newer file (we are
 //     the stale one: a client started before the rebuild);
 //   - another path: a dev build never replaces it (two checkouts would
-//     replace each other's daemon all day); a release build replaces a
-//     daemon of another version.
+//     replace each other's daemon all day); a release build replaces it
+//     only when its version is strictly newer by order (CompareVersions),
+//     so two installs of different versions never take turns replacing
+//     each other; equal or unparsable versions replace nothing.
 func NeedsUpgrade(me, d Build) bool {
 	switch {
-	case d.Exe == "":
-		return true
-	case me.Exe == "":
+	case me.Exe == "", d.Exe == "":
 		return false
 	case me.Exe == d.Exe:
 		return me.ModTime.After(d.ModTime) || me.ModTime.Equal(d.ModTime) && me.Version != d.Version
 	case DevBuild(me.Version):
 		return false
 	}
-	return me.Version != d.Version
+	c, ok := CompareVersions(me.Version, d.Version)
+	return ok && c > 0
+}
+
+// CompareVersions orders two release versions, semver-like: an optional
+// "v", dot-separated numbers (compared numerically, missing ones count as
+// 0), then an optional "-prerelease" (a version with one sorts before the
+// same one without; two prereleases compare as strings). "+build" metadata
+// is ignored. ok is false when either is not of that form.
+func CompareVersions(a, b string) (c int, ok bool) {
+	pa, ra, okA := parseVersion(a)
+	pb, rb, okB := parseVersion(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < max(len(pa), len(pb)); i++ {
+		var x, y int
+		if i < len(pa) {
+			x = pa[i]
+		}
+		if i < len(pb) {
+			y = pb[i]
+		}
+		if x != y {
+			if x < y {
+				return -1, true
+			}
+			return 1, true
+		}
+	}
+	switch {
+	case ra == rb:
+		return 0, true
+	case ra == "":
+		return 1, true
+	case rb == "":
+		return -1, true
+	}
+	return strings.Compare(ra, rb), true
+}
+
+func parseVersion(v string) (nums []int, pre string, ok bool) {
+	v = strings.TrimPrefix(v, "v")
+	v, _, _ = strings.Cut(v, "+")
+	v, pre, _ = strings.Cut(v, "-")
+	if v == "" {
+		return nil, "", false
+	}
+	for _, f := range strings.Split(v, ".") {
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 0 {
+			return nil, "", false
+		}
+		nums = append(nums, n)
+	}
+	return nums, pre, true
 }

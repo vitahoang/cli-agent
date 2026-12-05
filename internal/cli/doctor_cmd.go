@@ -189,7 +189,7 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		d := doctor.Daemon{Version: p.Version, Processes: p.Processes, Draining: p.Draining}
 		if p.Version == daemon.Version {
 			d.Build = describeBuild(p.Build)
-			d.Stale = daemon.NeedsUpgrade(daemon.SelfBuild(env.Version), p.Build)
+			d.Stale = p.Stale(daemon.SelfBuild(env.Version))
 		}
 		return d, err
 	}
