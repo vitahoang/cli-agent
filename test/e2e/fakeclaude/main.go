@@ -15,6 +15,10 @@
 // one line. A message starting with "slow" streams nothing until it is
 // interrupted; one starting with "nested" runs `cli-agent ask -- hi` like a
 // Bash tool call would and answers "NESTED exit=<status> <its stderr>".
+// "envprobe X" runs a Bash tool call `printf %s "${X-unset}"` the way Claude
+// Code would: through the PreToolUse hook of its --settings file (if any),
+// with the hook's updatedInput, under sh with this process's environment;
+// it answers "ENVPROBE X=<output>".
 //
 // Env:
 //
@@ -187,6 +191,9 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 	if strings.HasPrefix(msg, "nested") {
 		text = nested()
 	}
+	if name, ok := strings.CutPrefix(msg, "envprobe "); ok {
+		text = envprobe(strings.TrimSpace(name))
+	}
 	for _, l := range strings.Split(prompt, "\n") {
 		if loc, ok := strings.CutPrefix(l, "Shell location: "); ok {
 			text += " LOC<" + loc + ">"
@@ -232,4 +239,72 @@ func authStatus() {
 	}
 	emit(obj{"loggedIn": true, "authMethod": "claude.ai", "email": "someone@example.com"})
 	os.Exit(0)
+}
+
+// envprobe runs `printf %s "${NAME-unset}"` as a Bash tool call: the
+// PreToolUse hooks for Bash from the --settings file first (each gets the
+// hook JSON on stdin and may answer an updatedInput), then the command under
+// sh. Errors are part of the answer.
+func envprobe(name string) string {
+	command := `printf %s "${` + name + `-unset}"`
+	if path := argAfter("--settings"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "ENVPROBE settings: " + err.Error()
+		}
+		var st struct {
+			Hooks struct {
+				PreToolUse []struct {
+					Matcher string `json:"matcher"`
+					Hooks   []struct {
+						Type    string `json:"type"`
+						Command string `json:"command"`
+					} `json:"hooks"`
+				} `json:"PreToolUse"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(b, &st); err != nil {
+			return "ENVPROBE settings: " + err.Error()
+		}
+		for _, m := range st.Hooks.PreToolUse {
+			if m.Matcher != "Bash" {
+				continue
+			}
+			for _, h := range m.Hooks {
+				in, _ := json.Marshal(obj{"hook_event_name": "PreToolUse", "tool_name": "Bash",
+					"tool_input": obj{"command": command, "description": "probe"}})
+				cmd := exec.Command("sh", "-c", h.Command)
+				cmd.Stdin = strings.NewReader(string(in))
+				out, err := cmd.Output()
+				if err != nil {
+					return "ENVPROBE hook: " + err.Error()
+				}
+				if len(strings.TrimSpace(string(out))) == 0 {
+					continue
+				}
+				var res struct {
+					H struct {
+						PermissionDecision string `json:"permissionDecision"`
+						UpdatedInput       struct {
+							Command string `json:"command"`
+						} `json:"updatedInput"`
+					} `json:"hookSpecificOutput"`
+				}
+				if err := json.Unmarshal(out, &res); err != nil {
+					return "ENVPROBE hook output: " + err.Error()
+				}
+				if res.H.PermissionDecision != "" {
+					return "ENVPROBE hook decided " + res.H.PermissionDecision
+				}
+				if res.H.UpdatedInput.Command != "" {
+					command = res.H.UpdatedInput.Command
+				}
+			}
+		}
+	}
+	out, err := exec.Command("sh", "-c", command).Output()
+	if err != nil {
+		return "ENVPROBE run: " + err.Error()
+	}
+	return "ENVPROBE " + name + "=" + string(out)
 }

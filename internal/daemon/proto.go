@@ -7,7 +7,7 @@
 // is closed. One request per connection.
 //
 //	client → daemon (every request carries "v":3):
-//	  {"v":3,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
+//	  {"v":3,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…],"settings":…}
 //	  {"v":3,"op":"ask", …same fields…, "prompt":…}
 //	  {"v":3,"op":"interrupt","key":…,"turn":N}   (turn optional: 0/absent = whichever runs)
 //	  {"v":3,"op":"drop","key":…}
@@ -41,7 +41,9 @@
 // process is spawned with it (and its PATH locates the backend binary); a
 // later request whose env differs replaces an idle process. Absent, the
 // daemon's own environment is used. env is never logged nor reported by
-// status.
+// status. "settings" (optional, absolute path) is a settings file the
+// process loads (Claude: --settings) holding the per-tab environment hook;
+// with it, env is not part of what replaces a process (main session).
 //
 // Turns of one conversation (key) run one at a time, in arrival order
 // (protocol v3; v2 answered a second ask "busy"). cli-agent's own ask also
@@ -143,6 +145,12 @@ type Request struct {
 	Turn uint64 `json:"turn,omitempty"`
 	// Env is the client's environment (see the package doc). Never logged.
 	Env []string `json:"env,omitempty"`
+	// Settings (warm/ask, optional): the absolute path of the settings
+	// file with the per-tab environment hook (main session, spec §12 6a).
+	// Set, the environment is left out of the process's fingerprint: one
+	// process serves every tab, and its commands take the sending tab's
+	// environment from the hook. The path is part of the fingerprint.
+	Settings string `json:"settings,omitempty"`
 }
 
 // Frame is one daemon → client line; exactly one field is set

@@ -326,6 +326,13 @@ func runAskTurn(env Env, args []string) int {
 	}
 	defer unlock()
 
+	// main session: this tab's environment is the one the turn's commands
+	// see; set while holding the lock, so it belongs to our turn
+	settings := tabEnvSettings(env, tg)
+	if settings != "" {
+		activateTabEnv(env)
+	}
+
 	var stored, pendingID string
 	var hasStored bool
 	var req backend.Request
@@ -337,6 +344,7 @@ func runAskTurn(env Env, args []string) int {
 		}
 		req = backend.Request{Prompt: prompt, Mode: mode}
 		req.Model, req.NoMCP = modelAndMCP(cfg, name)
+		req.Settings = settings
 		pendingID = ""
 		if hasStored {
 			// TODO(M3): honour ModeChangeOnResume (start a new session when the

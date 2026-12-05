@@ -117,6 +117,7 @@ cli-agent runs the agent non-interactively, so nobody can answer a permission pr
 - Prefer one conversation per folder? Set `session.scope = "folder"` (inside a git repository "folder" means the repo root). Per-folder conversations from earlier versions are kept and come back when you switch.
 - Conversations are regular backend sessions, so you can reopen one in the full UI with `claude --resume <id>` (from `$HOME` for the main one). `cli-agent session` prints the scope, key and id.
 - A message sent while another shell's reply is still running waits for it, showing the usual status line.
+- **Per-tab environment.** One main-conversation process serves every tab, and the commands it runs for a message see the environment of the tab that sent it (`export AWS_PROFILE=dev` in one tab, `prod` in another: each gets its own). A change is picked up on the tab's next message, with no restart. (The Claude process itself, with its MCP servers, keeps the environment it started with until `/new` or its idle timeout.)
 
 ### Status line
 
@@ -141,7 +142,7 @@ follow-up             ~5.7 s          ~1–2 s
 - A small per-user daemon (`cli-agent daemon`) keeps one backend process per conversation. `ask` starts it on demand; you never manage it yourself.
 - A process idle for 10 minutes is stopped (`daemon.idle_minutes`), and the daemon exits when it holds none. Each warm Claude process uses about 250 MB of RAM.
 - Mode changes (`Shift+Tab`) are applied to the running process and **verified**. If Claude refuses one (e.g. `bypassPermissions`, which needs a launch flag), the process is restarted in the requested mode rather than silently staying in the old one.
-- Each message carries your shell's current environment (PATH, credentials, config dirs), so the backend runs with the same settings as a direct call.
+- Each message carries your shell's current environment (PATH, credentials, config dirs), so the backend runs with the same settings as a direct call. With `session.scope = "folder"` a changed environment restarts that folder's idle process; the main conversation never restarts for it (see *Per-tab environment*).
 - If the daemon can't be used, cli-agent falls back to starting the backend directly and says so in one dim line. A message that already started streaming is never re-run.
 - Warm sessions need Linux or macOS. Set `CLI_AGENT_NO_DAEMON=1` to always start the backend directly, or `CLI_AGENT_NO_WARM=1` to skip pre-warming on `Ctrl+Space`.
 
@@ -231,6 +232,7 @@ Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
   Redaction is best-effort. If your scrollback may hold secrets in other shapes, turn context off.
 - **Terminal-safe output.** Escape sequences in model output (clipboard writes, title changes, screen clears) are stripped before printing.
 - **Local files** live under `~/.local/state/cli-agent/` (mode 0600/0700): conversation ids and agent-mode history. Agent-mode lines never go into your shell's `$HISTFILE`.
+- **Recorded tab environments** (main conversation): each message writes its tab's exported variables to `~/.local/state/cli-agent/env/` (folder 0700, files 0600, written atomically), secrets included, because that is what the tab's commands need. A tab's file is deleted once its shell has exited (checked at each write); values are never logged or shown. The Claude process gets them through a Bash `PreToolUse` hook passed in its own `--settings` (`cli-agent hook bash-env`), which only prefixes the command with `. env/current.sh`: it approves nothing, so permission modes apply as before.
 - **Warm-session daemon** listens on a unix socket in `$XDG_RUNTIME_DIR/cli-agent/` (directory 0700, socket 0600) and checks the connecting process's user id (SO_PEERCRED / LOCAL_PEERCRED), so only your own user can talk to it. It logs nothing; your messages and environment are held only in memory, for the request.
 - **Typed lines are never run by accident.** While agent mode is on, the only way a line runs as a shell command is the explicit `!cmd`.
 

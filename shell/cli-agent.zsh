@@ -483,12 +483,15 @@ _cli_agent_run() {
     # keeps zsh from aborting the widget on SIGINT, so the clean-up below
     # still runs, even if cli-agent dies of the SIGINT instead of handling it.
     trap ':' INT
+    # CLI_AGENT_TAB names this tab (shell pid and tty): the main session
+    # records each tab's environment and runs a turn's commands with the
+    # sending tab's (spec §12 6a). Only parameter expansion: no process.
     if (( _cli_agent_ran )) && [[ $1 == ask ]]; then
       print -rn -- "$_cli_agent_stdin" |
-        CLI_AGENT_LAST_CMD=$_cli_agent_last_cmd CLI_AGENT_LAST_EXIT=$_cli_agent_last_exit "$bin" "$@"
+        CLI_AGENT_TAB=$$:${TTY-} CLI_AGENT_LAST_CMD=$_cli_agent_last_cmd CLI_AGENT_LAST_EXIT=$_cli_agent_last_exit "$bin" "$@"
       _cli_agent_ran=0
     elif [[ $1 == ask ]]; then
-      print -rn -- "$_cli_agent_stdin" | "$bin" "$@"
+      print -rn -- "$_cli_agent_stdin" | CLI_AGENT_TAB=$$:${TTY-} "$bin" "$@"
     else
       "$bin" "$@" </dev/null
     fi
