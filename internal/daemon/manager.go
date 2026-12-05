@@ -372,7 +372,7 @@ func (m *Manager) spawnLocked(s spawnSpec) (*warmProc, error) {
 	req := s.req
 	ws, err := s.w.Warm(context.Background(), backend.WarmRequest{
 		Request: backend.Request{Mode: req.Mode, SessionID: req.SessionID, Resume: req.Resume, Model: req.Model, NoMCP: req.NoMCP},
-		Cwd:     req.Cwd, Env: s.env})
+		Cwd:     req.Cwd, Env: backend.WithInTurn(s.env)})
 	if err != nil {
 		return nil, err
 	}
@@ -585,6 +585,14 @@ func (m *Manager) ask(ctx context.Context, req Request, hk askHooks, emit func(e
 	// (for instance one that gave up waiting for accepted) gets no turn.
 	if ctx.Err() != nil {
 		return End{Reason: reasonClientGone}
+	}
+	// Nor does a session the interrupt watchdog killed meanwhile: its
+	// process may not have ended yet, and a turn must not reach it.
+	m.mu.Lock()
+	killed := p.killed
+	m.mu.Unlock()
+	if killed {
+		return m.died(p)
 	}
 	return m.runTurn(ctx, p, req.Prompt, emit)
 }

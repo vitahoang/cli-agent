@@ -52,26 +52,70 @@ func (s *sessEnv) store() *session.Store {
 	return session.New(filepath.Join(s.state, "cli-agent", "sessions"))
 }
 
-func TestSessionPrintsNothingWhenNone(t *testing.T) {
+// folderScope switches the env's config to session.scope = "folder".
+func (s *sessEnv) folderScope(t *testing.T) {
+	t.Helper()
+	cfg := s.env.Getenv("CLI_AGENT_CONFIG")
+	if err := os.WriteFile(cfg, []byte("[session]\nscope = \"folder\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionShowsScopeKeyAndNoID(t *testing.T) {
 	s := newSessEnv(t)
-	if rc := s.run("session"); rc != 0 || s.out.String() != "" {
+	want := "scope: main\nkey: main-claude\nid: (none)\n"
+	if rc := s.run("session"); rc != 0 || s.out.String() != want {
 		t.Fatalf("rc=%d out=%q err=%q", rc, s.out.String(), s.err.String())
 	}
 }
 
 func TestSessionPrintsIDDefaultBackend(t *testing.T) {
 	s := newSessEnv(t)
-	s.store().Put(session.Key(s.cwd, "claude"), "abc-123")
-	if rc := s.run("session"); rc != 0 || s.out.String() != "abc-123\n" {
+	s.store().Put(session.MainKey("claude"), "abc-123")
+	if rc := s.run("session"); rc != 0 || s.out.String() != "scope: main\nkey: main-claude\nid: abc-123\n" {
 		t.Fatalf("rc=%d out=%q err=%q", rc, s.out.String(), s.err.String())
 	}
-	if rc := s.run("session", "--backend", "codex"); rc != 0 || s.out.String() != "" {
+	if rc := s.run("session", "--backend", "codex"); rc != 0 || !strings.HasSuffix(s.out.String(), "key: main-codex\nid: (none)\n") {
 		t.Fatalf("codex: rc=%d out=%q", rc, s.out.String())
+	}
+}
+
+func TestSessionFolderScope(t *testing.T) {
+	s := newSessEnv(t)
+	s.folderScope(t)
+	k := session.Key(s.cwd, "claude")
+	s.store().Put(k, "abc-123")
+	want := "scope: folder ~/proj\nkey: " + k + "\nid: abc-123\n"
+	if rc := s.run("session"); rc != 0 || s.out.String() != want {
+		t.Fatalf("rc=%d out=%q want %q err=%q", rc, s.out.String(), want, s.err.String())
+	}
+}
+
+// In main scope reset forgets the main conversation, from any folder, and
+// leaves the per-folder ones on disk.
+func TestResetMainScope(t *testing.T) {
+	s := newSessEnv(t)
+	folderKey := session.Key(s.cwd, "claude")
+	s.store().Put(folderKey, "old-folder")
+	s.store().Put(session.MainKey("claude"), "abc")
+	s.cwd = s.home // another folder
+	if rc := s.run("reset"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, s.err.String())
+	}
+	if got := strings.TrimSpace(s.out.String()); got != "✦ new conversation (main session, every shell)" {
+		t.Fatalf("out=%q", got)
+	}
+	if _, ok, _ := s.store().Get(session.MainKey("claude")); ok {
+		t.Fatal("not deleted")
+	}
+	if id, _, _ := s.store().Get(folderKey); id != "old-folder" {
+		t.Fatalf("folder conversation touched: %q", id)
 	}
 }
 
 func TestResetDeletesAndPrintsTilde(t *testing.T) {
 	s := newSessEnv(t)
+	s.folderScope(t)
 	k := session.Key(s.cwd, "claude")
 	s.store().Put(k, "abc")
 	if rc := s.run("reset"); rc != 0 {
@@ -138,7 +182,7 @@ func TestResetBusy(t *testing.T) {
 	resetLockTimeout = 100 * time.Millisecond
 	defer func() { resetLockTimeout = old }()
 	s := newSessEnv(t)
-	k := session.Key(s.cwd, "claude")
+	k := session.MainKey("claude")
 	s.store().Put(k, "abc")
 	unlock, err := s.store().Lock(context.Background(), k, time.Second)
 	if err != nil {

@@ -138,7 +138,7 @@ test_last_command_reaches_claude() {
   t_start || return 1
   t_line '(exit 3)'; t_expect "PROMPT> " || return 1
   t_send $K_TOGGLE; t_expect "$MARK" || return 1
-  ask why "ECHO 1: why CTX<" 6 || return 1
+  ask why "ECHO 1: why LOC<$DIR/proj. " 6 || return 1
   contains "$BEFORE" '$ (exit 3)  (exit 3)>' "context" || return 1
 }
 
@@ -256,7 +256,7 @@ test_second_tab_waits_its_turn() {
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 t_line "second"
   on Z2 t_expect "connecting" || return 1
-  ! grep -qs '"second' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
+  ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
   on Z2 t_expect "ECHO 2: second" 15 || return 1
   on Z2 t_expect "PROMPT> " || return 1
   _t_clean $PTY_OUT[Z2]$RAW
@@ -265,8 +265,8 @@ test_second_tab_waits_its_turn() {
   t_expect "DRIP line 30" 1 || return 1
   t_expect "PROMPT> " 1 || return 1
   lacks "$BEFORE" "✗" "first reply" || return 1
-  local -a order=(${(f)"$(grep -o 'drip please\|"second' $DIR/stdin.log)"})
-  is "${(j:,:)order}" 'drip please,"second' "turn order in stdin.log" || return 1
+  local -a order=(${(f)"$(grep -oF -e 'drip please' -e '\nsecond"' $DIR/stdin.log)"})
+  is "${(j:,:)order}" 'drip please,\nsecond"' "turn order in stdin.log" || return 1
   spawns; is "$REPLY" 1 "claude processes started" || return 1
 }
 
@@ -347,7 +347,7 @@ test_doctor_full_passes_and_leaves_no_conversation() {
   contains "$REPLY" "PASS  login: claude" || return 1
   contains "$REPLY" "PASS  real turn" || return 1
   spawns; is "$REPLY" 1 "claude sessions started" || return 1
-  cli session; [[ -z $REPLY ]] || { REASON="doctor --full stored a conversation: $REPLY"; return 1 }
+  cli session; contains "$REPLY" "id: (none)" "doctor --full stored a conversation" || return 1
   cli daemon status
   lacks "$REPLY" "claude" "a warm session was left behind" || return 1
   [[ -z $(print -r -- $DIR/state/cli-agent/sessions/*(N)) ]] || { REASON="sessions dir not empty"; return 1 }
@@ -359,6 +359,85 @@ test_cold_path_without_daemon() {
   t_send $K_TOGGLE; t_expect "$MARK" || return 1
   ask hello "ECHO 1: hello" || return 1
   [[ ! -e $DIR/run/cli-agent/daemon.sock ]] || { REASON="a daemon was started"; return 1 }
+}
+
+
+# ---- main session (session.scope) ---------------------------------------------
+
+typeset -g HOME_NOTE='Your tools run in $HOME, so use absolute paths.'
+
+# stored_ids: the conversation ids stored (lock and pending files left out).
+stored_ids() {
+  local -a f=($DIR/state/cli-agent/sessions/*~*.(lock|pending)(N.))
+  REPLY=$#f
+}
+
+# folder_scope: session.scope = "folder" for this test.
+folder_scope() {
+  mkdir -p $DIR/config/cli-agent
+  print -r -- $'[session]\nscope = "folder"' > $DIR/config/cli-agent/config.toml
+}
+
+# Main scope (the default): two folders, one conversation and one claude
+# process (running in $HOME); each message says where the shell is.
+test_main_scope_two_folders_one_conversation() {
+  t_start || return 1
+  mkdir -p $DIR/a $DIR/b/.git && print 'ref: refs/heads/dev' > $DIR/b/.git/HEAD
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  t_line "!cd $DIR/a"; t_expect "PROMPT> " || return 1
+  ask one "ECHO 1: one LOC<$DIR/a. $HOME_NOTE>" || return 1
+  t_line "!cd $DIR/b"; t_expect "PROMPT> " || return 1
+  ask two "ECHO 2: two LOC<$DIR/b (git repo $DIR/b, branch dev). $HOME_NOTE>" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+  stored_ids; is "$REPLY" 1 "stored conversation ids" || return 1
+  grep -q "\"cwd\":\"$DIR\"" $DIR/spawn.log || { REASON="claude did not start in \$HOME: $(<$DIR/spawn.log)"; return 1 }
+  cli session
+  contains "$REPLY" "scope: main" || return 1
+  contains "$REPLY" "key: main-claude" || return 1
+}
+
+# Folder scope: one conversation, and one process, per folder (M1).
+test_folder_scope_one_process_per_folder() {
+  t_start || return 1
+  folder_scope
+  mkdir -p $DIR/a $DIR/b
+  t_line "cd $DIR/a"; t_expect "PROMPT> " || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask one "ECHO 1: one LOC<$DIR/a.>" || return 1
+  t_line "!cd $DIR/b"; t_expect "PROMPT> " || return 1
+  ask two "ECHO 1: two LOC<$DIR/b.>" 6 || return 1
+  spawns; is "$REPLY" 2 "claude processes started" || return 1
+  stored_ids; is "$REPLY" 2 "stored conversation ids" || return 1
+}
+
+# A tool call of the turn that runs `cli-agent ask` fails at once instead of
+# waiting forever for the conversation lock its own turn holds.
+test_nested_ask_fails_fast() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask "nested please" "NESTED exit=2 cli-agent: can't ask from inside a cli-agent turn" 4 || return 1
+  ask again "ECHO 2: again" || return 1
+}
+
+# /new in one shell starts a new main conversation for every shell: the
+# other shell, in another folder, then talks to the new one.
+test_slash_new_in_main_scope_affects_other_shell() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  ask again "ECHO 2: again" || return 1
+  mkdir -p $DIR/elsewhere
+  second_shell || return 1
+  on Z2 t_line "cd $DIR/elsewhere"; on Z2 t_expect "PROMPT> " || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
+  on Z2 t_line /new; on Z2 t_expect "new conversation (main session, every shell)" || return 1
+  warm_ready 2 || return 1
+  ask fresh "ECHO 1: fresh" || return 1
+  spawns; is "$REPLY" 2 "claude processes started" || return 1
 }
 
 t_run_tests e2e "${1-}"

@@ -11,63 +11,84 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vitahoang/cli-agent/internal/backend"
+	"github.com/vitahoang/cli-agent/internal/config"
 	"github.com/vitahoang/cli-agent/internal/daemon"
-
 	"github.com/vitahoang/cli-agent/internal/session"
 )
 
-// sessionTarget resolves the store, key and folder for a session/reset call.
-// On failure it has already printed the error and returns the exit code.
-func sessionTarget(env Env, name string, args []string) (st *session.Store, key, folder string, rc int) {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	backend := fs.String("backend", "", "backend name")
-	fromCfg := false
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintf(env.Stderr, "Usage: cli-agent %s [--backend B]\n", name)
-		return nil, "", "", 2
-	}
-	if *backend == "" {
-		fromCfg = true
-		cfg, err := loadConfigFor(env)
-		if err != nil {
-			fmt.Fprintln(env.Stderr, "cli-agent:", err)
-			return nil, "", "", 1
-		}
-		*backend = cfg.DefaultBackend
-	}
-	if err := session.ValidBackend(*backend); err != nil {
-		src := "--backend"
-		if fromCfg {
-			src = "default_backend"
-		}
-		fmt.Fprintf(env.Stderr, "cli-agent: invalid backend (%s): %v\n", src, err)
-		return nil, "", "", 2
-	}
-	return sessionFor(env, *backend)
+// conversation is the conversation a command works on.
+type conversation struct {
+	st     *session.Store
+	key    string
+	scope  string // config.ScopeMain or config.ScopeFolder
+	folder string // folder scope: the conversation's folder; main scope: ""
 }
 
-// sessionFor opens the session store and returns the key of the conversation
-// for the current folder and the (already validated) backend name.
-func sessionFor(env Env, backendName string) (st *session.Store, key, folder string, rc int) {
+// main reports whether this is the backend's main session.
+func (c conversation) main() bool { return c.scope == config.ScopeMain }
+
+// sessionTarget resolves the conversation for a session/reset call. On
+// failure it has already printed the error and returns the exit code.
+func sessionTarget(env Env, name string, args []string) (conversation, int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	backendName := fs.String("backend", "", "backend name")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintf(env.Stderr, "Usage: cli-agent %s [--backend B]\n", name)
+		return conversation{}, 2
+	}
+	cfg, err := loadConfigFor(env)
+	if err != nil {
+		fmt.Fprintln(env.Stderr, "cli-agent:", err)
+		return conversation{}, 1
+	}
+	src := "--backend"
+	if *backendName == "" {
+		*backendName, src = cfg.DefaultBackend, "default_backend"
+	}
+	if err := session.ValidBackend(*backendName); err != nil {
+		fmt.Fprintf(env.Stderr, "cli-agent: invalid backend (%s): %v\n", src, err)
+		return conversation{}, 2
+	}
+	return sessionFor(env, scopeOf(env, cfg), *backendName)
+}
+
+// scopeOf is the conversation scope: env.Scope if set, else the config's.
+func scopeOf(env Env, cfg config.Config) string {
+	if env.Scope != "" {
+		return env.Scope
+	}
+	return cfg.Session.Scope
+}
+
+// sessionFor opens the session store and returns the conversation for the
+// (already validated) backend name: its main session, or in folder scope
+// the current folder's conversation.
+func sessionFor(env Env, scope, backendName string) (conversation, int) {
+	dir := env.SessionDir
+	if dir == "" {
+		dir = session.DefaultDir(env.Getenv, runtime.GOOS, homeDir(env))
+	}
+	c := conversation{st: session.New(dir), scope: scope}
+	if c.main() {
+		c.key = session.MainKey(backendName)
+		return c, 0
+	}
 	getwd := env.Getwd
 	if getwd == nil {
 		getwd = session.Getwd
 	}
 	cwd, err := getwd()
 	if err == nil {
-		folder, err = session.Folder(cwd, homeDir(env))
+		c.folder, err = session.Folder(cwd, homeDir(env))
 	}
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
-		return nil, "", "", 1
+		return conversation{}, 1
 	}
-	dir := env.SessionDir
-	if dir == "" {
-		dir = session.DefaultDir(env.Getenv, runtime.GOOS, homeDir(env))
-	}
-	st = session.New(dir)
-	return st, session.Key(folder, backendName), folder, 0
+	c.key = session.Key(c.folder, backendName)
+	return c, 0
 }
 
 func homeDir(env Env) string {
@@ -78,31 +99,52 @@ func homeDir(env Env) string {
 	return h
 }
 
+// inTurn refuses a command run from inside a backend turn (a tool call of
+// the conversation's own backend): the turn holds the conversation lock the
+// command would wait for, forever.
+func inTurn(env Env, what string) bool {
+	if env.Getenv(backend.InTurnEnv) == "" {
+		return false
+	}
+	fmt.Fprintf(env.Stderr, "cli-agent: can't %s from inside a cli-agent turn\n", what)
+	return true
+}
+
+// runSession prints the conversation's scope, key and stored id.
 func runSession(env Env, args []string) int {
-	st, key, _, rc := sessionTarget(env, "session", args)
-	if st == nil {
+	c, rc := sessionTarget(env, "session", args)
+	if c.st == nil {
 		return rc
 	}
-	id, ok, err := st.Get(key)
+	id, ok, err := c.st.Get(c.key)
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
 		return 1
 	}
-	if ok {
-		fmt.Fprintln(env.Stdout, id)
+	scope := c.scope
+	if !c.main() {
+		scope += " " + tildeHome(c.folder, homeDir(env))
 	}
+	if !ok {
+		id = "(none)"
+	}
+	fmt.Fprintf(env.Stdout, "scope: %s\nkey: %s\nid: %s\n", scope, c.key, id)
 	return 0
 }
 
 func runReset(env Env, args []string) int {
-	st, key, folder, rc := sessionTarget(env, "reset", args)
-	if st == nil {
+	if inTurn(env, "reset") {
+		return exitUsage
+	}
+	c, rc := sessionTarget(env, "reset", args)
+	if c.st == nil {
 		return rc
 	}
+	st, key := c.st, c.key
 	// waits for a turn running in another shell: it would otherwise store
 	// the old conversation's id again when it ends
 	unlock, err := takeLock(context.Background(), st, key, resetLockTimeout, func() {
-		fmt.Fprintln(env.Stderr, "cli-agent: waiting for the reply in another shell to finish…")
+		fmt.Fprintln(env.Stderr, waitingLine)
 	})
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err) // ErrBusy: "conversation busy in another shell"
@@ -115,9 +157,17 @@ func runReset(env Env, args []string) int {
 	}
 	_ = st.Delete(pendingKey(key)) // a pre-warmed id belongs to the old conversation
 	dropWarm(env, key)
-	fmt.Fprintf(env.Stdout, "✦ new conversation for %s\n", tildeHome(folder, homeDir(env)))
+	if c.main() {
+		fmt.Fprintln(env.Stdout, "✦ new conversation (main session, every shell)")
+	} else {
+		fmt.Fprintf(env.Stdout, "✦ new conversation for %s\n", tildeHome(c.folder, homeDir(env)))
+	}
 	return 0
 }
+
+// waitingLine is printed when a command without a live status line waits
+// for the conversation lock.
+const waitingLine = "cli-agent: waiting for the reply in another shell to finish…"
 
 // resetDropWait bounds the drop reset sends to the daemon.
 const resetDropWait = 500 * time.Millisecond

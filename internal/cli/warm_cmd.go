@@ -42,7 +42,7 @@ func runWarm(env Env, args []string) int {
 		fmt.Fprintf(env.Stderr, "cli-agent: %s has no warm sessions\n", tg.name)
 		return exitUsage
 	}
-	cwd, err := workDir(env)
+	cwd, err := tg.runDir(env)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "cli-agent: %v\n", err)
 		return exitBackendErr

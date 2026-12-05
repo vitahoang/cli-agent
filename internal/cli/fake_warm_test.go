@@ -106,7 +106,9 @@ func wArgAfter(flag string) string {
 func wFakeWarm() {
 	spawnLog := os.Getenv("FAKE_SPAWN_LOG")
 	n := wCountLines(spawnLog)
-	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid(), "mark": os.Getenv("FAKE_MARK")})
+	cwd, _ := os.Getwd()
+	b, _ := json.Marshal(map[string]any{"argv": os.Args, "pid": os.Getpid(), "mark": os.Getenv("FAKE_MARK"),
+		"cwd": cwd, "in_turn": os.Getenv("CLI_AGENT_IN_TURN")})
 	wAppendLine(spawnLog, string(b)+"\n")
 	if d, err := time.ParseDuration(os.Getenv("FAKE_STARTUP")); err == nil {
 		time.Sleep(d)

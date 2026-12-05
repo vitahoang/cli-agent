@@ -170,7 +170,7 @@ func (w *warmAsk) fallbackDrop(reason string, wait bool) (int, bool) {
 // run performs the turn; fallback=true means nothing was shown and the cold
 // path should run instead.
 func (w *warmAsk) run() (rc int, fallback bool) {
-	cwd, err := workDir(w.env)
+	cwd, err := w.tg.runDir(w.env)
 	if err != nil {
 		return w.fallback(err.Error())
 	}

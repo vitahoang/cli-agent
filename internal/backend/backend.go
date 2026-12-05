@@ -83,6 +83,25 @@ type Backend interface {
 	ValidSessionID(id string) bool
 }
 
+// InTurnEnv is set to "1" in the environment of every backend process
+// cli-agent starts (warm and cold). An `ask` that finds it set runs inside a
+// backend turn (a tool call), which holds the conversation lock that ask
+// would wait for, forever: it fails at once instead. Being a CLI_AGENT_
+// variable it is not part of a warm process's environment fingerprint.
+const InTurnEnv = "CLI_AGENT_IN_TURN"
+
+// WithInTurn returns a copy of env ("K=V" entries) with InTurnEnv=1.
+func WithInTurn(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if len(kv) > len(InTurnEnv) && kv[:len(InTurnEnv)+1] == InTurnEnv+"=" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, InTurnEnv+"=1")
+}
+
 // WarmRequest describes a long-lived session: the fields of Request except
 // Prompt, plus the working directory and the environment to run it with.
 type WarmRequest struct {

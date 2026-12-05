@@ -86,7 +86,8 @@ func newWarmEnv(t *testing.T, turns string) *warmEnv {
 	return w
 }
 
-func (w *warmEnv) key() string { return session.Key(w.cwd, "claude") }
+// key is the conversation's key in the default (main) scope.
+func (w *warmEnv) key() string { return session.MainKey("claude") }
 
 func (w *warmEnv) spawns() []fakeCall {
 	b, _ := os.ReadFile(w.spawnLog)
@@ -95,13 +96,11 @@ func (w *warmEnv) spawns() []fakeCall {
 		if l == "" {
 			continue
 		}
-		var m struct {
-			Argv []string `json:"argv"`
-		}
-		if err := json.Unmarshal([]byte(l), &m); err != nil {
+		var c fakeCall
+		if err := json.Unmarshal([]byte(l), &c); err != nil {
 			panic(err)
 		}
-		out = append(out, fakeCall{Argv: m.Argv})
+		out = append(out, c)
 	}
 	return out
 }
@@ -240,7 +239,7 @@ func (w *warmEnv) runningOutside(t *testing.T) (cl daemon.Client, done func()) {
 	go func() {
 		defer wg.Done()
 		cl.Ask(context.Background(), daemon.Request{V: daemon.Version, Op: daemon.OpAsk, Key: w.key(), Backend: "claude",
-			Mode: "manual", SessionID: pend, Cwd: w.cwd, Prompt: "long", Env: os.Environ()}, daemon.AskHandler{})
+			Mode: "manual", SessionID: pend, Cwd: w.home, Prompt: "long", Env: os.Environ()}, daemon.AskHandler{})
 	}()
 	for i := 0; i < 500; i++ {
 		if _, err := os.Stat(ready); err == nil {

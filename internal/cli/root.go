@@ -36,6 +36,9 @@ type Env struct {
 	// SessionDir overrides the session store directory. Empty means the
 	// default one. `doctor --full` points it at a throw-away folder.
 	SessionDir string
+	// Scope overrides session.scope when set. `doctor --full` uses a
+	// throw-away folder conversation, never the user's main session.
+	Scope string
 	// ForceTTY makes ask treat Stdout as a terminal (colour and the live
 	// status line, still subject to NO_COLOR). For tests.
 	ForceTTY bool
@@ -59,10 +62,10 @@ func NewRoot(version string) *Root {
 	r := &Root{version: version, cmds: map[string]Command{}}
 	r.Register(Command{Name: "version", Summary: "print the version", Run: r.runVersion})
 	r.Register(Command{Name: "config", Summary: "read and write the config (get K | set K V | path | edit)", Run: runConfig})
-	r.Register(Command{Name: "session", Summary: "print this folder's conversation id, if any", Run: runSession})
-	r.Register(Command{Name: "reset", Summary: "forget this folder's conversation", Run: runReset})
+	r.Register(Command{Name: "session", Summary: "print the conversation's scope, key and id (main session, or this folder's)", Run: runSession})
+	r.Register(Command{Name: "reset", Summary: "forget the conversation (main session: for every shell)", Run: runReset})
 	r.Register(Command{Name: "ask", Summary: "send a message to the AI backend (ask [--backend B] [--mode M] -- MSG)", Run: runAsk})
-	r.Register(Command{Name: "warm", Summary: "pre-start a warm backend process for this folder (warm [--backend B] [--mode M])", Run: runWarm})
+	r.Register(Command{Name: "warm", Summary: "pre-start a warm backend process for the conversation (warm [--backend B] [--mode M])", Run: runWarm})
 	r.Register(Command{Name: "daemon", Summary: "the warm-session daemon (daemon [status|stop])", Run: runDaemon})
 	r.Register(Command{Name: "doctor", Summary: "check the setup: binary, config, shell plugin, daemon, socket; --login adds logins, --full one real turn (doctor [--login] [--full] [--json])", Run: r.runDoctor})
 	r.Register(Command{Name: "backends", Summary: "list backends and whether they are installed", Run: runBackends})

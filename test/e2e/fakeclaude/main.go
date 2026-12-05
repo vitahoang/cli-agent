@@ -9,13 +9,16 @@
 //
 // Each answer is one text line: "ECHO <turn>: <message>", where <turn> counts
 // the turns this process has answered (so a reused process says 2, 3, ...)
-// and <message> is the last line of the prompt. When the prompt carries
-// terminal context, " CTX<...>" follows with that context on one line.
-// A message starting with "slow" streams nothing until it is interrupted.
+// and <message> is the last line of the prompt. When the prompt carries a
+// "Shell location: " line, " LOC<...>" follows with the rest of that line;
+// when it carries terminal context, " CTX<...>" follows with that context on
+// one line. A message starting with "slow" streams nothing until it is
+// interrupted; one starting with "nested" runs `cli-agent ask -- hi` like a
+// Bash tool call would and answers "NESTED exit=<status> <its stderr>".
 //
 // Env:
 //
-//	FAKE_SPAWN_LOG  append {"argv":[...],"pid":N} per start
+//	FAKE_SPAWN_LOG  append {"argv":[...],"pid":N,"cwd":"..."} per start
 //	FAKE_STDIN_LOG  append every stdin line (warm)
 //	FAKE_STARTUP    a Go duration slept before reading stdin (MCP connect)
 //	FAKE_READY_LOG  append the pid once start-up is over
@@ -25,10 +28,12 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -68,7 +73,8 @@ func main() {
 	if len(os.Args) >= 3 && os.Args[1] == "auth" && os.Args[2] == "status" {
 		authStatus() // not a session: no spawn log
 	}
-	b, _ := json.Marshal(obj{"argv": os.Args, "pid": os.Getpid()})
+	cwd, _ := os.Getwd()
+	b, _ := json.Marshal(obj{"argv": os.Args, "pid": os.Getpid(), "cwd": cwd})
 	appendTo(os.Getenv("FAKE_SPAWN_LOG"), string(b)+"\n")
 
 	sid := argAfter("--session-id")
@@ -178,8 +184,17 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 		return
 	}
 	text := fmt.Sprintf("ECHO %d: %s", turn, msg)
-	if strings.HasPrefix(prompt, "Terminal context") {
-		ctx := strings.SplitN(prompt, "\n", 3)
+	if strings.HasPrefix(msg, "nested") {
+		text = nested()
+	}
+	for _, l := range strings.Split(prompt, "\n") {
+		if loc, ok := strings.CutPrefix(l, "Shell location: "); ok {
+			text += " LOC<" + loc + ">"
+			break
+		}
+	}
+	if i := strings.Index(prompt, "Terminal context"); i >= 0 {
+		ctx := strings.SplitN(prompt[i:], "\n", 3)
 		if len(ctx) == 3 {
 			body := ctx[2]
 			if i := strings.Index(body, "\n```"); i >= 0 {
@@ -192,6 +207,19 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 	emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": text}}, "session_id": sid})
 	emit(obj{"type": "assistant", "message": obj{"role": "assistant", "content": []obj{{"type": "text", "text": text}}}, "session_id": sid})
 	emit(obj{"type": "result", "subtype": "success", "is_error": false, "session_id": sid, "result": text})
+}
+
+// nested runs `cli-agent ask` from inside the turn, as a Bash tool call
+// would (with this process's environment), bounded so a deadlock shows up
+// as "exit=-1" rather than a hung test.
+func nested() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "cli-agent", "ask", "--", "hi")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	_ = cmd.Run()
+	return fmt.Sprintf("NESTED exit=%d %s", cmd.ProcessState.ExitCode(), strings.TrimSpace(stderr.String()))
 }
 
 // authStatus answers `claude auth status` like the real one: JSON on stdout,

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -34,11 +35,12 @@ func TestMain(m *testing.M) {
 		// the auto-spawned daemon: this binary re-executed as cli-agent
 		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
 	}
-	if os.Getenv("CLI_AGENT_FAKE_WARM") != "" {
+	if os.Getenv("CLI_AGENT_FAKE_WARM") != "" && slices.Contains(os.Args, "--input-format") {
 		wFakeWarm()
 		return
 	}
-	if os.Getenv("CLI_AGENT_FAKE_BACKEND") != "" {
+	if os.Getenv("CLI_AGENT_FAKE_BACKEND") != "" || os.Getenv("CLI_AGENT_FAKE_WARM") != "" {
+		// a cold run (in a warm test: the cold path of a mixed test)
 		fakeBackend()
 		return
 	}
@@ -46,8 +48,10 @@ func TestMain(m *testing.M) {
 }
 
 type fakeCall struct {
-	Argv  []string `json:"argv"`
-	Stdin string   `json:"stdin"`
+	Argv   []string `json:"argv"`
+	Stdin  string   `json:"stdin"`
+	Cwd    string   `json:"cwd"`     // the backend's working folder
+	InTurn string   `json:"in_turn"` // its $CLI_AGENT_IN_TURN
 }
 
 // nth returns the n-th comma separated item of list (the last one repeats).
@@ -68,7 +72,8 @@ func fakeBackend() {
 		os.WriteFile(cf, []byte(strconv.Itoa(n+1)), 0o644)
 	}
 	if lf := os.Getenv("FAKE_LOG"); lf != "" {
-		line, _ := json.Marshal(fakeCall{Argv: os.Args, Stdin: stdin})
+		cwd, _ := os.Getwd()
+		line, _ := json.Marshal(fakeCall{Argv: os.Args, Stdin: stdin, Cwd: cwd, InTurn: os.Getenv("CLI_AGENT_IN_TURN")})
 		f, _ := os.OpenFile(lf, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		f.Write(append(line, '\n'))
 		f.Close()
@@ -103,6 +108,15 @@ func fakeBackend() {
 	if rf := os.Getenv("FAKE_READY"); rf != "" {
 		os.WriteFile(rf, []byte("1"), 0o644)
 	}
+	if rel := os.Getenv("FAKE_RELEASE"); rel != "" {
+		// a held turn (see holdTurns): only ends once the file exists
+		for {
+			if _, err := os.Stat(rel); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	if d := os.Getenv("FAKE_SLEEP"); d != "" {
 		dur, _ := time.ParseDuration(d)
 		time.Sleep(dur)
@@ -123,7 +137,8 @@ func readAll(f *os.File) (string, error) {
 	}
 }
 
-const fixDir = "../backend/claude/testdata/"
+// fixDir is absolute: in main scope the cold fake runs in $HOME.
+var fixDir = func() string { d, _ := filepath.Abs("../backend/claude/testdata"); return d + "/" }()
 
 type askEnv struct {
 	*sessEnv
@@ -180,7 +195,8 @@ func (a *askEnv) calls(t *testing.T) []fakeCall {
 	return out
 }
 
-func (a *askEnv) key() string { return session.Key(a.cwd, "claude") }
+// key is the conversation's key in the default (main) scope.
+func (a *askEnv) key() string { return session.MainKey("claude") }
 
 func argAfter(argv []string, flag string) string {
 	for i, s := range argv {
@@ -379,6 +395,7 @@ func TestAskContextIncluded(t *testing.T) {
 		t.Fatalf("rc=%d err=%q", rc, a.err.String())
 	}
 	in := a.calls(t)[0].Stdin
+	_, in, _ = strings.Cut(in, "\n") // the location line
 	if !strings.HasPrefix(in, "Terminal context") || !strings.Contains(in, "ls /nonexistent") || !strings.Contains(in, "why?") {
 		t.Fatalf("stdin=%q", in)
 	}
@@ -440,7 +457,7 @@ func TestAskStdinTrimsOneTrailingNewline(t *testing.T) {
 	if rc := a.run("ask", "--stdin"); rc != 0 {
 		t.Fatalf("rc=%d err=%q", rc, a.err.String())
 	}
-	if got := a.calls(t)[0].Stdin; got != "hi there" {
+	if _, got, _ := strings.Cut(a.calls(t)[0].Stdin, "\n"); got != "hi there" { // after the location line
 		t.Fatalf("stdin=%q", got)
 	}
 }

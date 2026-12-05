@@ -25,6 +25,18 @@ type Config struct {
 	Daemon              Daemon            `toml:"daemon"`
 	Backends            Backends          `toml:"backends"`
 	Render              Render            `toml:"render"`
+	Session             Session           `toml:"session"`
+}
+
+// Conversation scopes (session.scope).
+const (
+	ScopeMain   = "main"   // one conversation per backend, shared by every shell (ADR 5)
+	ScopeFolder = "folder" // one conversation per (folder, backend), the M1 rule
+)
+
+// Session configures how conversations are scoped.
+type Session struct {
+	Scope string `toml:"scope"` // ScopeMain or ScopeFolder
 }
 
 // Render configures output rendering.
@@ -66,6 +78,7 @@ func Defaults() Config {
 		Daemon:         Daemon{IdleMinutes: 10},
 		Backends:       Backends{Claude: Claude{MCP: true}},
 		Render:         Render{ColdCacheNote: 2000},
+		Session:        Session{Scope: ScopeMain},
 	}
 }
 
@@ -185,8 +198,15 @@ func (c Config) validate(path string) error {
 	if c.Render.ColdCacheNote < 0 {
 		return fmt.Errorf("%s: render.cold_cache_note must be at least 0, got %d", path, c.Render.ColdCacheNote)
 	}
+	if !validScope(c.Session.Scope) {
+		return fmt.Errorf("%s: session.scope must be %s, got %q", path, scopeChoices, c.Session.Scope)
+	}
 	return nil
 }
+
+const scopeChoices = `"main" or "folder"`
+
+func validScope(s string) bool { return s == ScopeMain || s == ScopeFolder }
 
 func splitKey(key string) ([]string, error) {
 	parts := strings.Split(key, ".")
@@ -294,6 +314,9 @@ func typed(key string, parts []string, value string, file map[string]any) (any, 
 			return nil, &ValueError{fmt.Sprintf("%s must be at least 0, got %q", key, value)}
 		}
 		return n, nil
+	}
+	if key == "session.scope" && !validScope(value) {
+		return nil, &ValueError{fmt.Sprintf("session.scope must be %s, got %q", scopeChoices, value)}
 	}
 	return value, nil
 }

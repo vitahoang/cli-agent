@@ -548,6 +548,12 @@ func TestMemInterruptWhileSendingFollowsTurn(t *testing.T) {
 
 // An ignored interrupt kills the session at once even when no turn or mode
 // change is running yet (no graceful stop), and no turn is sent.
+//
+// The hook waits for the "kill" log entry, which the fake writes before its
+// session ends (Done closes after it), so Turn used to be able to slip in
+// between and run a whole turn on the killed session. ask now checks
+// p.killed (set before Kill is called) right before sending the turn.
+
 func TestMemIgnoredInterruptBeforeTurnKills(t *testing.T) {
 	h := newMem(t, "ok", func(o *Options) { o.InterruptTimeout = 50 * time.Millisecond })
 	h.m.Warm(h.req(""))

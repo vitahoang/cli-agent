@@ -1,4 +1,5 @@
-// Package session stores one conversation id per (folder, backend).
+// Package session stores one conversation id per key: a backend's main
+// session, or a (folder, backend) pair.
 package session
 
 import (
@@ -75,6 +76,11 @@ func Key(folder, backend string) string {
 	sum := sha256.Sum256([]byte(folder))
 	return hex.EncodeToString(sum[:]) + "-" + backend
 }
+
+// MainKey is the key of a backend's main session (session.scope = "main"),
+// shared by every shell and folder. A folder key is 64 hex digits, so the
+// two never collide.
+func MainKey(backend string) string { return "main-" + backend }
 
 // DefaultDir is the session directory for the given OS.
 func DefaultDir(getenv func(string) string, goos, home string) string {

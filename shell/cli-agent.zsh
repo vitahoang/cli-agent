@@ -195,7 +195,7 @@ _cli_agent_set_backend() { # backend
   return 0
 }
 
-# Start (or refresh) a warm backend process for this folder in the background,
+# Start (or refresh) the conversation's warm backend process in the background,
 # so the first message doesn't pay the backend's start-up. Never blocks the
 # prompt and never prints. Opt out with CLI_AGENT_NO_WARM=1.
 _cli_agent_warm() {

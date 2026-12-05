@@ -127,6 +127,7 @@ func runFullTurn(env Env) (res doctor.FullResult) {
 	e.Stdout, e.Stderr = &out, &errb
 	e.Getwd = func() (string, error) { return tmp, nil }
 	e.SessionDir = filepath.Join(tmp, "sessions")
+	e.Scope = config.ScopeFolder // never the user's main session (nor its warm process)
 	e.Stdin = nil
 	base := env.Getenv
 	e.Getenv = func(k string) string {
@@ -143,9 +144,9 @@ func runFullTurn(env Env) (res doctor.FullResult) {
 	res.Reply = out.String()
 
 	if useDaemon(e, be) { // best effort: end the throw-away warm process
-		if _, key, _, _ := sessionFor(e, name); key != "" {
+		if c, _ := sessionFor(e, config.ScopeFolder, name); c.key != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), dropWedged*4)
-			_, _ = daemon.Client{Socket: socketFor(e)}.Drop(ctx, key)
+			_, _ = daemon.Client{Socket: socketFor(e)}.Drop(ctx, c.key)
 			cancel()
 		}
 	}

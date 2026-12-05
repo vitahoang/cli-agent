@@ -87,7 +87,7 @@ Keys only change while agent mode is on. Turning it off restores your original b
 
 | Type | Does |
 |---|---|
-| `/new` | start a fresh conversation for this folder |
+| `/new` | start a fresh conversation (the main one: for every shell) |
 | `/exit` | leave agent mode |
 | `/mode [name]` | switch permission mode (no name: list modes) |
 | `/agent [name]` | switch backend (no name: list installed backends) |
@@ -111,9 +111,10 @@ cli-agent runs the agent non-interactively, so nobody can answer a permission pr
 
 ### Conversations
 
-- Each **folder** keeps its own conversation per backend, so follow-ups remember context. Inside a git repository, "folder" means the repo root, so `cd src/` keeps the same conversation. `/new` starts over.
-- Conversations are regular backend sessions, so you can reopen one in the full UI with `claude --resume <id>`. Print the id with `cli-agent session`.
-- Two shells in the same folder share the conversation; a second message waits up to 2 s and otherwise reports `conversation busy in another shell`.
+- Each backend has one **main conversation**, shared by every shell and folder, so follow-ups remember context wherever you `cd`. The backend runs in `$HOME`, and every message starts with where your shell is: `Shell location: /path (git repo /root, branch main).` `/new` starts over, for every shell.
+- Prefer one conversation per folder? Set `session.scope = "folder"` (inside a git repository "folder" means the repo root). Per-folder conversations from earlier versions are kept and come back when you switch.
+- Conversations are regular backend sessions, so you can reopen one in the full UI with `claude --resume <id>` (from `$HOME` for the main one). `cli-agent session` prints the scope, key and id.
+- A message sent while another shell's reply is still running waits for it, showing the usual status line.
 
 ### Status line
 
@@ -143,7 +144,7 @@ follow-up             ~5.7 s          ~1–2 s
 - Warm sessions need Linux or macOS. Set `CLI_AGENT_NO_DAEMON=1` to always start the backend directly, or `CLI_AGENT_NO_WARM=1` to skip pre-warming on `Ctrl+Space`.
 
 ```sh
-cli-agent daemon status   # warm processes: folder key, backend, mode, idle time
+cli-agent daemon status   # warm processes: conversation key, backend, mode, idle time
 cli-agent daemon stop     # stop the daemon and every warm process
 ```
 
@@ -176,6 +177,9 @@ max_bytes = 8192
 
 [daemon]
 idle_minutes = 10                   # stop a warm backend process after this long unused
+
+[session]
+scope = "main"                      # one conversation per backend for every shell; "folder": one per folder
 
 [render]
 cold_cache_note = 2000              # on a TTY, note when a reply built the prompt cache (writes above this many tokens); 0 = off
@@ -224,7 +228,7 @@ Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
 
   Redaction is best-effort. If your scrollback may hold secrets in other shapes, turn context off.
 - **Terminal-safe output.** Escape sequences in model output (clipboard writes, title changes, screen clears) are stripped before printing.
-- **Local files** live under `~/.local/state/cli-agent/` (mode 0600/0700): conversation ids per folder and agent-mode history. Agent-mode lines never go into your shell's `$HISTFILE`.
+- **Local files** live under `~/.local/state/cli-agent/` (mode 0600/0700): conversation ids and agent-mode history. Agent-mode lines never go into your shell's `$HISTFILE`.
 - **Warm-session daemon** listens on a unix socket in `$XDG_RUNTIME_DIR/cli-agent/` (directory 0700, socket 0600) and checks the connecting process's user id (SO_PEERCRED / LOCAL_PEERCRED), so only your own user can talk to it. It logs nothing; your messages and environment are held only in memory, for the request.
 - **Typed lines are never run by accident.** While agent mode is on, the only way a line runs as a shell command is the explicit `!cmd`.
 
@@ -236,9 +240,9 @@ The shell integration calls these; they're also handy on their own.
 cli-agent ask [--backend B] [--mode M] [--last-cmd S] [--last-exit N] (--stdin | -- MSG...)
 cli-agent backends          # backend<TAB>installed|missing, default first
 cli-agent modes B           # B's permission modes, default first
-cli-agent session           # this folder's conversation id
-cli-agent reset             # forget this folder's conversation
-cli-agent warm [--backend B] [--mode M]   # pre-start a warm backend for this folder (used by Ctrl+Space)
+cli-agent session           # the conversation's scope, key and id
+cli-agent reset             # forget the conversation (the main one: for every shell)
+cli-agent warm [--backend B] [--mode M]   # pre-start the conversation's warm backend (used by Ctrl+Space)
 cli-agent daemon status|stop
 cli-agent config path|get K|set K V|edit
 cli-agent version

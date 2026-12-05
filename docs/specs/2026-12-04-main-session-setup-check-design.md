@@ -224,12 +224,12 @@ All **[builder]** unless marked otherwise.
 
 1. **Main key.** The conversation key in main scope is the literal `main`, never a folder, so it can't collide with folder scope in `$HOME`.
 2. **Who queues.**
-   - **The conversation lock, on both paths.** `ask` takes the per-conversation file lock *before* it reads the stored/pending id and builds its request, and holds it through the whole ask, warm or cold. The wait has no time limit; Ctrl+C cancels it (exit 130, nothing sent). Why:
+   - **The conversation lock, on both paths.** `ask` takes the per-conversation file lock *before* it reads the stored/pending id and builds its request, and holds it through the whole ask, warm or cold. The wait has no time limit; Ctrl+C cancels it (exit 130, nothing sent). Waiters poll the lock (every 20 ms), so they get it in roughly arrival order, not strictly first come first served. Why:
      - a queued request built before the turn ahead of it ran would carry a stale id (no stored id yet → a new id of its own → the warm process replaced, the first turn's context lost; or a second "new" session under the same preset id → a silent fork). Read after the previous turn, it continues that conversation;
      - `reset` (`/new`, `/resume`) takes the same lock, so it waits for a running turn instead of being undone by that turn storing the old id when it ends;
      - a cold run and a warm turn never run on the same session at once.
    - **Belt and braces:** a turn stores its session id only if the stored id is still the one it loaded (or none).
-   - **The daemon's queue** (protocol v3, below) stays as a safety net for clients that do not hold the lock (old or foreign clients): FIFO per conversation, and each turn applies its own mode.
+   - **The daemon's queue** (protocol v3, below) stays as a safety net for clients that do not hold the lock (old or foreign clients): FIFO per conversation for those clients, and each turn applies its own mode.
 3. **Protocol v3.**
    - A queued ask receives `{"queued":true}` right away. That tells "queued" apart from "wedged", since the 3 s `accepted` timeout only applies until the first frame. It then receives `accepted` when its turn starts.
    - The client shows its normal "connecting…" status meanwhile.
@@ -241,7 +241,7 @@ All **[builder]** unless marked otherwise.
      - a detached HEAD shows a 7-character hash.
    - The line is sent on the cold path too. It doesn't count against the context caps.
 6. **`/resume` lists only the current scope's conversations.** Claude Code stores sessions per launch folder, so a conversation can only be resumed by a process started in the same folder.
-   - **Effect:** `/resume N` sets the stored id for the current key for every shell, the same as `/new`. It also clears a pending id. A turn still running in another shell finishes first, because queued turns run in order.
+   - **Effect:** `/resume N` sets the stored id for the current key for every shell, the same as `/new`. It also clears a pending id. A turn still running in another shell finishes first, because `/resume` waits for the conversation lock like `/new`. (Waiters get the lock in roughly arrival order; only the daemon queue, for clients without the lock, is strictly FIFO.)
    - **Index entries:** written when a turn has reported its session id (successful or not), so pre-warmed ids that were never used aren't listed. M1 conversations aren't backfilled.
 
 6a. **Environment: one process, each tab's own environment [user].** The user wants every tab's environment recorded, with the session knowing which tab a message came from and loading that tab's environment. There is no restart on an environment change.

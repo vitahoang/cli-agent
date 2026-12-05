@@ -5,6 +5,7 @@
 - **Permission mode** — the backend's *own* approval/sandbox setting, under its *native* name (e.g. Claude's `manual`, `acceptEdits`, `plan`, `auto`). Not unified across backends. `Shift+Tab` cycles the modes the active backend actually supports.
 - **Conversation** — one backend session. By default it is the backend's *main session*; with `session.scope = "folder"` it is scoped to a (folder, backend) pair. Follow-up messages resume it; `/new` starts a new one; `/resume` goes back to a recent one.
 - **Main session** — the default conversation: one per backend, shared by every shell and folder, with the backend running in `$HOME`. Each message says which folder (and git repo/branch) the shell is in. See [ADR 5](adr/0005-main-session.md).
+- **Location line** — the first line of every message: `Shell location: <folder> (git repo <root>, branch <b>).`, read from `.git/HEAD` without running git. In main scope it adds that the backend's tools run in `$HOME`.
 - **Setup check** — `cli-agent doctor`: ordered PASS/FAIL checks of the install, daemon, logins and key conflicts, in tiers (offline, `--login`, `--full`).
 - **Key conflict** — one of cli-agent's keys (e.g. `Ctrl+Space`) that the terminal or OS takes before the shell sees it.
 - **Cold cache** — a turn where the provider built its prompt cache instead of reading it, which makes the reply slower and costlier.

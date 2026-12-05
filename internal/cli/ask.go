@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -147,6 +148,29 @@ type askTarget struct {
 	bin  string
 	st   *session.Store
 	key  string
+	conv conversation
+}
+
+// runDir is the absolute folder the backend runs in: $HOME for the main
+// session (spec §12.4), else the shell's folder.
+func (tg *askTarget) runDir(env Env) (string, error) {
+	if tg.conv.main() {
+		home := homeDir(env)
+		if home == "" {
+			return "", errors.New("cannot find the home folder ($HOME is not set)")
+		}
+		return filepath.Abs(home)
+	}
+	return workDir(env)
+}
+
+// coldDir is the folder a cold run starts in: $HOME for the main session,
+// else the shell's (our own) working folder, as in M1.
+func (tg *askTarget) coldDir(env Env) (string, error) {
+	if tg.conv.main() {
+		return tg.runDir(env)
+	}
+	return "", nil
 }
 
 // resolveTarget loads the config and resolves backend, mode (checking
@@ -206,11 +230,11 @@ func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
 		return nil, exitUnavailable
 	}
 
-	st, key, _, rc := sessionFor(env, name)
-	if st == nil {
+	conv, rc := sessionFor(env, scopeOf(env, cfg), name)
+	if conv.st == nil {
 		return nil, rc
 	}
-	return &askTarget{cfg: cfg, name: name, be: be, mode: mode, bin: bin, st: st, key: key}, 0
+	return &askTarget{cfg: cfg, name: name, be: be, mode: mode, bin: bin, st: conv.st, key: conv.key, conv: conv}, 0
 }
 
 // runAsk runs one ask and tells herdr (when we run in one of its panes) that
@@ -223,6 +247,9 @@ func runAsk(env Env, args []string) int {
 }
 
 func runAskTurn(env Env, args []string) int {
+	if inTurn(env, "ask") {
+		return exitUsage
+	}
 	o, ok := parseAsk(env, args)
 	if !ok {
 		return exitUsage
@@ -249,6 +276,15 @@ func runAskTurn(env Env, args []string) int {
 		})
 		cancel()
 		prompt = termctx.Wrap(c, prompt)
+	}
+	// where the shell is, first (spec §4.1); also when context is off
+	if cwd, err := workDir(env); err == nil {
+		prompt = termctx.WithLocation(termctx.Location(cwd, tg.conv.main()), prompt)
+	}
+	coldDir, err := tg.coldDir(env)
+	if err != nil {
+		errf("cli-agent: %v", err)
+		return exitBackendErr
 	}
 
 	sigs := env.Signals
@@ -364,7 +400,7 @@ func runAskTurn(env Env, args []string) int {
 		}
 		// Argv[0] is the bare binary name; run the one found on PATH.
 		argv := append([]string{bin}, inv.Argv[1:]...)
-		res := runTurn(be, argv, inv.Stdin, r, status, sigs, req.Resume)
+		res := runTurn(be, argv, inv.Stdin, coldDir, r, status, sigs, req.Resume)
 		if res.startErr != nil {
 			errf("cli-agent: %v", res.startErr)
 			return exitBackendErr
@@ -473,10 +509,12 @@ type turnResult struct {
 // cmd.WaitDelay bounds how long a grandchild that inherited our pipes can
 // keep us waiting. Once the child has been waited for, its whole process
 // group is killed so no stray grandchild outlives the turn.
-func runTurn(be backend.Backend, argv []string, stdin string, r *render.Renderer, status bool, sigs <-chan os.Signal, resumed bool) turnResult {
+func runTurn(be backend.Backend, argv []string, stdin, dir string, r *render.Renderer, status bool, sigs <-chan os.Signal, resumed bool) turnResult {
 	var res turnResult
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Dir = dir // "" is ours
+	cmd.Env = backend.WithInTurn(os.Environ())
 	var tail tailBuffer
 	cmd.Stderr = &tail
 	pr, pw := io.Pipe()
@@ -632,9 +670,10 @@ func takeLock(ctx context.Context, st *session.Store, key string, limit time.Dur
 }
 
 // lockConversation takes the conversation lock for an ask. While another
-// shell's turn holds it, the live status shows "connecting…" (the wait has
-// no limit unless env.LockTimeout says so); an interrupt request ends the
-// wait with exit 130 and nothing sent.
+// shell's turn holds it, the live status shows "connecting…", or without
+// one a single waitingLine goes to stderr (the wait has no limit unless
+// env.LockTimeout says so); an interrupt request ends the wait with exit
+// 130 and nothing sent.
 func lockConversation(env Env, st *session.Store, key string, r *render.Renderer, status bool, sigs <-chan os.Signal) (unlock func(), rc int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -657,6 +696,9 @@ func lockConversation(env Env, st *session.Store, key string, r *render.Renderer
 				tk := time.NewTicker(statusInterval)
 				defer tk.Stop()
 				tick = tk.C
+			} else {
+				// no live status (not a TTY, NO_COLOR...): say why nothing happens
+				fmt.Fprintln(env.Stderr, waitingLine)
 			}
 		case now := <-tick:
 			r.Tick(now)
