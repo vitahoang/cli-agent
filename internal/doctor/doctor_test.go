@@ -83,9 +83,27 @@ func TestDaemonChecks(t *testing.T) {
 	if c := byName(Run(in), "daemon"); c.Status != Warn || c.Hint == "" {
 		t.Fatalf("not running must WARN with a hint: %+v", c)
 	}
+	in.Probe = func() (Daemon, error) { return Daemon{Version: 2, Build: "1.2.3", Processes: 1}, nil }
+	if c := byName(Run(in), "daemon"); c.Status != Pass || !strings.Contains(c.Detail, "1.2.3") {
+		t.Fatalf("same build must PASS: %+v", c)
+	}
+	in.Probe = func() (Daemon, error) { return Daemon{Version: 2, Build: "1.2.2", Stale: true}, nil }
+	if c := byName(Run(in), "daemon"); c.Status != Warn || !strings.Contains(c.Detail, "older build") ||
+		!strings.Contains(c.Detail, "it will be replaced on the next question") || !strings.Contains(c.Detail, "1.2.2") {
+		t.Fatalf("older build must WARN: %+v", c)
+	}
 	in.Probe = func() (Daemon, error) { return Daemon{Version: 1}, nil }
-	if c := byName(Run(in), "daemon"); c.Status != Fail || !strings.Contains(c.Detail, "1") || c.Hint == "" {
-		t.Fatalf("version mismatch: %+v", c)
+	if c := byName(Run(in), "daemon"); c.Status != Warn || !strings.Contains(c.Detail, "older build") ||
+		!strings.Contains(c.Detail, "protocol 1") || !strings.Contains(c.Detail, "it will be replaced on the next question") {
+		t.Fatalf("older protocol must WARN: %+v", c)
+	}
+	in.Probe = func() (Daemon, error) { return Daemon{Version: 3}, nil }
+	if c := byName(Run(in), "daemon"); c.Status != Fail || !strings.Contains(c.Detail, "3") || c.Hint == "" {
+		t.Fatalf("newer protocol must FAIL: %+v", c)
+	}
+	in.Probe = func() (Daemon, error) { return Daemon{Version: 2, Draining: true}, nil }
+	if c := byName(Run(in), "daemon"); c.Status != Warn || !strings.Contains(c.Detail, "upgrading") {
+		t.Fatalf("draining must WARN: %+v", c)
 	}
 	in.Probe = func() (Daemon, error) { return Daemon{}, errors.New("boom") }
 	if c := byName(Run(in), "daemon"); c.Status != Fail {

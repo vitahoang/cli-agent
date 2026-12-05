@@ -209,7 +209,8 @@ func TestQueuedAskOnShutdown(t *testing.T) {
 	h := newMem(t, "hold,ok")
 	a := h.running(context.Background(), "one")
 	b := h.queuedAsk(context.Background(), h.req("two"))
-	h.m.shutdown()
+	h.m.shutdown(false)
+	h.m.wake()
 	if res := wait(t, b.out); res.end.Reason != ReasonShuttingDown || res.sent {
 		t.Fatalf("queued %+v", res.end)
 	}

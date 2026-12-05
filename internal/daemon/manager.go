@@ -32,6 +32,13 @@ const (
 	// on it: the turn is interrupted, the connection closed without an End
 	// frame, and the resumed client sees EOF (a daemon failure to it).
 	DefaultWriteTimeout = 60 * time.Second
+	// DefaultDrainTimeout bounds an upgrade's drain (spec 2026-12-04 §12.8).
+	DefaultDrainTimeout = 10 * time.Minute
+	// sessionsGoneWait bounds how long a stopping daemon waits for its
+	// sessions' processes to end before it answers the asks it held and
+	// releases its lock (Close kills a process group after its grace
+	// period, so this is a backstop).
+	sessionsGoneWait = 15 * time.Second
 )
 
 // Options configures a Manager (and the Serve loop that runs it). Zero values
@@ -60,6 +67,11 @@ type Options struct {
 	// (default os.Getuid()).
 	PeerUID func(net.Conn) (int, error)
 	UID     int
+	// DrainTimeout bounds an upgrade's drain: turns still running then are
+	// killed (default DefaultDrainTimeout).
+	DrainTimeout time.Duration
+	// Build is what status reports about the daemon's binary.
+	Build Build
 }
 
 // Manager owns the warm sessions, one per conversation key.
@@ -79,8 +91,16 @@ type Manager struct {
 	nextTurn   uint64                // last turn id handed out
 	emptySince time.Time
 	closed     bool
-	closedc    chan struct{} // closed by shutdown: wakes queued asks
-	live       int           // started sessions not yet ended
+	closedc    chan struct{} // closed by wake, once the sessions ended: wakes queued and held asks
+	woken      bool
+	live       int // started sessions not yet ended
+
+	// Upgrade (drain in place): draining is set and drainc closed by
+	// Upgrade; drainedc is closed once no ask holds a turn any more.
+	draining bool
+	drainc   chan struct{}
+	drainedc chan struct{}
+	drained  bool
 
 	wg    sync.WaitGroup // background goroutines (waiters, closers, watchdogs)
 	stopc chan struct{}  // closed by the stop op
@@ -111,8 +131,11 @@ func NewManager(o Options) *Manager {
 		o.PeerUID = peerUID
 		o.UID = os.Getuid()
 	}
+	if o.DrainTimeout <= 0 {
+		o.DrainTimeout = DefaultDrainTimeout
+	}
 	return &Manager{o: o, procs: map[string]*warmProc{}, queues: map[string]*turnQueue{}, emptySince: o.Now(),
-		stopc: make(chan struct{}), closedc: make(chan struct{})}
+		stopc: make(chan struct{}), closedc: make(chan struct{}), drainc: make(chan struct{}), drainedc: make(chan struct{})}
 }
 
 // turnQueue is a conversation's turn: one ask holds it (the queue exists),
@@ -126,8 +149,16 @@ type turnQueue struct {
 // It returns an End, and holds nothing, when the client went away (or
 // queued failed) or the daemon shuts down meanwhile; otherwise the caller
 // holds key's turn and must releaseTurn it.
+//
+// While the daemon drains for an upgrade no turn starts: an ask arriving
+// then, or still waiting in a queue, or handed the turn after the drain
+// began, is held (see hold) and never runs here.
 func (m *Manager) takeTurn(ctx context.Context, key string, queued func() error) *End {
 	m.mu.Lock()
+	if m.draining {
+		m.mu.Unlock()
+		return m.hold(ctx, queued)
+	}
 	if m.closed {
 		m.mu.Unlock()
 		return &End{Reason: ReasonShuttingDown}
@@ -148,22 +179,65 @@ func (m *Manager) takeTurn(ctx context.Context, key string, queued func() error)
 	} else {
 		select {
 		case <-w:
-			return nil
+			m.mu.Lock()
+			if !m.draining {
+				m.mu.Unlock()
+				return nil
+			}
+			m.releaseTurnLocked(key) // the drain began: start nothing, pass it on
+			m.mu.Unlock()
+			return m.hold(ctx, nil)
+		case <-m.drainc:
+			m.leaveQueue(key, q, w)
+			return m.hold(ctx, nil) // queued was sent already
 		case <-ctx.Done():
 			end = End{Reason: reasonClientGone}
 		case <-m.closedc:
 			end = End{Reason: ReasonShuttingDown}
 		}
 	}
+	m.leaveQueue(key, q, w)
+	return &end
+}
+
+// leaveQueue takes the waiter w out of key's queue q, passing the turn on if
+// it was handed to w meanwhile.
+func (m *Manager) leaveQueue(key string, q *turnQueue, w chan struct{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	select {
-	case <-w: // handed to us meanwhile: pass it on
+	case <-w:
 		m.releaseTurnLocked(key)
 	default:
 		q.waiting = slices.DeleteFunc(q.waiting, func(c chan struct{}) bool { return c == w })
 	}
-	return &end
+}
+
+// hold keeps an ask that may not start its turn (the daemon drains for an
+// upgrade) until the old daemon is done: it first calls queued (if not
+// nil: the client shows its connecting status and applies no timeout),
+// then waits until every session of this daemon has ended (wake), and
+// answers ReasonUpgrading: the client then waits for the successor and
+// sends the ask again. Holding the ask (instead of telling the client to
+// retry at once) means the client never polls the old daemon, and by the
+// time it is told to retry, the old daemon's processes are gone and its
+// listener closed, so the ask cannot reach the old daemon again and its
+// session is not "in use" by an old process. A client that goes away
+// meanwhile just leaves.
+func (m *Manager) hold(ctx context.Context, queued func() error) *End {
+	if queued != nil && queued() != nil {
+		return &End{Reason: reasonClientGone}
+	}
+	select {
+	case <-m.closedc:
+	case <-ctx.Done():
+		select {
+		case <-m.closedc: // the connection was closed because the daemon is done
+		default:
+			return &End{Reason: reasonClientGone}
+		}
+	}
+	return &End{Reason: ReasonUpgrading}
 }
 
 // releaseTurn hands key's turn to the next waiting ask, if any.
@@ -177,6 +251,7 @@ func (m *Manager) releaseTurnLocked(key string) {
 	q := m.queues[key]
 	if len(q.waiting) == 0 {
 		delete(m.queues, key)
+		m.checkDrainedLocked()
 		return
 	}
 	w := q.waiting[0]
@@ -439,6 +514,9 @@ func (m *Manager) Warm(req Request) End {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.draining {
+		return End{Reason: ReasonUpgrading}
+	}
 	if m.closed {
 		return End{Reason: ReasonShuttingDown}
 	}
@@ -844,16 +922,73 @@ func (m *Manager) Reap() (exit bool) {
 // requestStop asks Serve to shut down (the stop op).
 func (m *Manager) requestStop() { m.stop1.Do(func() { close(m.stopc) }) }
 
-// shutdown refuses new sessions and closes all current ones.
-func (m *Manager) shutdown() {
+// Upgrade starts the drain in place (the upgrade op): no turn starts any
+// more (asks are held, see hold; warm answers ReasonUpgrading), running
+// turns go on (interrupt and status still work), idle sessions are stopped
+// at once. Serve exits once no ask holds a turn (drainedc), or kills what is
+// left after DrainTimeout. A second call does nothing.
+func (m *Manager) Upgrade() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.closed {
-		close(m.closedc)
+	if m.draining || m.closed {
+		return
 	}
+	m.draining = true
+	close(m.drainc)
+	for _, p := range m.procs {
+		if !p.busy && m.queues[p.key] == nil {
+			m.dropAndStopLocked(p)
+		}
+	}
+	m.checkDrainedLocked()
+}
+
+// checkDrainedLocked closes drainedc once draining and no ask holds a turn.
+// m.mu is held.
+func (m *Manager) checkDrainedLocked() {
+	if m.draining && !m.drained && len(m.queues) == 0 {
+		m.drained = true
+		close(m.drainedc)
+	}
+}
+
+func (m *Manager) isDraining() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.draining
+}
+
+// shutdown refuses new sessions and closes all current ones; with kill, a
+// session running a turn is killed at once (the drain deadline). Queued and
+// held asks are answered only by wake.
+func (m *Manager) shutdown(kill bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.closed = true
 	for _, p := range m.procs {
+		if kill && p.busy {
+			p.s.Kill()
+		}
 		m.dropAndStopLocked(p)
+	}
+}
+
+// awaitSessions waits (at most d) until every started session has ended.
+func (m *Manager) awaitSessions(d time.Duration) {
+	deadline := time.Now().Add(d)
+	for m.running() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// wake answers the asks still queued (ReasonShuttingDown) or held
+// (ReasonUpgrading).
+func (m *Manager) wake() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.woken {
+		m.woken = true
+		close(m.closedc)
 	}
 }
 
@@ -863,7 +998,8 @@ func (m *Manager) wait() { m.wg.Wait() }
 // Close stops all sessions and waits for them. Only for a Manager used
 // without Serve (Serve shuts its manager down itself).
 func (m *Manager) Close() {
-	m.shutdown()
+	m.shutdown(false)
+	m.wake()
 	m.wait()
 }
 

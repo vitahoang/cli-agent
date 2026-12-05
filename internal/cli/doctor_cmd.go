@@ -186,7 +186,12 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		if errors.Is(err, daemon.ErrConnection) {
 			return doctor.Daemon{}, doctor.ErrNotRunning
 		}
-		return doctor.Daemon{Version: p.Version, Processes: p.Processes}, err
+		d := doctor.Daemon{Version: p.Version, Processes: p.Processes, Draining: p.Draining}
+		if p.Version == daemon.Version {
+			d.Build = describeBuild(p.Build)
+			d.Stale = daemon.NeedsUpgrade(daemon.SelfBuild(env.Version), p.Build)
+		}
+		return d, err
 	}
 	in.Keys = func() (keymap.Result, error) { return keyScan(env) }
 	return in

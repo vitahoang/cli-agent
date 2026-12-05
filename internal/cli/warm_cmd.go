@@ -85,19 +85,35 @@ func runWarm(env Env, args []string) int {
 
 	cl := daemon.Client{Socket: socketFor(env)}
 	ctx := context.Background()
-	if err := daemon.Ensure(ctx, cl.Socket, func() error { return spawnDaemon(env) }); err != nil {
+	spawn := func() error { return spawnDaemon(env) }
+	if err := daemon.Ensure(ctx, cl.Socket, spawn); err != nil {
 		return fail(err.Error())
 	}
+	// An older daemon is asked to upgrade (and the next ask follows it to
+	// its successor); nothing is warmed in it, nor in a draining one.
+	dc := &daemonCheck{self: daemon.SelfBuild(env.Version)}
+	cold, err := checkDaemon(cl, spawn, dc)
+	switch {
+	case err != nil:
+		return fail(err.Error())
+	case cold != "":
+		return fail(cold)
+	case dc.upgraded && !dc.stopped:
+		if wrotePending {
+			_ = tg.st.Delete(pendingKey(tg.key))
+		}
+		return 0
+	}
 	end, err := cl.Warm(ctx, req)
-	if err == nil && end.Reason == daemon.ReasonVersion {
-		if err = restartDaemon(cl, func() error { return spawnDaemon(env) }); err == nil {
+	if err == nil && end.Reason == daemon.ReasonVersion && end.V < daemon.Version && !dc.stopped {
+		if err = restartDaemon(cl, spawn); err == nil {
 			end, err = cl.Warm(ctx, req)
 		}
 	}
 	switch {
 	case err != nil:
 		return fail(err.Error())
-	case end.Reason == daemon.ReasonBusy:
+	case end.Reason == daemon.ReasonBusy, end.Reason == daemon.ReasonUpgrading:
 		// a turn runs (or waits) there; the process is warm by definition.
 		// A pending id made up just now was not used: do not leave it.
 		if wrotePending {

@@ -49,6 +49,11 @@ var ErrNotRunning = errors.New("no daemon answers")
 type Daemon struct {
 	Version   int // protocol version
 	Processes int
+	Build     string // its build, for display ("" when it reports none)
+	// Stale: same protocol, but an older build that this binary's next
+	// question replaces (by draining it in place).
+	Stale    bool
+	Draining bool // it is draining for an upgrade
 }
 
 // Socket says which socket path is in use and why.
@@ -182,12 +187,28 @@ func checkDaemon(in Inputs) Check {
 	case err != nil:
 		return Check{Name: "daemon", Status: Fail, Detail: err.Error(),
 			Hint: "run `cli-agent daemon stop`, then try again"}
-	case d.Version != in.DaemonVersion:
+	case d.Version > in.DaemonVersion:
+		// never replaced by this binary: its questions run cold
 		return Check{Name: "daemon", Status: Fail,
-			Detail: fmt.Sprintf("speaks protocol %d, this binary speaks %d", d.Version, in.DaemonVersion),
-			Hint:   "run `cli-agent daemon stop`; the next question starts a matching one"}
+			Detail: fmt.Sprintf("speaks protocol %d, newer than this binary's %d; questions run without warm sessions", d.Version, in.DaemonVersion),
+			Hint:   "update this binary, or run `cli-agent daemon stop` to go back to this version's daemon"}
+	case d.Version < in.DaemonVersion:
+		return Check{Name: "daemon", Status: Warn,
+			Detail: fmt.Sprintf("older build (protocol %d), it will be replaced on the next question", d.Version),
+			Hint:   "nothing to do: running replies finish first"}
+	case d.Draining:
+		return Check{Name: "daemon", Status: Warn, Detail: "upgrading: it finishes its running replies, then a new one takes over",
+			Hint: "nothing to do"}
+	case d.Stale:
+		return Check{Name: "daemon", Status: Warn,
+			Detail: fmt.Sprintf("older build (%s), it will be replaced on the next question", d.Build),
+			Hint:   "nothing to do: running replies finish first"}
 	}
-	return Check{Name: "daemon", Status: Pass, Detail: fmt.Sprintf("running, protocol %d, %d warm session(s)", d.Version, d.Processes)}
+	build := ""
+	if d.Build != "" {
+		build = ", build " + d.Build
+	}
+	return Check{Name: "daemon", Status: Pass, Detail: fmt.Sprintf("running, protocol %d%s, %d warm session(s)", d.Version, build, d.Processes)}
 }
 
 func checkSocket(in Inputs) Check {

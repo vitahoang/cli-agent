@@ -512,4 +512,47 @@ test_folder_scope_env_change_restarts() {
   ! grep -q -- '--settings' $DIR/spawn.log || { REASON="folder scope got --settings"; return 1 }
 }
 
+# ---- upgrades -----------------------------------------------------------------
+
+# A new build installed over the binary while a reply streams: the old
+# daemon drains in place. The reply completes; the next question, from a
+# second shell, waits for it and is answered by a new daemon.
+test_upgrade_drains_old_daemon_in_place() {
+  local bin=$TMP/t$(( NSTART + 1 ))/bin
+  mkdir -p $bin && cp $TMP/bin/cli-agent $bin/cli-agent || { REASON="copy failed"; return 1 }
+  ( cd $ROOT && go build -ldflags "-X main.version=e2e-next" -o $bin/cli-agent.next ./cmd/cli-agent ) ||
+    { REASON="build failed"; return 1 }
+  t_start CLI_AGENT_BIN=$bin/cli-agent PATH=$bin:$TMP/bin:/usr/local/bin:/usr/bin:/bin || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  cli daemon status
+  local old=${${REPLY#*\(pid }%%\)*}
+  [[ $old == <-> ]] || { REASON="cannot read the daemon pid from: $REPLY"; return 1 }
+  contains "$REPLY" "build dev, $bin/cli-agent" "old daemon's build" || return 1
+  t_line "drip please"
+  t_expect "DRIP line 01" || return 1
+  mv -f $bin/cli-agent.next $bin/cli-agent || { REASON="install failed"; return 1 }
+  second_shell || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1   # its warm asks for the upgrade
+  wait_until 5 "the old daemon to drain" eval 'cli daemon status; [[ $REPLY == *upgrading* ]]' || return 1
+  pid_alive $old || { REASON="the old daemon exited during the reply"; return 1 }
+  on Z2 t_line "second"
+  on Z2 t_expect "connecting" || return 1
+  on Z2 t_expect "ECHO 1: second" 20 || return 1
+  on Z2 t_expect "PROMPT> " || return 1
+  # the first reply was not cut short
+  t_expect "DRIP line 30" 1 || return 1
+  t_expect "PROMPT> " 1 || return 1
+  lacks "$BEFORE" "✗" "first reply" || return 1
+  _t_clean $PTY_OUT[Z2]$RAW
+  lacks "$REPLY" "unavailable" "a cold fallback" || return 1
+  cli daemon status
+  local now=${${REPLY#*\(pid }%%\)*}
+  [[ $now == <-> && $now != $old ]] || { REASON="daemon pid $old -> $now"; return 1 }
+  contains "$REPLY" "build e2e-next, $bin/cli-agent" "new daemon's build" || return 1
+  pid_alive $old && { REASON="the old daemon $old is still running"; return 1 }
+  spawns; is "$REPLY" 2 "claude processes started" || return 1
+  return 0
+}
+
 t_run_tests e2e "${1-}"

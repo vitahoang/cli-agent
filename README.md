@@ -144,10 +144,11 @@ follow-up             ~5.7 s          ~1–2 s
 - Mode changes (`Shift+Tab`) are applied to the running process and **verified**. If Claude refuses one (e.g. `bypassPermissions`, which needs a launch flag), the process is restarted in the requested mode rather than silently staying in the old one.
 - Each message carries your shell's current environment (PATH, credentials, config dirs), so the backend runs with the same settings as a direct call. With `session.scope = "folder"` a changed environment restarts that folder's idle process; the main conversation never restarts for it (see *Per-tab environment*).
 - If the daemon can't be used, cli-agent falls back to starting the backend directly and says so in one dim line. A message that already started streaming is never re-run.
+- **Upgrades don't cut replies.** After you install or rebuild cli-agent, the next message finds the daemon is an older build and asks it to step down: it finishes the replies it is streaming in other shells (Ctrl+C still works), starts nothing new, then exits, and your message (showing "connecting…" meanwhile) is answered by a fresh daemon. A daemon from a *newer* cli-agent is left alone; the older binary answers without warm sessions. `cli-agent doctor` says which case you're in.
 - Warm sessions need Linux or macOS. Set `CLI_AGENT_NO_DAEMON=1` to always start the backend directly, or `CLI_AGENT_NO_WARM=1` to skip pre-warming on `Ctrl+Space`.
 
 ```sh
-cli-agent daemon status   # warm processes: conversation key, backend, mode, idle time
+cli-agent daemon status   # its build, and warm processes: conversation key, backend, mode, idle time
 cli-agent daemon stop     # stop the daemon and every warm process
 ```
 

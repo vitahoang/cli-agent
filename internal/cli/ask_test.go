@@ -29,11 +29,11 @@ func TestMain(m *testing.M) {
 		// runs the real command line (used where a signal must hit a
 		// separate process); children are fake backends, not this again
 		os.Unsetenv("CLI_AGENT_TEST_RUN_CLI")
-		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
+		os.Exit(NewRoot(testBinVersion()).Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
 	}
 	if len(os.Args) >= 3 && os.Args[1] == "daemon" && os.Args[2] == "--serve" {
 		// the auto-spawned daemon: this binary re-executed as cli-agent
-		os.Exit(NewRoot("test").Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
+		os.Exit(NewRoot(testBinVersion()).Run(os.Args[1:], Env{Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}))
 	}
 	if os.Getenv("CLI_AGENT_FAKE_WARM") != "" && slices.Contains(os.Args, "--input-format") {
 		wFakeWarm()

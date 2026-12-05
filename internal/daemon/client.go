@@ -166,6 +166,29 @@ func (c Client) Status() ([]ProcInfo, error) {
 	return procs, err
 }
 
+// StatusReply returns the daemon's whole status reply.
+func (c Client) StatusReply() (StatusReply, error) {
+	var st StatusReply
+	end, err := c.simple(context.Background(), Request{V: Version, Op: OpStatus}, func(f Frame) error {
+		if f.Status != nil {
+			st = *f.Status
+		}
+		return nil
+	})
+	if err == nil && !end.OK {
+		err = fmt.Errorf("daemon: status refused: %s", end.Reason)
+	}
+	return st, err
+}
+
+// Upgrade asks the daemon to drain in place and exit: it starts no more
+// turns, lets the running ones finish (interrupt and status still work),
+// then exits. A daemon that does not know the op answers with an error
+// (protocol v2: its version error).
+func (c Client) Upgrade() (End, error) {
+	return c.simple(context.Background(), Request{V: Version, Op: OpUpgrade}, nil)
+}
+
 // Stop asks the daemon to exit.
 func (c Client) Stop() error {
 	end, err := c.simple(context.Background(), Request{V: Version, Op: OpStop}, nil)

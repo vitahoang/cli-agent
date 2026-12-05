@@ -9,4 +9,6 @@ type RunOptions struct {
 	// Idle is the idle timeout per warm process and for the daemon itself
 	// (default 10 minutes).
 	Idle time.Duration
+	// Build is what status reports about this daemon (SelfBuild).
+	Build Build
 }

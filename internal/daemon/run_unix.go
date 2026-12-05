@@ -49,5 +49,5 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}()
 	// a warm request also refreshes the key-conflict cache when it is stale
 	ks := newKeyScanner(ctx)
-	return ServeHooks(ctx, socketOnly{ln}, NewManager(Options{Idle: opts.Idle}), Hooks{OnWarm: ks.kick})
+	return ServeHooks(ctx, socketOnly{ln}, NewManager(Options{Idle: opts.Idle, Build: opts.Build}), Hooks{OnWarm: ks.kick})
 }

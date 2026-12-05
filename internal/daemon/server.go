@@ -23,19 +23,23 @@ const (
 )
 
 // Serve accepts connections on ln (one goroutine each, one request per
-// connection) until ctx ends, a stop request arrives, the listener fails, or
-// mgr has held no process for its idle period. Temporary accept errors (out
-// of file descriptors) are retried with back-off. It then closes ln, stops
-// every warm process (stdin closed, group killed after the grace period),
-// closes open connections and waits for all its goroutines before
-// returning. Serve returns nil except on a listener failure.
+// connection) until ctx ends, a stop request arrives, the listener fails,
+// mgr has held no process for its idle period, or an upgrade's drain is
+// over (no turn left running, or DrainTimeout passed: the turns left are
+// killed and their connections closed without an End frame). Temporary
+// accept errors (out of file descriptors) are retried with back-off. It
+// then closes ln, stops every warm process (stdin closed, group killed
+// after the grace period) and waits for them to end, answers the asks
+// still queued or held, closes open connections and waits for all its
+// goroutines before returning. Serve returns nil except on a listener
+// failure.
 func Serve(ctx context.Context, ln net.Listener, mgr *Manager) error {
 	return ServeHooks(ctx, ln, mgr, Hooks{})
 }
 
 // ServeHooks is Serve with callbacks (see Hooks).
 func ServeHooks(ctx context.Context, ln net.Listener, mgr *Manager, h Hooks) error {
-	s := &server{m: mgr, hooks: h, conns: map[net.Conn]struct{}{}}
+	s := &server{m: mgr, hooks: h, conns: map[net.Conn]struct{}{}, running: map[*conn]struct{}{}}
 	acceptErr := make(chan error, 1)
 	quit := make(chan struct{})
 	go func() {
@@ -76,7 +80,9 @@ func ServeHooks(ctx context.Context, ln net.Listener, mgr *Manager, h Hooks) err
 		tick = t.C
 	}
 	var err error
-	accepting := true
+	accepting, expired := true, false
+	drainc := mgr.drainc
+	var deadline <-chan time.Time
 loop:
 	for {
 		select {
@@ -88,6 +94,16 @@ loop:
 			if mgr.Reap() {
 				break loop
 			}
+		case <-drainc: // upgrade: the drain began
+			drainc = nil
+			t := time.NewTimer(mgr.o.DrainTimeout)
+			defer t.Stop()
+			deadline = t.C
+		case <-mgr.drainedc: // no turn left
+			break loop
+		case <-deadline:
+			expired = true
+			break loop
 		case err = <-acceptErr:
 			accepting = false
 			break loop
@@ -103,7 +119,16 @@ loop:
 			}
 		}
 	}
-	mgr.shutdown()
+	if expired {
+		// the turns still running lose their connection (exit 1 in the
+		// client: the turn may have had effects) and are killed
+		s.dropRunning()
+	}
+	mgr.shutdown(expired)
+	// Before anyone is told to retry, this daemon's processes are gone:
+	// its successor never runs a session one of them still holds.
+	mgr.awaitSessions(sessionsGoneWait)
+	mgr.wake()
 	s.closeAll()
 	s.wg.Wait()
 	mgr.wait()
@@ -111,12 +136,23 @@ loop:
 }
 
 type server struct {
-	m      *Manager
-	hooks  Hooks
-	wg     sync.WaitGroup
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	closed bool
+	m       *Manager
+	hooks   Hooks
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	running map[*conn]struct{} // asks whose turn started (accepted)
+	closed  bool
+}
+
+// dropRunning closes the connection of every ask whose turn started: its
+// client sees a lost connection, never an End frame.
+func (s *server) dropRunning() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.running {
+		c.Conn.Close()
+	}
 }
 
 func (s *server) track(c net.Conn) bool {
@@ -214,7 +250,9 @@ func (s *server) handle(nc net.Conn) {
 		}
 		return
 	}
-	if req.V != Version {
+	// upgrade is the one op accepted whatever the version: a client of
+	// another protocol may still replace this daemon by draining it
+	if req.V != Version && req.Op != OpUpgrade {
 		c.end(End{Reason: ReasonVersion, V: Version})
 		return
 	}
@@ -232,9 +270,16 @@ func (s *server) handle(nc net.Conn) {
 	case OpDrop:
 		c.end(s.m.Drop(req.Key))
 	case OpStatus:
-		if c.send(Frame{Status: &StatusReply{Processes: s.m.Status()}}) == nil {
+		st := &StatusReply{Processes: s.m.Status(), Draining: s.m.isDraining()}
+		if b := s.m.o.Build; b != (Build{}) {
+			st.Build = &b
+		}
+		if c.send(Frame{Status: st}) == nil {
 			c.end(End{OK: true})
 		}
+	case OpUpgrade:
+		c.end(End{OK: true})
+		s.m.Upgrade()
 	case OpStop:
 		c.end(End{OK: true})
 		s.m.requestStop()
@@ -261,10 +306,20 @@ func (s *server) ask(c *conn, br *bufio.Reader, req Request) {
 		cancel()
 	}()
 	hooks := askHooks{
-		queued:   func() error { return c.send(Frame{Queued: true}) },
-		accepted: func(turn uint64) error { return c.send(Frame{Accepted: true, Turn: turn}) },
-		sent:     func() error { return c.send(Frame{Sent: true}) },
+		queued: func() error { return c.send(Frame{Queued: true}) },
+		accepted: func(turn uint64) error {
+			s.mu.Lock()
+			s.running[c] = struct{}{}
+			s.mu.Unlock()
+			return c.send(Frame{Accepted: true, Turn: turn})
+		},
+		sent: func() error { return c.send(Frame{Sent: true}) },
 	}
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, c)
+		s.mu.Unlock()
+	}()
 	end := s.m.ask(ctx, req, hooks, func(e event.Event) error {
 		f, err := EncodeEvent(e)
 		if err != nil || f == nil {

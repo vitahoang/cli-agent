@@ -340,49 +340,6 @@ func TestAskCtrlCInterruptsViaSecondConnection(t *testing.T) {
 	}
 }
 
-func TestAskVersionMismatchStopsAndRestarts(t *testing.T) {
-	w := newWarmEnv(t, "t1")
-	ln, err := daemon.Listen(w.sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldV := "" // no "v": an older daemon than ours
-	var mu sync.Mutex
-	versions, stops := 0, 0
-	go func() { // an "old daemon"
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			line, _ := bufio.NewReader(c).ReadString('\n')
-			mu.Lock()
-			if strings.Contains(line, `"op":"stop"`) {
-				stops++
-				c.Write([]byte(`{"end":{"ok":true}}` + "\n"))
-				c.Close()
-				ln.Close()
-				mu.Unlock()
-				return
-			}
-			if strings.Contains(line, `"op":"ask"`) { // not Ensure's bare connect probe
-				versions++
-			}
-			c.Write([]byte(`{"end":{"ok":false,"reason":"version"` + oldV + `}}` + "\n"))
-			c.Close()
-			mu.Unlock()
-		}
-	}()
-	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
-		t.Fatalf("rc=%d err=%s", rc, w.err.String())
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if versions != 1 || stops != 1 || len(w.spawns()) != 1 || !strings.Contains(w.out.String(), "Got it: plum.") {
-		t.Fatalf("versions=%d stops=%d spawns=%d out=%q err=%q", versions, stops, len(w.spawns()), w.out.String(), w.err.String())
-	}
-}
-
 func TestModelAndNoMCPReachWarmArgv(t *testing.T) {
 	w := newWarmEnv(t, "t1")
 	os.WriteFile(w.cfg, []byte("[backends.claude]\nmcp = false\nmodel = \"haiku\"\n"), 0o600)
@@ -472,48 +429,6 @@ func TestResetForgetsPending(t *testing.T) {
 	}
 	if _, ok := w.pending(); ok {
 		t.Fatal("reset left a pending id")
-	}
-}
-
-func TestAskNewerDaemonFallsBackCold(t *testing.T) {
-	w := newWarmEnv(t, "t1")
-	t.Setenv("CLI_AGENT_FAKE_WARM", "") // the cold fake
-	t.Setenv("CLI_AGENT_FAKE_BACKEND", "1")
-	t.Setenv("FAKE_FIXTURES", fixDir+"text.jsonl")
-	t.Setenv("FAKE_EXITS", "0")
-	ln, err := daemon.Listen(w.sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	var mu sync.Mutex
-	var ops []string
-	go func() { // a newer daemon that also learns "drop"
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			line, _ := bufio.NewReader(c).ReadString('\n')
-			mu.Lock()
-			for _, op := range []string{"ask", "stop", "drop"} {
-				if strings.Contains(line, `"op":"`+op+`"`) {
-					ops = append(ops, op)
-				}
-			}
-			mu.Unlock()
-			fmt.Fprintf(c, `{"end":{"ok":false,"reason":"version","v":%d}}`+"\n", daemon.Version+1)
-			c.Close()
-		}
-	}()
-	if rc := w.run("ask", "--mode", "manual", "--", "hi"); rc != 0 {
-		t.Fatalf("rc=%d err=%s", rc, w.err.String())
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if strings.Join(ops, ",") != "ask,drop" || len(w.spawns()) != 0 || w.out.Len() == 0 ||
-		!strings.Contains(w.err.String(), "(warm session unavailable: ") {
-		t.Fatalf("ops=%v spawns=%d out=%q err=%q", ops, len(w.spawns()), w.out.String(), w.err.String())
 	}
 }
 
@@ -767,7 +682,7 @@ func TestAskDoesNotSendLastCmdEnv(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatal("no ask request seen")
+		t.Fatalf("no ask request seen: %+v", reqs)
 	}
 }
 

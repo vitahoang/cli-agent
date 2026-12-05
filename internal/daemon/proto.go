@@ -13,6 +13,7 @@
 //	  {"v":3,"op":"drop","key":…}
 //	  {"v":3,"op":"status"}
 //	  {"v":3,"op":"stop"}
+//	  {"v":N,"op":"upgrade"}   (accepted whatever N: drain in place, then exit)
 //	daemon → client:
 //	  {"queued":true}     (ask only, first frame when another turn of the conversation runs or waits)
 //	  {"accepted":true,"turn":N}   (ask only: its turn starts, the slot is reserved; first frame unless queued)
@@ -25,7 +26,8 @@
 //	  {"event":{"kind":"session","id":…}}
 //	  {"event":{"kind":"usage","cache_read":N,"cache_write":N}}
 //	  {"event":{"kind":"done"}}
-//	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"queued":N,"pid":N}]}}
+//	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"queued":N,"pid":N}],
+//	             "build":{"version":…,"exe":…,"mtime":…,"pid":N},"draining":bool}}
 //	  {"end":{"ok":bool,"session_id":…,"reason":…}}   (always last, once)
 //
 // End is missing only when a frame write to the client failed (it stopped
@@ -74,8 +76,24 @@
 // waits and answers {"ok":true,"reason":"busy"} (each queued ask replaces the
 // idle process itself if it differs).
 //
-// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":3}}
-// so a newer client can stop and replace an old daemon.
+// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":3}},
+// except upgrade, which is accepted whatever its "v".
+//
+// Upgrades (spec 2026-12-04 §12.7–9). status reports the daemon's build:
+// main.version, its executable's path and modification time. A client
+// whose own build should replace it (NeedsUpgrade, or an older protocol)
+// sends upgrade; the daemon answers ok and drains in place: it keeps its
+// socket and lock, starts no turn (warm answers "upgrading"; an ask, even
+// one already queued, gets {"queued":true} and is held), lets the running
+// turns finish (interrupt and status still work), stops its idle
+// processes, then closes its listener, waits for its processes to end,
+// answers the held asks {"end":{"ok":false,"reason":"upgrading"}} (nothing
+// was sent) and exits. The client then starts a new daemon and sends the
+// ask again. So nothing runs in two daemons at once. A drain lasting
+// DrainTimeout (10 min) kills the turns left: their connections are closed
+// without an End frame. A daemon without the op (protocol v2 answers with
+// its version error) is sent stop, once. A client never replaces a daemon
+// of a newer protocol (it runs cold).
 package daemon
 
 import (
@@ -101,6 +119,9 @@ const (
 	// OpDrop stops and forgets key's process if it is idle (a turn runs or
 	// waits: ReasonBusy; no process: ok with ReasonNotRunning).
 	OpDrop = "drop"
+	// OpUpgrade makes the daemon drain in place and exit (see the package
+	// doc). It is the one op accepted whatever the request's "v".
+	OpUpgrade = "upgrade"
 )
 
 // End reasons (End.Reason) for ok=false. ReasonExited and ReasonBadRequest
@@ -122,6 +143,10 @@ const (
 	// not be started; details follow after ": ". The turn was not sent.
 	ReasonModeChangeFailed = "mode_change_failed"
 	ReasonInternal         = "internal" // a daemon bug (recovered panic)
+	// ReasonUpgrading: the daemon drained for an upgrade and is exiting;
+	// nothing was started (ask, warm). The client waits for its successor
+	// and sends the request again.
+	ReasonUpgrading = "upgrading"
 )
 
 // MaxRequestBytes bounds one request line (prompt plus terminal context).
@@ -176,9 +201,11 @@ type End struct {
 	V         int    `json:"v,omitempty"` // set with ReasonVersion
 }
 
-// StatusReply lists the warm processes.
+// StatusReply lists the warm processes and says which build the daemon is.
 type StatusReply struct {
 	Processes []ProcInfo `json:"processes"`
+	Build     *Build     `json:"build,omitempty"`    // absent from daemons older than the upgrade op
+	Draining  bool       `json:"draining,omitempty"` // an upgrade's drain is in progress
 }
 
 // ProcInfo describes one warm process.

@@ -52,6 +52,7 @@ func daemonServe(env Env) int {
 	err = daemon.Run(context.Background(), daemon.RunOptions{
 		Socket: socketFor(env),
 		Idle:   time.Duration(cfg.Daemon.IdleMinutes) * time.Minute,
+		Build:  daemon.SelfBuild(env.Version),
 	})
 	if err != nil && !errors.Is(err, daemon.ErrRunning) {
 		fmt.Fprintf(env.Stderr, "cli-agent: daemon: %v\n", err)
@@ -60,9 +61,23 @@ func daemonServe(env Env) int {
 	return 0
 }
 
+// describeBuild is a daemon build for display: "1.2.3, /usr/bin/cli-agent
+// (modified 2026-12-05 10:04:05)"; "unknown" for a daemon that reports none.
+func describeBuild(b daemon.Build) string {
+	if b.Exe == "" && b.Version == "" {
+		return "unknown"
+	}
+	s := b.Version + ", " + b.Exe
+	if !b.ModTime.IsZero() {
+		s += " (modified " + b.ModTime.Local().Format("2006-01-02 15:04:05") + ")"
+	}
+	return s
+}
+
 func daemonStatus(env Env) int {
 	sock := socketFor(env)
-	procs, err := daemon.Client{Socket: sock}.Status()
+	st, err := daemon.Client{Socket: sock}.StatusReply()
+	procs := st.Processes
 	if err != nil {
 		if errors.Is(err, daemon.ErrConnection) {
 			fmt.Fprintln(env.Stdout, "daemon not running")
@@ -76,6 +91,14 @@ func daemonStatus(env Env) int {
 		head += " (pid " + strings.TrimSpace(string(b)) + ")"
 	}
 	fmt.Fprintf(env.Stdout, "%s, socket %s\n", head, sock)
+	var b daemon.Build
+	if st.Build != nil {
+		b = *st.Build
+	}
+	fmt.Fprintf(env.Stdout, "build %s\n", describeBuild(b))
+	if st.Draining {
+		fmt.Fprintln(env.Stdout, "upgrading: finishing the running replies, then exiting (the next question starts a new daemon)")
+	}
 	if len(procs) == 0 {
 		fmt.Fprintln(env.Stdout, "no warm sessions")
 		return 0

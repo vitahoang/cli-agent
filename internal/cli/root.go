@@ -42,6 +42,10 @@ type Env struct {
 	// ForceTTY makes ask treat Stdout as a terminal (colour and the live
 	// status line, still subject to NO_COLOR). For tests.
 	ForceTTY bool
+	// Version is the binary's version (main.version); Root.Run sets it
+	// when empty. It is part of the build identity compared with the
+	// daemon's (an older build is replaced by draining it).
+	Version string
 }
 
 // Command is one subcommand. Run receives the arguments after the name.
@@ -88,6 +92,9 @@ func (r *Root) Run(args []string, env Env) int {
 	case "-h", "--help", "help":
 		r.usage(env.Stdout)
 		return 0
+	}
+	if env.Version == "" {
+		env.Version = r.version
 	}
 	c, ok := r.cmds[args[0]]
 	if !ok {
