@@ -9,7 +9,7 @@
 #   Enter        agent mode: send the line to the AI (so do the other keys
 #                that run a line, e.g. Ctrl+O and Alt+Shift+A in emacs mode)
 #
-# In agent mode: /new, /exit, /agent [name], /mode [name], /help, !cmd runs cmd.
+# In agent mode: /new, /resume [N], /exit, /agent [name], /mode [name], /help, !cmd runs cmd.
 #
 # Settings, read when this file is sourced (shell key notation):
 #   CLI_AGENT_KEY_TOGGLE   default '^@'   (Ctrl+Space)
@@ -507,6 +507,7 @@ _cli_agent_help() {
   Ctrl+Space  leave agent mode        Shift+Tab  next mode
   Alt+A       next backend            Up/Down    agent history
   /new         new conversation       /exit      leave agent mode
+  /resume      list conversations     /resume N  switch to number N
   /agent NAME  switch backend         /mode NAME switch mode
   !cmd         run cmd in the shell   /help      this help"
 }
@@ -552,6 +553,8 @@ _cli_agent_accept() { # orig-widget [args]
   local arg=${${line##/[a-z]##}##[[:space:]]#}
   case $line in
     /new)  _cli_agent_run reset --backend $_cli_agent_backend; _cli_agent_warm ;;
+    /resume) _cli_agent_run resume --backend $_cli_agent_backend ;;
+    /resume[[:space:]]*) _cli_agent_run resume --backend $_cli_agent_backend "$arg"; _cli_agent_warm ;;
     /exit) BUFFER=""; _cli_agent_turn_off; _cli_agent_marker ;;
     /help) BUFFER=""; _cli_agent_help ;;
     /agent|/agent[[:space:]]*) BUFFER=""; _cli_agent_slash_agent "$arg"; _cli_agent_marker ;;

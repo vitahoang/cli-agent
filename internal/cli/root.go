@@ -64,6 +64,7 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "config", Summary: "read and write the config (get K | set K V | path | edit)", Run: runConfig})
 	r.Register(Command{Name: "session", Summary: "print the conversation's scope, key and id (main session, or this folder's)", Run: runSession})
 	r.Register(Command{Name: "reset", Summary: "forget the conversation (main session: for every shell)", Run: runReset})
+	r.Register(Command{Name: "resume", Summary: "list this scope's recent conversations, or switch to one (resume [--backend B] [N])", Run: runResume})
 	r.Register(Command{Name: "ask", Summary: "send a message to the AI backend (ask [--backend B] [--mode M] -- MSG)", Run: runAsk})
 	r.Register(Command{Name: "warm", Summary: "pre-start a warm backend process for the conversation (warm [--backend B] [--mode M])", Run: runWarm})
 	r.Register(Command{Name: "daemon", Summary: "the warm-session daemon (daemon [status|stop])", Run: runDaemon})

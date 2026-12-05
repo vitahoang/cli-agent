@@ -30,6 +30,7 @@ case $1 in
       *) print -u2 "cli-agent: unknown backend $2"; exit 2 ;;
     esac ;;
   reset) print -r -- "✦ new conversation for ~/proj" ;;
+  resume) print -r -- "FAKE-RESUME ${(j: :)@[2,-1]}" ;;
   warm) ;;  # silent, like the real command
   ask)
     # fail2/fail3: exit 2 or 3 with a message on stderr, like the real core.

@@ -352,6 +352,9 @@ func runAskTurn(env Env, args []string) int {
 	// never overwrites an id stored meanwhile by someone not holding the
 	// lock (we do): the stored id is still the one loaded, or none.
 	remember := func(id string) error {
+		// the turn reported this id: index the conversation (nothing changes
+		// for one already indexed); failing to is not worth failing the turn
+		_ = st.IndexAdd(name, session.Entry{ID: id, Key: key, Started: indexNow(), First: indexFirst(o.msg)})
 		if cur, has, err := st.Get(key); err == nil && has && (!hasStored || cur != stored) {
 			return nil
 		}

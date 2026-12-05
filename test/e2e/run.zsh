@@ -214,6 +214,30 @@ test_slash_new_starts_fresh_warm_conversation() {
   (( $#ids == 2 )) && [[ $ids[1] != $ids[2] ]] || { REASON="session ids: $ids"; return 1 }
 }
 
+# /resume lists the conversations; /resume 2 switches to the first one (the
+# list is newest first), warms it, and the follow-up continues it.
+test_slash_resume_continues_first_conversation() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  ask hello "ECHO 1: hello" || return 1
+  t_line /new; t_expect "new conversation" || return 1
+  warm_ready 2 || return 1
+  ask second "ECHO 1: second" || return 1
+  t_line /resume; t_expect "2  " || return 1
+  t_expect "hello" || return 1
+  t_expect "PROMPT> " || return 1
+  t_line "/resume 2"; t_expect "resumed: hello" || return 1
+  wait_until 6 "a third claude process" eval 'spawns; (( REPLY == 3 ))' || return 1
+  warm_ready 3 || return 1
+  ask again "ECHO 1: again" || return 1
+  local -a ids=(${(f)"$(grep -o -- '"--session-id","[^"]*"' $DIR/spawn.log)"})
+  local first=${${(s:,:)ids[1]}[2]}
+  local -a res=(${(f)"$(grep -o -- '"--resume","[^"]*"' $DIR/spawn.log)"})
+  (( $#res == 1 )) && [[ $res[1] == '"--resume",'$first ]] || { REASON="ids: $ids; resumes: $res"; return 1 }
+  spawns; is "$REPLY" 3 "claude processes started" || return 1
+}
+
 # Shift+Tab changes the permission mode on the running process, no restart.
 test_shift_tab_changes_mode_in_place() {
   t_start || return 1
@@ -368,7 +392,7 @@ typeset -g HOME_NOTE='Your tools run in $HOME, so use absolute paths.'
 
 # stored_ids: the conversation ids stored (lock and pending files left out).
 stored_ids() {
-  local -a f=($DIR/state/cli-agent/sessions/*~*.(lock|pending)(N.))
+  local -a f=($DIR/state/cli-agent/sessions/*~*.(lock|pending|json)(N.))
   REPLY=$#f
 }
 

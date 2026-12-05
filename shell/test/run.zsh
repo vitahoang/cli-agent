@@ -271,6 +271,32 @@ test_slash_new_resets() {
   log_none 'ask*' || return 1
 }
 
+test_slash_resume_lists() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line /resume
+  t_expect "FAKE-RESUME --backend claude" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  log_has "resume | --backend | claude" || return 1
+  log_none 'ask*' || return 1
+  log_count 'warm*'; is "$REPLY" 1 "warm calls after a plain /resume" || return 1
+}
+
+test_slash_resume_n_rewarms() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line "/resume 2"
+  t_expect "FAKE-RESUME --backend claude 2" || return 1
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  log_calls
+  local -a seq=(${(M)reply:#(resume|warm)*})
+  is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;resume | --backend | claude | 2;warm | --backend | claude | --mode | manual" "call order" || return 1
+  log_none 'ask*' || return 1
+}
+
 test_slash_exit_leaves() {
   t_start || return 1
   t_send $K_TOGGLE

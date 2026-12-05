@@ -31,17 +31,24 @@ func (c conversation) main() bool { return c.scope == config.ScopeMain }
 // sessionTarget resolves the conversation for a session/reset call. On
 // failure it has already printed the error and returns the exit code.
 func sessionTarget(env Env, name string, args []string) (conversation, int) {
+	c, _, _, rc := sessionTargetArgs(env, name, args, 0)
+	return c, rc
+}
+
+// sessionTargetArgs is sessionTarget for a command that also takes up to
+// maxPos positional arguments; it returns them and the backend name.
+func sessionTargetArgs(env Env, name string, args []string, maxPos int) (conversation, string, []string, int) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	backendName := fs.String("backend", "", "backend name")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
-		fmt.Fprintf(env.Stderr, "Usage: cli-agent %s [--backend B]\n", name)
-		return conversation{}, 2
+	if err := fs.Parse(args); err != nil || fs.NArg() > maxPos {
+		fmt.Fprintf(env.Stderr, "Usage: cli-agent %s [--backend B]%s\n", name, map[bool]string{true: " [N]"}[maxPos > 0])
+		return conversation{}, "", nil, 2
 	}
 	cfg, err := loadConfigFor(env)
 	if err != nil {
 		fmt.Fprintln(env.Stderr, "cli-agent:", err)
-		return conversation{}, 1
+		return conversation{}, "", nil, 1
 	}
 	src := "--backend"
 	if *backendName == "" {
@@ -49,9 +56,10 @@ func sessionTarget(env Env, name string, args []string) (conversation, int) {
 	}
 	if err := session.ValidBackend(*backendName); err != nil {
 		fmt.Fprintf(env.Stderr, "cli-agent: invalid backend (%s): %v\n", src, err)
-		return conversation{}, 2
+		return conversation{}, "", nil, 2
 	}
-	return sessionFor(env, scopeOf(env, cfg), *backendName)
+	c, rc := sessionFor(env, scopeOf(env, cfg), *backendName)
+	return c, *backendName, fs.Args(), rc
 }
 
 // scopeOf is the conversation scope: env.Scope if set, else the config's.

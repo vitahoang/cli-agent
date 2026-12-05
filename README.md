@@ -88,6 +88,8 @@ Keys only change while agent mode is on. Turning it off restores your original b
 | Type | Does |
 |---|---|
 | `/new` | start a fresh conversation (the main one: for every shell) |
+| `/resume` | list this scope's last conversations (newest first) |
+| `/resume N` | switch to conversation N from that list (for every shell, like `/new`) |
 | `/exit` | leave agent mode |
 | `/mode [name]` | switch permission mode (no name: list modes) |
 | `/agent [name]` | switch backend (no name: list installed backends) |
@@ -242,6 +244,7 @@ cli-agent backends          # backend<TAB>installed|missing, default first
 cli-agent modes B           # B's permission modes, default first
 cli-agent session           # the conversation's scope, key and id
 cli-agent reset             # forget the conversation (the main one: for every shell)
+cli-agent resume [--backend B] [N]   # list recent conversations of this scope, or switch to number N
 cli-agent warm [--backend B] [--mode M]   # pre-start the conversation's warm backend (used by Ctrl+Space)
 cli-agent daemon status|stop
 cli-agent config path|get K|set K V|edit
