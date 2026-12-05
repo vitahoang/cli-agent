@@ -10,7 +10,8 @@ import (
 	"time"
 )
 
-// Lock takes a per-key advisory flock, polling until timeout. The kernel
+// Lock takes a per-key advisory flock, polling until timeout (zero or less:
+// no limit, only ctx ends the wait; ErrBusy after a timeout). The kernel
 // releases it if the process dies. The returned func releases it.
 func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (func(), error) {
 	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
@@ -20,8 +21,12 @@ func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (fu
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	var deadline <-chan time.Time
+	if timeout > 0 {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		deadline = t.C
+	}
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -38,7 +43,7 @@ func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (fu
 		case <-ctx.Done():
 			f.Close()
 			return nil, ctx.Err()
-		case <-deadline.C:
+		case <-deadline:
 			f.Close()
 			return nil, ErrBusy
 		case <-time.After(lockPoll):

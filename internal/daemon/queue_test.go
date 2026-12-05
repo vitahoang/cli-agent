@@ -20,6 +20,7 @@ import (
 type bgAsk struct {
 	queued, accepted, first chan struct{}
 	out                     chan askResult
+	turn                    uint64 // set before accepted closes
 }
 
 func (h *memHarness) bg(ctx context.Context, r Request) *bgAsk {
@@ -30,7 +31,7 @@ func (h *memHarness) bg(ctx context.Context, r Request) *bgAsk {
 		var once sync.Once
 		res.end = h.m.ask(ctx, r, askHooks{
 			queued:   func() error { close(a.queued); return nil },
-			accepted: func(uint64) error { close(a.accepted); return nil },
+			accepted: func(turn uint64) error { a.turn = turn; close(a.accepted); return nil },
 			sent:     func() error { res.sent = true; return nil },
 		}, func(e event.Event) error {
 			mu.Lock()
@@ -117,6 +118,9 @@ func TestQueueFIFO(t *testing.T) {
 	}
 	if n := h.m.waiting("k"); n != 3 {
 		t.Fatalf("queue %d", n)
+	}
+	if st := h.m.Status(); len(st) != 1 || st[0].Queued != 3 || !st[0].Busy {
+		t.Fatalf("status %+v", st)
 	}
 	close(h.b.release)
 	wait(t, a.out)
@@ -232,5 +236,36 @@ func TestQueuedTurnsApplyOwnMode(t *testing.T) {
 	}
 	if got := h.b.session(0).entries(); got != "turn:one mode:plan turn:two mode:manual turn:three" {
 		t.Fatalf("log %q", got)
+	}
+}
+
+// An interrupt naming the previous turn (Ctrl+C that arrives after its turn
+// ended) does not reach the queued turn now running; one naming the running
+// turn does.
+func TestInterruptStaleTurnSparesNextTurn(t *testing.T) {
+	h := newMem(t, "hold,slow")
+	a := h.running(context.Background(), "one")
+	waitFor(t, "one accepted", a.accepted)
+	b := h.queuedAsk(context.Background(), h.req("two"))
+	close(h.b.release)
+	if res := wait(t, a.out); !res.end.OK {
+		t.Fatalf("first %+v", res.end)
+	}
+	waitFor(t, "two streaming", b.first)
+	if a.turn == 0 || b.turn == a.turn {
+		t.Fatalf("turn ids %d %d", a.turn, b.turn)
+	}
+	if end := h.m.InterruptTurn("k", a.turn); !end.OK || end.Reason != ReasonNotRunning {
+		t.Fatalf("stale interrupt %+v", end)
+	}
+	if got := h.b.session(0).entries(); strings.Contains(got, "interrupt") {
+		t.Fatalf("stale interrupt reached the session: %q", got)
+	}
+	if end := h.m.InterruptTurn("k", b.turn); !end.OK || end.Reason != "" {
+		t.Fatalf("own interrupt %+v", end)
+	}
+	res := wait(t, b.out)
+	if e, ok := last(res.evs).(event.Error); !res.end.OK || !ok || e.Kind != event.ErrInterrupted {
+		t.Fatalf("second %+v %#v", res.end, last(res.evs))
 	}
 }

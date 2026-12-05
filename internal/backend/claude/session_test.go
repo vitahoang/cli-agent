@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -31,7 +34,13 @@ import (
 //	FAKE_STDIN    file every stdin line is appended to
 //	FAKE_NOREAD   if set: print turn 1 at once, never read stdin
 //	FAKE_EOF      "hang": keep running after stdin ends
+//	FAKE_HOLDER   file: start a grandchild in its own session that keeps
+//	              stdout open (an escaped background job); its pid goes there
 func TestMain(m *testing.M) {
+	if os.Getenv("FAKE_SLEEPER") != "" {
+		time.Sleep(time.Minute)
+		return
+	}
 	if os.Getenv("CLAUDE_FAKE_WARM") != "" {
 		fakeClaude()
 		return
@@ -65,6 +74,16 @@ func fakeClaude() {
 
 	plan := strings.Split(os.Getenv("FAKE_TURNS"), ",")
 	out := os.Stdout
+	if f := os.Getenv("FAKE_HOLDER"); f != "" {
+		h := exec.Command(os.Args[0])
+		h.Env = []string{"FAKE_SLEEPER=1"}
+		h.Stdout = os.Stdout
+		h.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // out of the process group
+		if err := h.Start(); err != nil {
+			panic(err)
+		}
+		os.WriteFile(f, []byte(strconv.Itoa(h.Process.Pid)), 0o644)
+	}
 	if os.Getenv("FAKE_NOREAD") != "" {
 		out.WriteString(turns[0]) // answers without ever reading stdin
 		time.Sleep(time.Hour)
@@ -411,5 +430,51 @@ func TestSessionKill(t *testing.T) {
 	var ee *backend.ExitError
 	if err := r.s.Close(); !errors.As(err, &ee) || ee.Code != -1 {
 		t.Fatalf("close %v", err)
+	}
+}
+
+// A killed session whose stdout is still held open (a grandchild that left
+// the process group) ends its turn within killReadGrace instead of waiting
+// for an EOF that never comes; Close returns too.
+func TestSessionKilledWithStdoutHeldEnds(t *testing.T) {
+	holder := filepath.Join(t.TempDir(), "holder")
+	r := startFake(t, "ignore", "FAKE_HOLDER="+holder)
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(holder); err == nil {
+			if pid, err := strconv.Atoi(string(b)); err == nil {
+				syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := r.s.Turn(ctx, backend.TurnRequest{Prompt: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := <-ch; e == nil {
+		t.Fatal("no event")
+	}
+	start := time.Now()
+	cancel() // kills the process; the holder keeps stdout open
+	ended := make(chan struct{})
+	go func() {
+		for range ch {
+		}
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn still reading stdout 5 s after the kill")
+	}
+	if d := time.Since(start); d > killReadGrace+time.Second {
+		t.Fatalf("turn ended %v after the kill", d)
+	}
+	closed := make(chan struct{})
+	go func() { r.s.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked")
 	}
 }

@@ -25,7 +25,7 @@
 //	  {"event":{"kind":"session","id":…}}
 //	  {"event":{"kind":"usage","cache_read":N,"cache_write":N}}
 //	  {"event":{"kind":"done"}}
-//	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"pid":N}]}}
+//	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"queued":N,"pid":N}]}}
 //	  {"end":{"ok":bool,"session_id":…,"reason":…}}   (always last, once)
 //
 // End is missing only when a frame write to the client failed (it stopped
@@ -44,7 +44,9 @@
 // status.
 //
 // Turns of one conversation (key) run one at a time, in arrival order
-// (protocol v3; v2 answered a second ask "busy"). An ask that has to wait
+// (protocol v3; v2 answered a second ask "busy"). cli-agent's own ask also
+// holds the conversation's file lock for the whole ask, so for it this queue
+// is a safety net. An ask that has to wait
 // gets {"queued":true} at once and {"accepted":true} when its turn starts;
 // one that does not gets "accepted" at once. "accepted" is sent before any
 // backend start-up, so a client applies a short liveness timeout to the
@@ -179,6 +181,7 @@ type ProcInfo struct {
 	SessionID   string `json:"session_id"`
 	IdleSeconds int    `json:"idle_seconds"`
 	Busy        bool   `json:"busy"`
+	Queued      int    `json:"queued,omitempty"` // asks waiting for the running turn
 	PID         int    `json:"pid"`
 }
 

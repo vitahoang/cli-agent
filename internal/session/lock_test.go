@@ -47,3 +47,20 @@ func TestLockContextCancel(t *testing.T) {
 		t.Fatalf("want ctx error, got %v", err)
 	}
 }
+
+// A zero timeout waits without limit: only ctx ends the wait.
+func TestLockZeroTimeoutWaitsUntilCancelled(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "sessions"))
+	unlock, _ := s.Lock(context.Background(), "k", time.Second)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := s.Lock(ctx, "k", 0)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the ctx error, got %v", err)
+	}
+	if el := time.Since(start); el < 250*time.Millisecond {
+		t.Fatalf("returned after %v", el)
+	}
+}

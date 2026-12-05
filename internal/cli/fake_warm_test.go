@@ -14,7 +14,7 @@ import (
 // package's fake. Env: FAKE_SPAWN_LOG, FAKE_STDIN_LOG, FAKE_STARTUP,
 // FAKE_MARK (logged per spawn), FAKE_SETMODE ("" success; "fail:<m1>|<m2>"
 // an error response for those modes; "silent" none), FAKE_WARM_TURNS ("t1,t2" per-turn plans; ';' separates per-spawn plans;
-// kinds t1 t2 slow ignore die unknown error notlogged; a spawn plan "inuse"
+// kinds t1 t2 slow ignore die unknown error notlogged hold (t1 once the file FAKE_RELEASE exists); a spawn plan "inuse"
 // exits at start-up like claude given an existing --session-id), FAKE_FIXDIR, FAKE_READY.
 
 const warmFixRel = "../backend/claude/testdata/"
@@ -189,6 +189,18 @@ func wFakeWarm() {
 			out.WriteString(strings.Join(head[:5], ""))
 			fmt.Fprint(os.Stderr, "boom")
 			os.Exit(3)
+		case "hold":
+			// like t1, once the file FAKE_RELEASE exists
+			if rf := os.Getenv("FAKE_READY"); rf != "" {
+				os.WriteFile(rf, []byte("1"), 0o644)
+			}
+			for {
+				if _, err := os.Stat(os.Getenv("FAKE_RELEASE")); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			out.WriteString(twoTurns[0])
 		case "slow", "ignore":
 			if rf := os.Getenv("FAKE_READY"); rf != "" {
 				os.WriteFile(rf, []byte("1"), 0o644)

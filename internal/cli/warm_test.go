@@ -57,7 +57,7 @@ func newWarmEnv(t *testing.T, turns string) *warmEnv {
 	w.cfg = filepath.Join(w.home, "cfg.toml")
 	w.sigs = make(chan os.Signal, 2)
 	w.env.Signals = w.sigs
-	w.env.LockTimeout = 100 * time.Millisecond
+
 	w.env.Getenv = func(k string) string {
 		switch k {
 		case "HOME":
@@ -251,51 +251,52 @@ func (w *warmEnv) runningOutside(t *testing.T) (cl daemon.Client, done func()) {
 	return cl, wg.Wait
 }
 
-// A second ask on a busy conversation waits its turn (queued, no time
-// limit, no file lock on the warm path) and then runs on the same process.
+// queuedN waits until n asks wait in the daemon's queue for the running turn.
+func (w *warmEnv) queuedN(t *testing.T, cl daemon.Client, n int) {
+	t.Helper()
+	eventuallyT(t, fmt.Sprintf("%d queued ask(s)", n), func() bool {
+		st, _ := cl.Status()
+		return len(st) == 1 && st[0].Busy && st[0].Queued == n
+	})
+}
+
+// The daemon's queue (the safety net behind the conversation lock): an ask
+// arriving while a turn from a client without the lock runs is queued, waits
+// past the accept timeout without being taken for a wedged daemon, and then
+// runs on the same process.
 func TestAskQueuedInDaemon(t *testing.T) {
 	w := newWarmEnv(t, "slow,t1")
 	acceptTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { acceptTimeout = daemon.DefaultAcceptTimeout })
 	cl, done := w.runningOutside(t)
-	// the conversation lock is not the warm path's queue
-	unlock, err := w.store().Lock(context.Background(), w.key(), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
-	go func() {
-		time.Sleep(time.Second) // well past the accept timeout
-		cl.Interrupt(w.key())
-	}()
-	rc := w.run("ask", "--mode", "manual", "--", "second")
+	b := w.bg("ask", "--mode", "manual", "--", "second")
+	w.queuedN(t, cl, 1)
+	time.Sleep(2 * acceptTimeout) // queued for longer than the accept timeout
+	cl.Interrupt(w.key())
+	rc := b.wait(t, "queued ask")
 	done()
-	if rc != 0 || !strings.Contains(w.out.String(), "Got it: plum.") || strings.Contains(w.err.String(), "unavailable") {
-		t.Fatalf("rc=%d out=%q err=%q", rc, w.out.String(), w.err.String())
+	if rc != 0 || !strings.Contains(b.out.String(), "Got it: plum.") || strings.Contains(b.err.String(), "unavailable") {
+		t.Fatalf("rc=%d out=%q err=%q", rc, b.out.String(), b.err.String())
 	}
 	if len(w.spawns()) != 1 {
 		t.Fatalf("spawns=%d", len(w.spawns()))
 	}
 }
 
-// Ctrl+C while queued leaves the queue (exit 130) without touching the
-// running turn; nothing of it reaches the backend.
+// Ctrl+C while queued in the daemon leaves the queue (exit 130) without
+// touching the running turn; nothing of it reaches the backend.
 func TestAskCtrlCWhileQueued(t *testing.T) {
 	w := newWarmEnv(t, "slow,t1")
 	cl, done := w.runningOutside(t)
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		w.sigs <- syscall.SIGINT
-	}()
-	if rc := w.run("ask", "--mode", "manual", "--", "second"); rc != 130 {
-		t.Fatalf("rc=%d err=%q", rc, w.err.String())
+	b := w.bg("ask", "--mode", "manual", "--", "second")
+	w.queuedN(t, cl, 1)
+	b.sigs <- syscall.SIGINT
+	if rc := b.wait(t, "queued ask"); rc != 130 {
+		t.Fatalf("rc=%d err=%q", rc, b.err.String())
 	}
-	time.Sleep(100 * time.Millisecond)
+	w.queuedN(t, cl, 0) // left the queue; the turn still runs
 	if w.stdinHas(`"subtype":"interrupt"`) || w.stdinHas("second") {
 		t.Fatal("the queued Ctrl+C reached the backend")
-	}
-	if st, _ := cl.Status(); len(st) != 1 || !st[0].Busy {
-		t.Fatalf("running turn affected: %+v", st)
 	}
 	cl.Interrupt(w.key())
 	done()

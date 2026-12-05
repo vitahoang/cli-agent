@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestFolderSubdirOfRepoSameKey(t *testing.T) {
@@ -181,12 +180,6 @@ func TestFolderHomeViaSymlink(t *testing.T) {
 	f, err := Folder(filepath.Join(link, "a"), link+"/")
 	if err != nil || f != filepath.Join(real, "a") {
 		t.Fatalf("got %q %v", f, err)
-	}
-}
-
-func TestDefaultLockTimeoutPinned(t *testing.T) {
-	if DefaultLockTimeout != 2*time.Second {
-		t.Fatalf("DefaultLockTimeout = %v", DefaultLockTimeout)
 	}
 }
 

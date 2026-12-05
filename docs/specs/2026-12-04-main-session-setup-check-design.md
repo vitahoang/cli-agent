@@ -77,12 +77,12 @@ The rest of this milestone comes from studying jcode (github.com/1jehuang/jcode)
   `Shell location: /abs/cwd (git repo /abs/root, branch main)`; without git
   only the folder. It is sent in folder scope too (harmless). It is not
   redacted (a path), but it is sanitized like the rest of the context. [builder]
-- **Concurrency [user].** The daemon queues turns per conversation: a second
-  `ask` gets `accepted` when its turn starts, and until then the client shows
-  its normal "connecting…" status. There is no time limit on waiting
-  [builder]; Ctrl+C while waiting cancels that message only, without touching
-  the running turn. The cold path (no daemon) waits on the conversation lock the
-  same way instead of failing after 2 s. [builder]
+- **Concurrency [user].** Turns of a conversation run one at a time: a second
+  `ask` waits for the running one (on the conversation lock, see §12.2), and
+  until its turn starts the client shows its normal "connecting…" status.
+  There is no time limit on waiting [builder]; Ctrl+C while waiting cancels
+  that message only, without touching the running turn. This holds on the
+  warm and the cold path alike. [builder]
 - **`/new`** starts a new main conversation for every shell. A turn running in
   another shell finishes in the old conversation. [builder]
 - **Moving from M1.** Existing per-folder conversations are kept on disk and are
@@ -224,9 +224,12 @@ All **[builder]** unless marked otherwise.
 
 1. **Main key.** The conversation key in main scope is the literal `main`, never a folder, so it can't collide with folder scope in `$HOME`.
 2. **Who queues.**
-   - **Warm path:** the daemon is the queue. The client no longer takes the per-conversation file lock.
-   - **Cold path:** it still takes the lock, but waits without a time limit. Ctrl+C cancels the wait.
-   - **Order:** FIFO per conversation, and each turn applies its own mode.
+   - **The conversation lock, on both paths.** `ask` takes the per-conversation file lock *before* it reads the stored/pending id and builds its request, and holds it through the whole ask, warm or cold. The wait has no time limit; Ctrl+C cancels it (exit 130, nothing sent). Why:
+     - a queued request built before the turn ahead of it ran would carry a stale id (no stored id yet → a new id of its own → the warm process replaced, the first turn's context lost; or a second "new" session under the same preset id → a silent fork). Read after the previous turn, it continues that conversation;
+     - `reset` (`/new`, `/resume`) takes the same lock, so it waits for a running turn instead of being undone by that turn storing the old id when it ends;
+     - a cold run and a warm turn never run on the same session at once.
+   - **Belt and braces:** a turn stores its session id only if the stored id is still the one it loaded (or none).
+   - **The daemon's queue** (protocol v3, below) stays as a safety net for clients that do not hold the lock (old or foreign clients): FIFO per conversation, and each turn applies its own mode.
 3. **Protocol v3.**
    - A queued ask receives `{"queued":true}` right away. That tells "queued" apart from "wedged", since the 3 s `accepted` timeout only applies until the first frame. It then receives `accepted` when its turn starts.
    - The client shows its normal "connecting…" status meanwhile.
