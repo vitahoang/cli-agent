@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/vitahoang/cli-agent/internal/backend"
 	"github.com/vitahoang/cli-agent/internal/daemon"
@@ -97,9 +96,9 @@ func runWarm(env Env, args []string) int {
 	switch {
 	case err != nil:
 		return fail(err.Error())
-	case !end.OK && strings.HasPrefix(end.Reason, daemon.ReasonBusy):
-		// a turn is running there; the process is warm by definition. A
-		// pending id made up just now was not used: do not leave it.
+	case end.Reason == daemon.ReasonBusy:
+		// a turn runs (or waits) there; the process is warm by definition.
+		// A pending id made up just now was not used: do not leave it.
 		if wrotePending {
 			_ = tg.st.Delete(pendingKey(tg.key))
 		}

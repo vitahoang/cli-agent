@@ -146,18 +146,66 @@ func TestWarmModeChangeAppliedByNextAsk(t *testing.T) {
 	}
 }
 
-func TestConcurrentAskIsBusy(t *testing.T) {
+// A second ask on a busy conversation is queued ({"queued":true} at once),
+// then accepted and run on the same process once the first turn ended.
+func TestConcurrentAskIsQueued(t *testing.T) {
+	h := newHarness(t, "slow,t1")
+	c, r := h.conn(h.ask("long"))
+	defer c.Close()
+	if f, err := ReadFrame(r); err != nil || !f.Accepted || f.Turn == 0 {
+		t.Fatalf("first frame %+v %v", f, err)
+	}
+	eventually(t, "first turn running", func() bool { return h.stdinHas(`"long`) })
+	c2, r2 := h.conn(h.ask("second"))
+	defer c2.Close()
+	if f, err := ReadFrame(r2); err != nil || !f.Queued {
+		t.Fatalf("second's first frame %+v %v", f, err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if h.stdinHas(`"second`) {
+		t.Fatal("queued turn written while the first runs")
+	}
+	if _, end := h.do(h.req(OpInterrupt)); !end.OK {
+		t.Fatalf("interrupt %+v", end)
+	}
+	if evs, end := h.collect(r); !end.OK || !isInterrupted(last(evs)) {
+		t.Fatalf("first %+v %v", end, evs)
+	}
+	f, err := ReadFrame(r2)
+	if err != nil || !f.Accepted {
+		t.Fatalf("second accepted %+v %v", f, err)
+	}
+	if evs, end := h.collect(r2); !end.OK || texts(evs) == "" {
+		t.Fatalf("second %+v %v", end, evs)
+	}
+	if h.spawns() != 1 {
+		t.Fatalf("spawns %d", h.spawns())
+	}
+}
+
+// An interrupt naming an earlier turn does not reach the turn running now.
+func TestInterruptForOtherTurnIgnored(t *testing.T) {
 	h := newHarness(t, "slow")
 	c, r := h.conn(h.ask("long"))
 	defer c.Close()
-	// wait until the first turn is streaming
-	if _, err := ReadFrame(r); err != nil {
-		t.Fatal(err)
+	f, _ := ReadFrame(r)
+	ir := h.req(OpInterrupt)
+	ir.Turn = f.Turn + 1
+	if _, end := h.do(ir); !end.OK || end.Reason != ReasonNotRunning {
+		t.Fatalf("other turn %+v", end)
 	}
-	_, end := h.do(h.ask("second"))
-	if end.OK || end.Reason != ReasonBusy {
-		t.Fatalf("end %+v", end)
+	ir.Turn = f.Turn
+	if _, end := h.do(ir); !end.OK || end.Reason != "" {
+		t.Fatalf("own turn %+v", end)
 	}
+	if evs, end := h.collect(r); !end.OK || !isInterrupted(last(evs)) {
+		t.Fatalf("%+v %v", end, evs)
+	}
+}
+
+func isInterrupted(e event.Event) bool {
+	er, ok := e.(event.Error)
+	return ok && er.Kind == event.ErrInterrupted
 }
 
 func TestInterruptEndsTurnAndKeepsProcess(t *testing.T) {

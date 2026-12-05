@@ -249,9 +249,6 @@ func (w *warmAsk) run() (rc int, fallback bool) {
 				}
 				attempt-- // the retry is not a new-session attempt
 				continue
-			case reason == daemon.ReasonBusy:
-				w.errf("cli-agent: %v", session.ErrBusy)
-				return exitBackendErr, false
 			case reason == daemon.ReasonUnknownSession && req.Resume && attempt == 0:
 				w.note("previous conversation unavailable, starting a new one")
 				_ = w.tg.st.Delete(key)
@@ -368,27 +365,33 @@ type warmResult struct {
 	err       error
 	term      termKind
 	sessionID string
-	accepted  bool // the daemon reserved the turn slot
-	sent      bool // the daemon is writing the turn to the backend: never send it again
-	streamed  bool // any event arrived: the turn may have had effects, never rerun it
-	shown     bool // text, a tool or a denial was rendered
-	inUse     bool // the backend said the preset id is taken (not rendered)
-	abandoned bool // we stopped waiting after the second interrupt
+	queued    bool   // another turn of the conversation runs first; we wait
+	accepted  bool   // the daemon started our turn and reserved its slot
+	turn      uint64 // our turn's id (from accepted), for interrupts
+	sent      bool   // the daemon is writing the turn to the backend: never send it again
+	streamed  bool   // any event arrived: the turn may have had effects, never rerun it
+	shown     bool   // text, a tool or a denial was rendered
+	inUse     bool   // the backend said the preset id is taken (not rendered)
+	abandoned bool   // we stopped waiting after the second interrupt
 }
 
 // frames of an ask other than events, as turn receives them
 type (
-	acceptedFrame struct{}
+	queuedFrame   struct{}
+	acceptedFrame struct{ turn uint64 }
 	sentFrame     struct{}
 )
 
-// turn sends one ask and renders its events as they arrive. An interrupt
-// request before the accepted frame closes the ask connection (the daemon
-// interrupts a turn whose client is gone, and an interrupt op would find no
-// turn yet). After accepted, the first interrupt request opens a second
-// connection with an interrupt op (the ask connection is kept: closing it
-// would also stop the stream we still render); the second one repeats it
-// and gives the turn abandonWait to end before giving up.
+// turn sends one ask and renders its events as they arrive. While another
+// turn of the conversation runs the daemon answers queued and the ask waits,
+// showing the usual connecting status, for as long as it takes. An
+// interrupt request before the accepted frame closes the ask connection
+// (the daemon drops a queued ask, or interrupts a turn whose client is
+// gone; an interrupt op would find no turn of ours yet). After accepted,
+// the first interrupt request opens a second connection with an interrupt
+// op naming our turn (the ask connection is kept: closing it would also
+// stop the stream we still render); the second one repeats it and gives
+// the turn abandonWait to end before giving up.
 func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 	var res warmResult
 	ctx, cancel := context.WithCancel(context.Background())
@@ -410,7 +413,8 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 	done := make(chan outcome, 1)
 	go func() {
 		end, err := cl.Ask(ctx, dreq, daemon.AskHandler{
-			Accepted: func() { evc <- acceptedFrame{} },
+			Queued:   func() { evc <- queuedFrame{} },
+			Accepted: func(turn uint64) { evc <- acceptedFrame{turn} },
 			Sent:     func() { evc <- sentFrame{} },
 			Event:    func(e event.Event) { evc <- e },
 		})
@@ -425,7 +429,7 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			abandonTimer.Stop()
 		}
 	}()
-	sendInterrupt := func() { go func() { _, _ = cl.Interrupt(dreq.Key) }() }
+	sendInterrupt := func() { turn := res.turn; go func() { _, _ = cl.InterruptTurn(dreq.Key, turn) }() }
 	for {
 		select {
 		case now := <-tick:
@@ -447,9 +451,12 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			cancel() // closes the ask connection; the daemon interrupts the turn
 			abandon = nil
 		case f := <-evc:
-			switch f.(type) {
+			switch f := f.(type) {
+			case queuedFrame:
+				res.queued = true
+				continue
 			case acceptedFrame:
-				res.accepted = true
+				res.accepted, res.turn = true, f.turn
 				continue
 			case sentFrame:
 				res.sent = true

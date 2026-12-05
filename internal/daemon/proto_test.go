@@ -25,6 +25,8 @@ func TestEventRoundTrip(t *testing.T) {
 		event.Error{Msg: "login", Kind: event.ErrNotLoggedIn},
 		event.Error{Msg: "stop", Kind: event.ErrInterrupted},
 		event.Session{ID: "abc"},
+		event.Usage{CacheRead: 1200, CacheWrite: 34},
+		event.Usage{},
 		event.Done{},
 	}
 	for _, e := range cases {
@@ -47,6 +49,21 @@ func TestEventRoundTrip(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, e) {
 			t.Errorf("round trip %#v -> %s -> %#v (%v)", e, buf.String(), got, err)
 		}
+	}
+}
+
+func TestUsageAndQueuedWireShape(t *testing.T) {
+	var buf bytes.Buffer
+	ef, _ := EncodeEvent(event.Usage{CacheRead: 5, CacheWrite: 7})
+	_ = WriteFrame(&buf, Frame{Event: ef})
+	_ = WriteFrame(&buf, Frame{Queued: true})
+	_ = WriteFrame(&buf, Frame{Accepted: true, Turn: 9})
+	want := `{"event":{"kind":"usage","cache_read":5,"cache_write":7}}` + "\n" + `{"queued":true}` + "\n" + `{"accepted":true,"turn":9}` + "\n"
+	if buf.String() != want {
+		t.Errorf("got %s want %s", buf.String(), want)
+	}
+	if Version != 3 {
+		t.Errorf("Version = %d", Version)
 	}
 }
 
@@ -100,7 +117,7 @@ func TestRequestRoundTrip(t *testing.T) {
 	if err := WriteRequest(&buf, req); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{`"v":2`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`, `"env":["A=1","PATH=/bin"]`} {
+	for _, k := range []string{`"v":3`, `"op":"ask"`, `"session_id":"s"`, `"no_mcp":true`, `"resume":true`, `"env":["A=1","PATH=/bin"]`} {
 		if !strings.Contains(buf.String(), k) {
 			t.Errorf("%s lacks %s", buf.String(), k)
 		}

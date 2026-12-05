@@ -15,7 +15,7 @@ source $ROOT/shell/test/pty.zsh
 
 # A short base path: a unix socket path must fit in ~104 bytes.
 typeset -g TMP=$(mktemp -d /tmp/cae.XXXXXX)
-trap 't_teardown 2>/dev/null; zpty -d Z 2>/dev/null; [[ -n ${E2E_KEEP-} ]] && print -u2 "e2e: kept $TMP" || rm -rf -- $TMP' EXIT
+trap 't_teardown 2>/dev/null; zpty -d Z 2>/dev/null; zpty -d Z2 2>/dev/null; [[ -n ${E2E_KEEP-} ]] && print -u2 "e2e: kept $TMP" || rm -rf -- $TMP' EXIT
 mkdir -p $TMP/bin
 ( cd $ROOT && go build -o $TMP/bin/cli-agent ./cmd/cli-agent && go build -o $TMP/bin/claude ./test/e2e/fakeclaude ) ||
   { print -u2 "e2e: build failed"; exit 1 }
@@ -52,6 +52,7 @@ EOF
 
 # Stop this test's daemon (and with it every warm claude process).
 t_teardown() {
+  zpty -d Z2 2>/dev/null
   [[ -n $DIR && -d $DIR/run ]] && env $T_ENV $TMP/bin/cli-agent daemon stop >/dev/null 2>&1
   return 0
 }
@@ -86,6 +87,25 @@ ask() {
 }
 
 pid_alive() { kill -0 $1 2>/dev/null }
+
+# on <pty> <command...>: run a pty helper (t_line, t_expect, ...) against
+# another shell, with that shell's own output buffer. Z is the main one.
+typeset -gA PTY_OUT
+on() {
+  local -a keep=($PTY "$OUT")
+  PTY=$1 OUT=${PTY_OUT[$1]-}; shift
+  "$@"; local st=$?
+  PTY_OUT[$PTY]=$OUT; PTY=$keep[1] OUT=$keep[2]
+  return st
+}
+
+# second_shell: another tab (zpty Z2) with this test's environment, in the
+# same project folder.
+second_shell() {
+  PTY_OUT[Z2]=""
+  zpty Z2 env $T_ENV zsh -d -i
+  on Z2 t_expect 'PROMPT> '
+}
 
 # =================================================================================
 # Tests
@@ -220,6 +240,33 @@ test_ctrl_c_interrupts_and_process_survives() {
   t_expect "PROMPT> " || return 1
   grep -q '"interrupt"' $DIR/stdin.log || { REASON="no interrupt request sent"; return 1 }
   ask after "ECHO 2: after" || return 1
+  spawns; is "$REPLY" 1 "claude processes started" || return 1
+}
+
+# Two tabs, one folder: a question asked while the other tab's reply is
+# still streaming waits its turn (status line, no "busy" error) and is
+# answered right after it, by the same claude process.
+test_second_tab_waits_its_turn() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+  t_line "drip please"
+  t_expect "DRIP line 01" || return 1
+  second_shell || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
+  on Z2 t_line "second"
+  on Z2 t_expect "connecting" || return 1
+  ! grep -qs '"second' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
+  on Z2 t_expect "ECHO 2: second" 15 || return 1
+  on Z2 t_expect "PROMPT> " || return 1
+  _t_clean $PTY_OUT[Z2]$RAW
+  lacks "$REPLY" "busy" "busy error" || return 1
+  # the first reply had ended by then
+  t_expect "DRIP line 30" 1 || return 1
+  t_expect "PROMPT> " 1 || return 1
+  lacks "$BEFORE" "✗" "first reply" || return 1
+  local -a order=(${(f)"$(grep -o 'drip please\|"second' $DIR/stdin.log)"})
+  is "${(j:,:)order}" 'drip please,"second' "turn order in stdin.log" || return 1
   spawns; is "$REPLY" 1 "claude processes started" || return 1
 }
 

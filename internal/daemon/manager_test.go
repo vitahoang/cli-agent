@@ -26,6 +26,7 @@ const memSID = "11111111-1111-4111-8111-111111111111"
 //	ignore  Text, then waits for the turn's ctx to be cancelled (no terminal)
 //	die     Text, then the session dies with status 3 and stderr "boom"
 //	unknown Error(unknown session)
+//	hold    Text, then Session and Done once release is closed
 //
 // setMode: "" confirms, "refuse" refuses, "silent" waits for ctx.
 type memBackend struct {
@@ -37,6 +38,7 @@ type memBackend struct {
 	setMode  string
 	warmErr  error
 	sessions []*memSession
+	release  chan struct{} // ends "hold" turns
 }
 
 func (*memBackend) Name() string { return "mem" }
@@ -146,6 +148,14 @@ func (s *memSession) Turn(ctx context.Context, req backend.TurnRequest) (<-chan 
 				s.end(&backend.ExitError{Code: -1})
 			case <-s.done:
 			}
+		case "hold":
+			ch <- event.Text{S: "..."}
+			select {
+			case <-s.b.release:
+				ch <- event.Session{ID: "22222222-reported"}
+				ch <- event.Done{}
+			case <-s.done:
+			}
 		case "die":
 			ch <- event.Text{S: "..."}
 			s.end(&backend.ExitError{Code: 3, Stderr: "boom"})
@@ -206,7 +216,7 @@ type memHarness struct {
 
 func newMem(t *testing.T, turns string, opts ...hopt) *memHarness {
 	t.Helper()
-	b := &memBackend{turns: strings.Split(turns, ",")}
+	b := &memBackend{turns: strings.Split(turns, ","), release: make(chan struct{})}
 	o := Options{InterruptTimeout: 2 * time.Second, Backends: func(name string) (backend.Backend, bool) {
 		if name == "mem" {
 			return b, true
@@ -234,7 +244,7 @@ type askResult struct {
 func (h *memHarness) ask(ctx context.Context, r Request) askResult {
 	var res askResult
 	var mu sync.Mutex
-	res.end = h.m.ask(ctx, r, nil, func() error { res.sent = true; return nil }, func(e event.Event) error {
+	res.end = h.m.ask(ctx, r, askHooks{sent: func() error { res.sent = true; return nil }}, func(e event.Event) error {
 		mu.Lock()
 		res.evs = append(res.evs, e)
 		mu.Unlock()
@@ -251,7 +261,7 @@ func (h *memHarness) started(ctx context.Context, r Request) <-chan askResult {
 	go func() {
 		var res askResult
 		var once sync.Once
-		res.end = h.m.ask(ctx, r, nil, nil, func(e event.Event) error {
+		res.end = h.m.ask(ctx, r, askHooks{}, func(e event.Event) error {
 			res.evs = append(res.evs, e)
 			once.Do(func() { close(first) })
 			return nil
@@ -323,12 +333,9 @@ func TestMemValidation(t *testing.T) {
 	}
 }
 
-func TestMemBusyAndInterrupt(t *testing.T) {
+func TestMemInterrupt(t *testing.T) {
 	h := newMem(t, "slow,ok")
 	c := h.started(context.Background(), h.req("long"))
-	if res := h.ask(context.Background(), h.req("second")); res.end.Reason != ReasonBusy {
-		t.Fatalf("%+v", res.end)
-	}
 	if end := h.m.Interrupt("k"); !end.OK {
 		t.Fatalf("%+v", end)
 	}
@@ -528,8 +535,8 @@ func TestMemNotWarmable(t *testing.T) {
 func TestMemInterruptWhileSendingFollowsTurn(t *testing.T) {
 	h := newMem(t, "slow")
 	var evs []event.Event
-	end := h.m.ask(context.Background(), h.req("x"), nil,
-		func() error { h.m.Interrupt("k"); return nil },
+	end := h.m.ask(context.Background(), h.req("x"), askHooks{
+		sent: func() error { h.m.Interrupt("k"); return nil }},
 		func(e event.Event) error { evs = append(evs, e); return nil })
 	if e, ok := last(evs).(event.Error); !end.OK || !ok || e.Kind != event.ErrInterrupted {
 		t.Fatalf("%+v %#v", end, last(evs))
@@ -545,12 +552,12 @@ func TestMemIgnoredInterruptBeforeTurnKills(t *testing.T) {
 	h := newMem(t, "ok", func(o *Options) { o.InterruptTimeout = 50 * time.Millisecond })
 	h.m.Warm(h.req(""))
 	s := h.b.session(0)
-	end := h.m.ask(context.Background(), h.req("x"), nil,
-		func() error {
+	end := h.m.ask(context.Background(), h.req("x"), askHooks{
+		sent: func() error {
 			h.m.Interrupt("k")
 			eventually(t, "kill", func() bool { return strings.Contains(s.entries(), "kill") })
 			return nil
-		},
+		}},
 		func(event.Event) error { return nil })
 	if end.Reason != ReasonKilled || strings.Contains(s.entries(), "turn:") {
 		t.Fatalf("%+v log %q", end, s.entries())

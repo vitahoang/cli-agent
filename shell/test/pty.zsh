@@ -10,10 +10,12 @@ typeset -g K_TOGGLE=$'\0' K_ENTER=$'\r' K_STAB=$'\e[Z' K_ALTA=$'\ea' \
   K_SHOW=$'\x18s'   # Ctrl+X s: test widget printing PREDISPLAY/BUFFER/...
 
 typeset -g OUT="" RAW="" BEFORE="" REASON=""
+# PTY is the zpty name the helpers drive (a test with two shells switches it)
+typeset -g PTY=Z
 integer -g TIMEOUT=5
 
-t_send() { zpty -w -n Z "$1" }
-t_line() { zpty -w -n Z "$1$K_ENTER" }
+t_send() { zpty -w -n $PTY "$1" }
+t_line() { zpty -w -n $PTY "$1$K_ENTER" }
 
 _t_clean() {
   local s=$1
@@ -32,7 +34,7 @@ t_expect() {
   local lit=$1 chunk
   local deadline=$(( EPOCHREALTIME + ${2:-$TIMEOUT} ))
   while :; do
-    while zpty -rt Z chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
+    while zpty -rt $PTY chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
     _t_clean $OUT
     if [[ $REPLY == *"$lit"* ]]; then
       BEFORE=${REPLY%%"$lit"*}

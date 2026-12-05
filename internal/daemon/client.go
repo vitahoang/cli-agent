@@ -85,9 +85,10 @@ func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait t
 // Client talks to the daemon on Socket, one connection per request.
 type Client struct {
 	Socket string
-	// AcceptTimeout bounds the wait for an ask's first frame (the accepted
-	// frame, which the daemon sends before any backend start-up); zero means
-	// DefaultAcceptTimeout. There is no timeout after it: a turn may be long.
+	// AcceptTimeout bounds the wait for an ask's first frame (queued or
+	// accepted, which the daemon sends before any backend start-up); zero
+	// means DefaultAcceptTimeout. There is no timeout after it: an ask may
+	// wait in the queue, and a turn may be long, as long as they need.
 	AcceptTimeout time.Duration
 }
 
@@ -105,10 +106,14 @@ func (c Client) Drop(ctx context.Context, key string) (End, error) {
 }
 
 // AskHandler receives an ask's frames as they arrive, in order (nil funcs
-// are skipped). Sent means the turn is being written to the backend: from
-// then on it may be running, and must not be sent again.
+// are skipped). Queued means another turn of the conversation runs first:
+// the daemon is alive and the ask waits, without a time limit, for
+// Accepted (its turn started; turn identifies it for InterruptTurn). Sent
+// means the turn is being written to the backend: from then on it may be
+// running, and must not be sent again.
 type AskHandler struct {
-	Accepted func()
+	Queued   func()
+	Accepted func(turn uint64)
 	Sent     func()
 	Event    func(event.Event)
 }
@@ -142,8 +147,11 @@ func (c Client) Warm(ctx context.Context, req Request) (End, error) {
 }
 
 // Interrupt interrupts the turn running on key (a no-op if none).
-func (c Client) Interrupt(key string) (End, error) {
-	return c.simple(context.Background(), Request{V: Version, Op: OpInterrupt, Key: key}, nil)
+func (c Client) Interrupt(key string) (End, error) { return c.InterruptTurn(key, 0) }
+
+// InterruptTurn interrupts key's turn if it is turn (from Accepted; 0: any).
+func (c Client) InterruptTurn(key string, turn uint64) (End, error) {
+	return c.simple(context.Background(), Request{V: Version, Op: OpInterrupt, Key: key, Turn: turn}, nil)
 }
 
 // Status lists the warm processes.
@@ -179,8 +187,8 @@ func (c Client) simple(ctx context.Context, req Request, onFrame func(Frame) err
 	return exchange(conn, req, onFrame)
 }
 
-// ask writes req, waits (AcceptTimeout) for the first frame, then reads
-// frames without a deadline until the end frame.
+// ask writes req, waits (AcceptTimeout) for the first frame (queued or
+// accepted), then reads frames without a deadline until the end frame.
 func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 	if err := writeLine(conn, req); err != nil {
 		return End{}, fmt.Errorf("%w: %v", ErrConnection, err)
@@ -206,9 +214,13 @@ func (c Client) ask(conn net.Conn, req Request, h AskHandler) (End, error) {
 		switch {
 		case f.End != nil:
 			return *f.End, nil
+		case f.Queued:
+			if h.Queued != nil {
+				h.Queued()
+			}
 		case f.Accepted:
 			if h.Accepted != nil {
-				h.Accepted()
+				h.Accepted(f.Turn)
 			}
 		case f.Sent:
 			if h.Sent != nil {

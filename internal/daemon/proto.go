@@ -6,15 +6,16 @@
 // Request line and reads Frame lines until an End frame; then the connection
 // is closed. One request per connection.
 //
-//	client → daemon (every request carries "v":2):
-//	  {"v":2,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
-//	  {"v":2,"op":"ask", …same fields…, "prompt":…}
-//	  {"v":2,"op":"interrupt","key":…}
-//	  {"v":2,"op":"drop","key":…}
-//	  {"v":2,"op":"status"}
-//	  {"v":2,"op":"stop"}
+//	client → daemon (every request carries "v":3):
+//	  {"v":3,"op":"warm","key":…,"backend":…,"mode":…,"session_id":…,"resume":bool,"cwd":…,"model":…,"no_mcp":bool,"env":[…]}
+//	  {"v":3,"op":"ask", …same fields…, "prompt":…}
+//	  {"v":3,"op":"interrupt","key":…,"turn":N}   (turn optional: 0/absent = whichever runs)
+//	  {"v":3,"op":"drop","key":…}
+//	  {"v":3,"op":"status"}
+//	  {"v":3,"op":"stop"}
 //	daemon → client:
-//	  {"accepted":true}   (ask only, first frame: request valid, turn slot reserved)
+//	  {"queued":true}     (ask only, first frame when another turn of the conversation runs or waits)
+//	  {"accepted":true,"turn":N}   (ask only: its turn starts, the slot is reserved; first frame unless queued)
 //	  {"sent":true}       (ask only: the user turn is being written to the backend now)
 //	  {"event":{"kind":"text","text":…}}
 //	  {"event":{"kind":"tool","name":…,"summary":…}}
@@ -22,6 +23,7 @@
 //	  {"event":{"kind":"denied","tools":[…]}}
 //	  {"event":{"kind":"error","msg":…,"error_kind":"other|unknown_session|not_logged_in|interrupted"}}
 //	  {"event":{"kind":"session","id":…}}
+//	  {"event":{"kind":"usage","cache_read":N,"cache_write":N}}
 //	  {"event":{"kind":"done"}}
 //	  {"status":{"processes":[{"key":…,"backend":…,"mode":…,"session_id":…,"idle_seconds":N,"busy":bool,"pid":N}]}}
 //	  {"end":{"ok":bool,"session_id":…,"reason":…}}   (always last, once)
@@ -41,10 +43,17 @@
 // daemon's own environment is used. env is never logged nor reported by
 // status.
 //
-// "accepted" is sent as soon as an ask is validated and its process slot is
-// reserved, before any backend start-up, so a client can apply a short
-// liveness timeout to the connection and a long one to the turn. It was
-// added without a version bump: old clients ignore unknown frame fields.
+// Turns of one conversation (key) run one at a time, in arrival order
+// (protocol v3; v2 answered a second ask "busy"). An ask that has to wait
+// gets {"queued":true} at once and {"accepted":true} when its turn starts;
+// one that does not gets "accepted" at once. "accepted" is sent before any
+// backend start-up, so a client applies a short liveness timeout to the
+// first frame only (queued or accepted), none while queued, and none to the
+// turn. A queued client that closes its connection just leaves the queue;
+// the running turn is not touched. If the conversation's process ends while
+// asks wait, the next one starts a new process. "accepted" carries the
+// turn's id; an interrupt op naming it acts on that turn only, so a late
+// interrupt never reaches the next queued turn.
 //
 // "sent" is sent immediately before the user turn is written to the backend
 // (after any mode change was verified, and after re-checking that the client
@@ -57,9 +66,11 @@
 // introduced it: a v1 daemon never sends it, and a client could not tell
 // "not sent" from "old daemon".
 // status, warm, drop, interrupt and stop answer at once even while a turn
-// is running.
+// is running. warm changes nothing while a turn of the conversation runs or
+// waits and answers {"ok":true,"reason":"busy"} (each queued ask replaces the
+// idle process itself if it differs).
 //
-// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":2}}
+// A request with another "v" gets {"end":{"ok":false,"reason":"version","v":3}}
 // so a newer client can stop and replace an old daemon.
 package daemon
 
@@ -74,7 +85,7 @@ import (
 )
 
 // Version is the protocol version carried in every request.
-const Version = 2
+const Version = 3
 
 // Request operations.
 const (
@@ -83,15 +94,15 @@ const (
 	OpInterrupt = "interrupt"
 	OpStatus    = "status"
 	OpStop      = "stop"
-	// OpDrop stops and forgets key's process if it is idle (busy: ReasonBusy;
-	// no process: ok with ReasonNotRunning).
+	// OpDrop stops and forgets key's process if it is idle (a turn runs or
+	// waits: ReasonBusy; no process: ok with ReasonNotRunning).
 	OpDrop = "drop"
 )
 
 // End reasons (End.Reason) for ok=false. ReasonExited and ReasonBadRequest
 // are prefixes; details follow after ": ".
 const (
-	ReasonBusy           = "busy"                        // a turn is already running on this conversation
+	ReasonBusy           = "busy"                        // drop (ok=false), warm (ok=true): a turn runs or waits on this conversation
 	ReasonNotWarmable    = "not_warmable"                // the backend has no warm protocol
 	ReasonUnknownSession = "unknown_session"             // the resumed session does not exist; process dropped
 	ReasonExited         = "backend exited"              // the warm process died mid-turn; dropped
@@ -125,14 +136,19 @@ type Request struct {
 	Model     string `json:"model,omitempty"`
 	NoMCP     bool   `json:"no_mcp,omitempty"`
 	Prompt    string `json:"prompt,omitempty"`
+	// Turn (interrupt): the turn to interrupt, from its accepted frame;
+	// 0 means whichever runs.
+	Turn uint64 `json:"turn,omitempty"`
 	// Env is the client's environment (see the package doc). Never logged.
 	Env []string `json:"env,omitempty"`
 }
 
 // Frame is one daemon → client line; exactly one field is set
-// (Accepted and Sent count when true).
+// (Queued, Accepted and Sent count when true; Turn goes with Accepted).
 type Frame struct {
+	Queued   bool         `json:"queued,omitempty"`
 	Accepted bool         `json:"accepted,omitempty"`
+	Turn     uint64       `json:"turn,omitempty"`
 	Sent     bool         `json:"sent,omitempty"`
 	Event    *EventFrame  `json:"event,omitempty"`
 	Status   *StatusReply `json:"status,omitempty"`
@@ -178,6 +194,9 @@ type EventFrame struct {
 	Msg     string   `json:"msg,omitempty"`
 	ErrKind string   `json:"error_kind,omitempty"`
 	ID      string   `json:"id,omitempty"`
+	// usage
+	CacheRead  int `json:"cache_read,omitempty"`
+	CacheWrite int `json:"cache_write,omitempty"`
 }
 
 var phaseNames = map[event.StatusPhase]string{
@@ -229,6 +248,8 @@ func EncodeEvent(e event.Event) (*EventFrame, error) {
 		return &EventFrame{Kind: "error", Msg: e.Msg, ErrKind: name}, nil
 	case event.Session:
 		return &EventFrame{Kind: "session", ID: e.ID}, nil
+	case event.Usage:
+		return &EventFrame{Kind: "usage", CacheRead: e.CacheRead, CacheWrite: e.CacheWrite}, nil
 	case event.Done:
 		return &EventFrame{Kind: "done"}, nil
 	}
@@ -261,6 +282,8 @@ func DecodeEvent(f EventFrame) (event.Event, error) {
 		return event.Error{Msg: f.Msg, Kind: k}, nil
 	case "session":
 		return event.Session{ID: f.ID}, nil
+	case "usage":
+		return event.Usage{CacheRead: f.CacheRead, CacheWrite: f.CacheWrite}, nil
 	case "done":
 		return event.Done{}, nil
 	}

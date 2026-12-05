@@ -259,7 +259,8 @@ func TestEnvHash(t *testing.T) {
 	}
 }
 
-// Item 7: model/no_mcp changes replace an idle process, are refused while busy.
+// Item 7: model/no_mcp changes replace an idle process; while busy the ask
+// queues (and replaces the process at the front), warm changes nothing.
 func TestFingerprintChange(t *testing.T) {
 	h := newHarness(t, "t1;t1,slow")
 	h.do(h.ask("x"))
@@ -273,12 +274,19 @@ func TestFingerprintChange(t *testing.T) {
 	ReadFrame(cr)
 	r2 := h.ask("z")
 	r2.Model, r2.NoMCP = "opus", true
-	if _, end := h.do(r2); end.Reason != ReasonBusy {
-		t.Fatalf("busy: %+v", end)
+	w := r2
+	w.Op = OpWarm
+	if _, end := h.do(w); !end.OK || end.Reason != ReasonBusy || h.spawns() != 2 {
+		t.Fatalf("warm busy: %+v spawns %d", end, h.spawns())
 	}
-	r2.Op = OpWarm
-	if _, end := h.do(r2); end.Reason != ReasonBusy {
-		t.Fatalf("warm busy: %+v", end)
+	c2, cr2 := h.conn(r2)
+	defer c2.Close()
+	if f, err := ReadFrame(cr2); err != nil || !f.Queued {
+		t.Fatalf("queued: %+v %v", f, err)
+	}
+	h.do(h.req(OpInterrupt))
+	if _, end := h.collect(cr2); !end.OK || h.spawns() != 3 {
+		t.Fatalf("queued ask: %+v spawns %d", end, h.spawns())
 	}
 }
 
@@ -545,7 +553,7 @@ func TestClientAskReportsAcceptedAndSent(t *testing.T) {
 	}()
 	var got []string
 	_, err = Client{Socket: sock}.Ask(context.Background(), Request{Op: OpAsk, Key: "k"}, AskHandler{
-		Accepted: func() { got = append(got, "accepted") },
+		Accepted: func(uint64) { got = append(got, "accepted") },
 		Sent:     func() { got = append(got, "sent") },
 		Event:    func(event.Event) { got = append(got, "event") },
 	})
