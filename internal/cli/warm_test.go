@@ -171,7 +171,13 @@ func TestWarmThenAskUsesPendingID(t *testing.T) {
 
 func TestAskFallsBackColdWhenDaemonUnavailable(t *testing.T) {
 	a := newAskEnv(t) // cold fake claude
-	rt := t.TempDir()
+	// A short path, so the socket stays under rt (macOS temp dirs are long
+	// enough to push it to the /tmp fallback, where a daemon would start).
+	rt, err := os.MkdirTemp("/tmp", "cad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(rt) })
 	if err := os.Chmod(rt, 0o500); err != nil { // cannot create rt/cli-agent
 		t.Fatal(err)
 	}

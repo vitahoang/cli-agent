@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -39,7 +40,11 @@ func TestDoctorPassesWithPluginAndNoDaemon(t *testing.T) {
 	if code := NewRoot("9.9").Run([]string{"doctor"}, env); code != 0 {
 		t.Fatalf("code %d\n%s%s", code, out, errb)
 	}
-	for _, w := range []string{"PASS  binary", "cli-agent 9.9", "PASS  shell plugin", "WARN  daemon", "not running", "PASS  socket", "PASS  key conflicts", "nothing to check"} {
+	want := []string{"PASS  binary", "cli-agent 9.9", "PASS  shell plugin", "WARN  daemon", "not running", "PASS  socket", "PASS  key conflicts"}
+	if runtime.GOOS != "darwin" { // macOS always has its own shortcuts to check
+		want = append(want, "nothing to check")
+	}
+	for _, w := range want {
 		if !strings.Contains(out.String(), w) {
 			t.Errorf("missing %q in:\n%s", w, out)
 		}
