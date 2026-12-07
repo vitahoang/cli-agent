@@ -47,7 +47,22 @@ type Render struct {
 	// ColdCacheNote is the prompt-cache write size, in tokens, above which a
 	// TTY reply is followed by a "cold cache" note. 0 turns the note off.
 	ColdCacheNote int `toml:"cold_cache_note"`
+	// Notify: when a background turn that ends detached from its tab sends a
+	// terminal notification (OSC 9): NotifyAuto (known terminals only),
+	// NotifyOn or NotifyOff.
+	Notify string `toml:"notify"`
 }
+
+// Values of render.notify.
+const (
+	NotifyAuto = "auto"
+	NotifyOn   = "on"
+	NotifyOff  = "off"
+)
+
+const notifyChoices = `"auto", "on" or "off"`
+
+func validNotify(s string) bool { return s == NotifyAuto || s == NotifyOn || s == NotifyOff }
 
 // Daemon configures the warm-session daemon.
 type Daemon struct {
@@ -80,7 +95,7 @@ func Defaults() Config {
 		Context:        Context{Enabled: true, MaxLines: 50, MaxBytes: 8192},
 		Daemon:         Daemon{IdleMinutes: 10},
 		Backends:       Backends{Claude: Claude{MCP: true}},
-		Render:         Render{ColdCacheNote: 2000},
+		Render:         Render{ColdCacheNote: 2000, Notify: NotifyAuto},
 		Session:        Session{Scope: ScopeMain, TabEnv: true},
 	}
 }
@@ -201,6 +216,9 @@ func (c Config) validate(path string) error {
 	if c.Render.ColdCacheNote < 0 {
 		return fmt.Errorf("%s: render.cold_cache_note must be at least 0, got %d", path, c.Render.ColdCacheNote)
 	}
+	if !validNotify(c.Render.Notify) {
+		return fmt.Errorf("%s: render.notify must be %s, got %q", path, notifyChoices, c.Render.Notify)
+	}
 	if !validScope(c.Session.Scope) {
 		return fmt.Errorf("%s: session.scope must be %s, got %q", path, scopeChoices, c.Session.Scope)
 	}
@@ -317,6 +335,9 @@ func typed(key string, parts []string, value string, file map[string]any) (any, 
 			return nil, &ValueError{fmt.Sprintf("%s must be at least 0, got %q", key, value)}
 		}
 		return n, nil
+	}
+	if key == "render.notify" && !validNotify(value) {
+		return nil, &ValueError{fmt.Sprintf("render.notify must be %s, got %q", notifyChoices, value)}
 	}
 	if key == "session.scope" && !validScope(value) {
 		return nil, &ValueError{fmt.Sprintf("session.scope must be %s, got %q", scopeChoices, value)}

@@ -188,6 +188,7 @@ tab_env = true                      # main session: run each tab's commands with
 
 [render]
 cold_cache_note = 2000              # on a TTY, note when a reply built the prompt cache (writes above this many tokens); 0 = off
+notify = "auto"                     # background turn: terminal notification (OSC 9) when a reply is ready or the agent stopped while you were elsewhere. "auto": only in Ghostty, iTerm2, WezTerm, kitty (detected from TERM_PROGRAM, GHOSTTY_RESOURCES_DIR, KITTY_WINDOW_ID, WEZTERM_PANE, TERM=xterm-kitty) and VS Code; "on": always; "off": never
 
 [backends.claude]
 mcp = true                          # false: start Claude without MCP servers (faster cold start)
