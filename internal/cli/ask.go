@@ -406,14 +406,19 @@ func runAskTurn(env Env, o askOpts) int {
 				req.SessionID = id
 			}
 		}
-		inv, err := be.Command(req)
-		if err != nil {
-			errf("cli-agent: %v", err)
-			return exitBackendErr
+		var res turnResult
+		if rn, ok := be.(backend.Runner); ok {
+			res = runRunnerTurn(rn, req, r, status, sigs, req.Resume)
+		} else {
+			inv, err := be.Command(req)
+			if err != nil {
+				errf("cli-agent: %v", err)
+				return exitBackendErr
+			}
+			// Argv[0] is the bare binary name; run the one found on PATH.
+			argv := append([]string{bin}, inv.Argv[1:]...)
+			res = runTurn(be, argv, inv.Stdin, coldDir, r, status, sigs, req.Resume)
 		}
-		// Argv[0] is the bare binary name; run the one found on PATH.
-		argv := append([]string{bin}, inv.Argv[1:]...)
-		res := runTurn(be, argv, inv.Stdin, coldDir, r, status, sigs, req.Resume)
 		if res.startErr != nil {
 			errf("cli-agent: %v", res.startErr)
 			return exitBackendErr
@@ -586,28 +591,9 @@ func runTurn(be backend.Backend, argv []string, stdin, dir string, r *render.Ren
 				events = nil
 				break
 			}
-			switch e := e.(type) {
-			case event.Session:
-				res.sessionID = e.ID
-			case event.Text, event.Tool, event.Denied:
-				res.shown = true
-			case event.Done:
-				res.term = termDone
-			case event.Error:
-				switch {
-				case e.Kind == event.ErrUnknownSession && resumed:
-					res.term = termUnknownSession
-					continue // not rendered
-				case !resumed && !res.shown && alreadyInUse(e.Msg):
-					res.term = termInUse
-					continue // not rendered: the caller retries
-				case e.Kind == event.ErrNotLoggedIn:
-					res.term = termNotLoggedIn
-				default:
-					res.term = termError
-				}
+			if res.note(e, resumed) {
+				r.Handle(e)
 			}
-			r.Handle(e)
 		}
 	}
 	waitErr := <-waitc
@@ -625,6 +611,76 @@ func runTurn(be backend.Backend, argv []string, stdin, dir string, r *render.Ren
 	res.stderr = tail.String()
 	if res.term == termNone && res.exit != 0 && !resumed && !res.shown && alreadyInUse(res.stderr) {
 		res.term = termInUse
+	}
+	return res
+}
+
+// note records what event e means for the turn's outcome. It reports whether
+// e is to be rendered (an unknown-session error on a resumed turn and a
+// taken preset id are not: the caller retries).
+func (res *turnResult) note(e event.Event, resumed bool) bool {
+	switch e := e.(type) {
+	case event.Session:
+		res.sessionID = e.ID
+	case event.Text, event.Tool, event.Denied:
+		res.shown = true
+	case event.Done:
+		res.term = termDone
+	case event.Error:
+		switch {
+		case e.Kind == event.ErrUnknownSession && resumed:
+			res.term = termUnknownSession
+			return false
+		case !resumed && !res.shown && alreadyInUse(e.Msg):
+			res.term = termInUse
+			return false
+		case e.Kind == event.ErrNotLoggedIn:
+			res.term = termNotLoggedIn
+		default:
+			res.term = termError
+		}
+	}
+	return true
+}
+
+// runRunnerTurn is the cold path of a backend without a one-shot command:
+// it calls Run and renders the events it streams, as runTurn does for a
+// process. An interrupt request cancels the run's context.
+func runRunnerTurn(rn backend.Runner, req backend.Request, r *render.Renderer, status bool, sigs <-chan os.Signal, resumed bool) turnResult {
+	var res turnResult
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events, err := rn.Run(ctx, req)
+	if err != nil {
+		res.startErr = err
+		return res
+	}
+	var tick <-chan time.Time
+	if status {
+		r.Handle(event.Status{Phase: event.Connecting})
+		tk := time.NewTicker(statusInterval)
+		defer tk.Stop()
+		tick = tk.C
+	}
+	for events != nil {
+		select {
+		case now := <-tick:
+			r.Tick(now)
+		case <-sigs:
+			res.interrupted = true
+			cancel()
+		case e, ok := <-events:
+			if !ok {
+				events = nil
+				break
+			}
+			if res.note(e, resumed) {
+				r.Handle(e)
+			}
+		}
+	}
+	if res.term == termNone && !res.interrupted {
+		res.exit = 1 // the stream ended without a result
 	}
 	return res
 }
