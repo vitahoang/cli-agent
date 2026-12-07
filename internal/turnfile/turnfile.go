@@ -7,6 +7,7 @@
 //	  out          the rendered output of the turn (capped, see below)
 //	  status.json  what the turn is doing: written atomically, small
 //	  status.lock  serialises the read-modify-write of status.json
+//	  seen         logical offset of out the user has seen (attach; Dir.Seen)
 //
 // The folder is mode 0700 and its files 0600: tool output can hold secrets.
 // A symlink in the folder's place or as one of its files is refused. The tab
