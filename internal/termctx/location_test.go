@@ -3,6 +3,7 @@ package termctx
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -109,6 +110,9 @@ func TestLocationLine(t *testing.T) {
 }
 
 func TestLocationUnknownBranchAndSanitized(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("folder names cannot hold control characters")
+	}
 	d := realTemp(t)
 	repo := filepath.Join(d, "re\npo\x1b[31m")
 	write(t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/bad\x07name\n")

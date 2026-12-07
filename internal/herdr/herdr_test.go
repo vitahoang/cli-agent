@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,9 @@ import (
 // fake writes a shell script that logs its argv, one call per line.
 func fake(t *testing.T, extra string) (bin, log string) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("sh scripts as fakes")
+	}
 	dir := t.TempDir()
 	log = filepath.Join(dir, "log")
 	bin = filepath.Join(dir, "herdr")

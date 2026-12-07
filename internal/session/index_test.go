@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -24,6 +25,9 @@ func TestIndexCapAndOrder(t *testing.T) {
 }
 
 func TestIndexKnownIDUntouchedAndMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file modes")
+	}
 	s := New(t.TempDir())
 	s.IndexAdd("claude", Entry{ID: "a", First: "one"})
 	s.IndexAdd("claude", Entry{ID: "b", First: "two"})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -80,6 +81,9 @@ func TestScanCommandFailureIsRecorded(t *testing.T) {
 }
 
 func TestCacheRoundTripAndModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file modes")
+	}
 	dir := filepath.Join(t.TempDir(), "state")
 	f := &fakeEnv{goos: "darwin", ghostty: true, t: t}
 	r := Scan(context.Background(), "", f.env())
@@ -131,6 +135,9 @@ func TestRefreshRunsAtMostOncePerDay(t *testing.T) {
 }
 
 func TestStateDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-style paths")
+	}
 	get := func(k string) string {
 		if k == "XDG_STATE_HOME" {
 			return "/x/state"
