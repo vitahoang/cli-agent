@@ -283,8 +283,9 @@ test_second_tab_waits_its_turn() {
   second_shell || return 1
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 t_line "second"
-  # the in-stream "connecting" note is not in stored output: the turn's
-  # status file says it waits
+  # watched, the second tab shows the in-stream wait (attach draws it from
+  # the turn's status file; it is not in stored output)
+  on Z2 t_expect "waiting for another tab" 6 || return 1
   wait_until 5 "the second turn to wait" turn_waiting || return 1
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
   on Z2 t_expect "ECHO 2: second" 15 || return 1
@@ -549,6 +550,7 @@ test_upgrade_drains_old_daemon_in_place() {
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1   # its warm asks for the upgrade
   wait_until 5 "the old daemon to drain" eval 'cli daemon status; [[ $REPLY == *upgrading* ]]' || return 1
   on Z2 t_line "second"
+  on Z2 t_expect "waiting for another tab" 6 || return 1
   wait_until 5 "the second turn to wait" turn_waiting || return 1
   pid_alive $old || { REASON="the old daemon exited during the reply"; return 1 }
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude during the reply"; return 1 }
@@ -651,6 +653,29 @@ test_closing_the_tab_stops_the_turn() {
   zpty -d Z
   wait_until 8 "claude to be interrupted" grep -qs '"interrupt"' $DIR/stdin.log || return 1
   wait_until 8 "the out file to go" eval '[[ ! -e $outf ]]' || return 1
+}
+
+# A shell killed with SIGKILL leaves its turn folder (status.json): the next
+# turn in another tab removes it (ADR 0006).
+test_stale_turn_folder_pruned_by_next_turn() {
+  bg_start || return 1
+  t_line '!print $$ > '$DIR/shellpid; t_expect "PROMPT> " || return 1
+  wait_until 3 "the shell pid file" test -s $DIR/shellpid || return 1
+  local spid=$(<$DIR/shellpid)
+  t_line "hold please"; t_expect "HOLD started" || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  local -a dead=($DIR/run/cli-agent/turns/*(N/))
+  (( $#dead == 1 )) || { REASON="want one turn folder, have: $dead"; return 1 }
+  kill -KILL $spid
+  zpty -d Z
+  wait_until 8 "claude to be interrupted" grep -qs '"interrupt"' $DIR/stdin.log || return 1
+  [[ -d $dead[1] ]] || { REASON="the folder went before any prune"; return 1 }
+  # another tab asks a question: its turn prunes the dead shell's folder
+  second_shell || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
+  on Z2 t_line "hello"
+  on Z2 t_expect "ECHO 1: hello" 15 || return 1
+  wait_until 5 "the dead shell's folder to be pruned" eval '[[ ! -e $dead[1] ]]' || return 1
 }
 
 # Notification: OSC 9 only when the turn ends in the background.

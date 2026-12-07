@@ -155,7 +155,7 @@ All of these are **[mine]** unless tagged otherwise.
 13. **Width and colour are fixed when the turn starts:** the tab's width at ask time, colour on unless `NO_COLOR` is set. `CLI_AGENT_NO_STATUS` turns off only the in-stream spinner, as today.
 14. **Stored output is capped at 10 MB per turn.** Beyond that, the oldest output is dropped and the replay starts with a dim `… earlier output dropped` line.
 15. **Exit status and OSC 133:**
-    - going to the background closes the reply's OSC 133 block with status 0 and leaves `$?` at 0;
+    - going to the background closes the reply's OSC 133 block with status 0. **Decision [mine, amended after review]:** after going background `$?` is unchanged from before the question (the foreground path behaves the same: a reply does not change `$?`), not set to 0;
     - a replay is wrapped in its own C … D block with the turn's real exit status;
     - `_cli_agent_last_cmd`, `_cli_agent_last_exit` and `_cli_agent_ran` are untouched by background turns.
 

@@ -116,7 +116,7 @@ cli-agent runs the agent non-interactively, so nobody can answer a permission pr
 - Each backend has one **main conversation**, shared by every shell and folder, so follow-ups remember context wherever you `cd`. The backend runs in `$HOME`, and every message starts with where your shell is: `Shell location: /path (git repo /root, branch main).` `/new` starts over, for every shell.
 - Prefer one conversation per folder? Set `session.scope = "folder"` (inside a git repository "folder" means the repo root). Per-folder conversations from earlier versions are kept and come back when you switch.
 - Conversations are regular backend sessions, so you can reopen one in the full UI with `claude --resume <id>` (from `$HOME` for the main one). `cli-agent session` prints the scope, key and id.
-- A message sent while another shell's reply is still running waits for it, showing the usual status line.
+- A message sent while another shell's reply is still running waits for it, showing `waiting for another tab…` in the usual status line.
 - **Per-tab environment.** One main-conversation process serves every tab, and the commands it runs for a message see the environment of the tab that sent it (`export AWS_PROFILE=dev` in one tab, `prod` in another: each gets its own). A change is picked up on the tab's next message, with no restart. (The Claude process itself, with its MCP servers, keeps the environment it started with until `/new` or its idle timeout.) A variable the tab does not have is removed from its commands, even if the process inherited it from another tab. This works by rewriting each Bash command before it runs, so your own `Bash(...)` allow rules in Claude's `settings.json` do not match in the main session and you are asked each time; `cli-agent doctor` warns when you have such rules. If you rely on them, set `session.tab_env = false` (commands then see the environment the Claude process started with, and nothing is recorded).
 
 ### Status line
@@ -127,7 +127,7 @@ While the agent works, a status line under your prompt shows what it's doing:
 ⠹ connecting… 2s    ⠼ thinking… 1s    ⠴ running Bash… 4s
 ```
 
-It disappears as soon as the answer starts. It's never shown when output isn't a terminal or `NO_COLOR` is set. Set `CLI_AGENT_NO_STATUS=1` to turn it off.
+It disappears as soon as the answer starts, and while your message waits for another tab's reply it reads `waiting for another tab…`. It is drawn the same way whether you ask in the foreground or watch a [background turn](#background-turns) (`Ctrl+Space` to detach), and is cleared before any output and before you leave. It's never shown when output isn't a terminal or `NO_COLOR` is set. Set `CLI_AGENT_NO_STATUS=1` to turn it off.
 
 ### Background turns
 
@@ -139,7 +139,7 @@ Agent turns that run tools can take minutes. While a reply streams, press `Ctrl+
 - **Notifications.** If a turn ends while it is in the background, cli-agent sends a terminal notification (OSC 9), which Ghostty, iTerm2, WezTerm, kitty and VS Code show. Set `render.notify` to `"on"` or `"off"` to force it (default `"auto"`).
 - **Platforms.** zsh on Linux and macOS. Elsewhere (bash, fish, PowerShell, Windows) a reply stays in the foreground as before.
 
-The unseen output is kept in a private file (mode 0600) under `$XDG_RUNTIME_DIR` until you have seen it or the tab closes.
+The unseen output is kept in a private file (mode 0600) in a `turns/` folder next to the daemon's socket (that is `$XDG_RUNTIME_DIR/cli-agent/` when set; otherwise cli-agent's state folder, or `/tmp/cli-agent-<uid>/` when that path would be too long for a socket) until you have seen it or the tab closes. A folder left behind by a shell that was killed is removed by the next turn of any tab.
 
 ### Warm sessions
 
