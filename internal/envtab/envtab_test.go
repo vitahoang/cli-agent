@@ -252,6 +252,33 @@ func jsonString(s string) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// the real prefix must unset in zsh as well as bash: `command unset` looks
+// for an external program under zsh and unsets nothing.
+func TestPrefixUnsetsUnderRealShells(t *testing.T) {
+	skipWindows(t)
+	path, err := Write(filepath.Join(t.TempDir(), "env"), "9:/dev/pts/1", []string{"TAB_OWN=mine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range [][]string{{"zsh", "-fc"}, {"bash", "-c"}} {
+		t.Run(sh[0], func(t *testing.T) {
+			bin, err := exec.LookPath(sh[0])
+			if err != nil {
+				t.Skip(sh[0] + " not installed")
+			}
+			cmd := exec.Command(bin, sh[1], Prefix(path, []string{"X"})+`echo "${X-unset} ${TAB_OWN-missing}"`)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "X=leaked"}
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.TrimSpace(string(out)); got != "unset mine" {
+				t.Errorf("got %q, want %q", got, "unset mine")
+			}
+		})
+	}
+}
+
 func TestPrefix(t *testing.T) {
 	if got := Prefix("/s/env/current.sh", nil); got != `. '/s/env/current.sh' >/dev/null 2>&1; ` {
 		t.Fatalf("%q", got)

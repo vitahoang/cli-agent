@@ -43,7 +43,7 @@ func TestHookUnsetsWhatTheTabLacks(t *testing.T) {
 	if code != 0 || errs != "" {
 		t.Fatalf("code=%d err=%q", code, errs)
 	}
-	want := "command unset -v AWS_PROFILE ZZ 2>/dev/null; " + envtab.Prefix(envtab.Current(dir), nil) + "echo $X"
+	want := "builtin unset -v AWS_PROFILE ZZ 2>/dev/null; " + envtab.Prefix(envtab.Current(dir), nil) + "echo $X"
 	if got := hookCommandOut(t, out); got != want {
 		t.Fatalf("command %q, want %q", got, want)
 	}
@@ -61,7 +61,7 @@ func TestHookNeutralFile(t *testing.T) {
 	}
 	withHookEnviron(t, "X=1", "LANG=C", "LC_ALL=C", "HOME=/h", "PATH=/bin", "AWS_PROFILE=prod")
 	_, out, _ := hookRun(t, bashIn, "bash-env", envtab.Current(dir))
-	want := "command unset -v AWS_PROFILE X 2>/dev/null; " + envtab.Prefix(envtab.Current(dir), nil) + "echo $X"
+	want := "builtin unset -v AWS_PROFILE X 2>/dev/null; " + envtab.Prefix(envtab.Current(dir), nil) + "echo $X"
 	if got := hookCommandOut(t, out); got != want {
 		t.Fatalf("command %q, want %q", got, want)
 	}

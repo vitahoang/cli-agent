@@ -318,7 +318,13 @@ func envprobe(name string) string {
 			}
 		}
 	}
-	out, err := exec.Command("sh", "-c", command).Output()
+	// Claude's Bash tool runs the user's shell: zsh when there is one (where
+	// `command unset` once did nothing), else sh.
+	shell, flags := "sh", "-c"
+	if p, err := exec.LookPath("zsh"); err == nil {
+		shell, flags = p, "-fc"
+	}
+	out, err := exec.Command(shell, flags, command).Output()
 	if err != nil {
 		return "ENVPROBE run: " + err.Error()
 	}

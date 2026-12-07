@@ -71,7 +71,7 @@ func TestPrefixWithUnsets(t *testing.T) {
 	if got := Prefix("/s/c.sh", nil); got != `. '/s/c.sh' >/dev/null 2>&1; ` {
 		t.Fatalf("%q", got)
 	}
-	want := `command unset -v A B 2>/dev/null; . '/s/c.sh' >/dev/null 2>&1; `
+	want := `builtin unset -v A B 2>/dev/null; . '/s/c.sh' >/dev/null 2>&1; `
 	if got := Prefix("/s/c.sh", []string{"A", "B"}); got != want {
 		t.Fatalf("%q", got)
 	}

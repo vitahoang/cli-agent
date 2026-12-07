@@ -288,12 +288,13 @@ func HookCommand(bin, current string) string {
 
 // Prefix is what the hook puts before each Bash command: unset the given
 // variables (see Unsets), then source current silently (a broken line in it
-// must not stop the command). `command` keeps a failing unset (a readonly
+// must not stop the command). `builtin` (not `command`, which under zsh looks
+// for an external program) keeps a failing unset (a readonly
 // variable) from ending a POSIX shell.
 func Prefix(current string, unsets []string) string {
 	p := ". " + Quote(current) + " >/dev/null 2>&1; "
 	if len(unsets) > 0 {
-		p = "command unset -v " + strings.Join(unsets, " ") + " 2>/dev/null; " + p
+		p = "builtin unset -v " + strings.Join(unsets, " ") + " 2>/dev/null; " + p
 	}
 	return p
 }
