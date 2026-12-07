@@ -129,6 +129,18 @@ While the agent works, a status line under your prompt shows what it's doing:
 
 It disappears as soon as the answer starts. It's never shown when output isn't a terminal or `NO_COLOR` is set. Set `CLI_AGENT_NO_STATUS=1` to turn it off.
 
+### Background turns
+
+Agent turns that run tools can take minutes. While a reply streams, press `Ctrl+Space`: the agent keeps working and you get a shell prompt back (agent mode goes off, so Enter runs shell commands).
+
+- **Status line.** Under the input, a dim line shows what the agent is doing: `⠼ agent · 0:42 · Bash: npm test`. If another tab's turn is running, it says `waiting for another tab`. When the turn ends it reads `✓ reply ready · Ctrl+Space` (or `✗ agent stopped · Ctrl+Space`).
+- **Resume.** `Ctrl+Space` again prints what you haven't seen, then keeps streaming if the turn is still running. A finished reply is shown once, and you land in agent mode. What you had half typed is kept.
+- **Stopping.** `Ctrl+C` while you are watching stops the turn, as before. Closing the tab stops it too, and its stored output is deleted. `exit` (or `Ctrl+D`) with a turn running warns once (`agent turn running; exit again to stop it`); the second one stops it.
+- **Notifications.** If a turn ends while it is in the background, cli-agent sends a terminal notification (OSC 9), which Ghostty, iTerm2, WezTerm, kitty and VS Code show. Set `render.notify` to `"on"` or `"off"` to force it (default `"auto"`).
+- **Platforms.** zsh on Linux and macOS. Elsewhere (bash, fish, PowerShell, Windows) a reply stays in the foreground as before.
+
+The unseen output is kept in a private file (mode 0600) under `$XDG_RUNTIME_DIR` until you have seen it or the tab closes.
+
 ### Warm sessions
 
 Starting a vendor CLI takes a few seconds (mostly connecting MCP servers). cli-agent avoids paying that on every message. When you turn agent mode on, it starts the backend in the background, and by the time you've typed your question it's ready. Follow-ups go to the same running process, so you only wait for the model itself.
@@ -317,7 +329,7 @@ make fmt
 ```
 
 - The zsh tests drive a real interactive zsh through `zpty` with a fake `cli-agent`, including one run with zsh-autosuggestions, zsh-syntax-highlighting and oh-my-zsh's vi-mode loaded.
-- The end-to-end tests (`test/e2e`) run the real plugin, binary and daemon in a pty against a fake `claude` (`test/e2e/fakeclaude`) that starts slowly like the real one: they check that pre-warmed replies skip the start-up, that one process serves a conversation, that toggling prints no job noise, that the daemon outlives a closed tab, and `/new`, Shift+Tab and Ctrl+C.
+- The end-to-end tests (`test/e2e`) run the real plugin, binary and daemon in a pty against a fake `claude` (`test/e2e/fakeclaude`) that starts slowly like the real one: they check that pre-warmed replies skip the start-up, that one process serves a conversation, that toggling prints no job noise, that the daemon outlives a closed tab, and `/new`, Shift+Tab and Ctrl+C. They also cover background turns: backgrounding and replay, the status line step, cross-tab waiting, closing the tab, and the notification.
 - Backend adapters are tested against **recorded real runs** of each vendor CLI (`internal/backend/*/testdata`), scrubbed of personal data.
 
 ## License

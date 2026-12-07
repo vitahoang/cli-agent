@@ -86,6 +86,10 @@ ask() {
   t_expect "PROMPT> " || return 1
 }
 
+# turn_waiting: some turn of this test is in the "waiting" state (queued
+# behind another tab's turn, or on the conversation lock).
+turn_waiting() { grep -qs '"state" *: *"waiting"' $DIR/run/cli-agent/turns/*/status.json(N) }
+
 pid_alive() { kill -0 $1 2>/dev/null }
 
 # on <pty> <command...>: run a pty helper (t_line, t_expect, ...) against
@@ -279,8 +283,9 @@ test_second_tab_waits_its_turn() {
   second_shell || return 1
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 t_line "second"
-  # (the "connecting" note is not in stored output: it is a live status, T5/T6)
-  zselect -t 50
+  # the in-stream "connecting" note is not in stored output: the turn's
+  # status file says it waits
+  wait_until 5 "the second turn to wait" turn_waiting || return 1
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
   on Z2 t_expect "ECHO 2: second" 15 || return 1
   on Z2 t_expect "PROMPT> " || return 1
@@ -544,9 +549,7 @@ test_upgrade_drains_old_daemon_in_place() {
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1   # its warm asks for the upgrade
   wait_until 5 "the old daemon to drain" eval 'cli daemon status; [[ $REPLY == *upgrading* ]]' || return 1
   on Z2 t_line "second"
-  # (the "connecting" note is not in stored output: it is a live status, T5/T6)
-  zselect -t 50
-  zselect -t 50
+  wait_until 5 "the second turn to wait" turn_waiting || return 1
   pid_alive $old || { REASON="the old daemon exited during the reply"; return 1 }
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude during the reply"; return 1 }
   : > $release
@@ -565,6 +568,108 @@ test_upgrade_drains_old_daemon_in_place() {
   pid_alive $old && { REASON="the old daemon $old is still running"; return 1 }
   spawns; is "$REPLY" 2 "claude processes started" || return 1
   return 0
+}
+
+
+# ---- background turns (spec 2026-12-07, ADR 0006) -------------------------------
+
+# bg_start [env...]: a shell in agent mode whose fake claude releases held
+# turns once the file $REL exists.
+typeset -g REL=""
+bg_start() {
+  REL=$TMP/t$(( NSTART + 1 ))/release
+  t_start FAKE_RELEASE=$REL "$@" || return 1
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  warm_ready || return 1
+}
+
+# turn_files: the files named $1 in this test's turn folders.
+turn_files() { REPLY=($DIR/run/cli-agent/turns/*/$1(N)) }
+
+# Ctrl+Space while a reply streams: a shell prompt comes back and runs
+# commands; when the turn ends the status line says so, and Ctrl+Space shows
+# the whole reply and lands in agent mode. The turn folder is then gone.
+test_background_ready_replay() {
+  bg_start || return 1
+  t_line "hold please"; t_expect "HOLD started" || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  t_line "echo SHELL""OK"; t_expect "SHELLOK" || return 1
+  t_expect "PROMPT> " || return 1
+  : > $REL
+  t_expect "reply ready" 8 || return 1
+  t_send $K_TOGGLE
+  # the replay starts at the first byte not yet seen: "HOLD started" was
+  # on screen already
+  t_expect "HOLD done" || return 1
+  lacks "$BEFORE" "HOLD started" "replay of seen output" || return 1
+  t_expect "$MARK" || return 1
+  [[ -z $(print -r -- $DIR/run/cli-agent/turns/*(N/)) ]] || { REASON="turn folder left: $(print -r -- $DIR/run/cli-agent/turns/*)"; return 1 }
+  ask after "ECHO 2: after" || return 1
+}
+
+# The status line shows the tool the turn is running.
+test_status_line_shows_tool_step() {
+  bg_start || return 1
+  t_line "tool please"; t_expect "TOOL start" || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  t_expect "Bash: echo toolstep" 6 || return 1
+  : > $REL
+  t_expect "reply ready" 8 || return 1
+}
+
+# A second tab's turn waits behind the first tab's; backgrounded, its status
+# line says so, and it runs and ends once the first is released.
+test_cross_tab_waiting() {
+  bg_start || return 1
+  t_line "hold please"; t_expect "HOLD started" || return 1
+  second_shell || return 1
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
+  on Z2 t_line "second"
+  zselect -t 30
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "PROMPT> " || return 1
+  on Z2 t_expect "waiting for another tab" 6 || return 1
+  ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first held"; return 1 }
+  : > $REL
+  on Z2 t_expect "reply ready" 15 || return 1
+  grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question never reached claude"; return 1 }
+  on Z2 t_send $K_TOGGLE; on Z2 t_expect "ECHO 2: second" 5 || return 1
+}
+
+# Killing the tab's shell stops its background turn: claude is interrupted and
+# the stored output is deleted.
+test_closing_the_tab_stops_the_turn() {
+  bg_start || return 1
+  t_line '!print $$ > '$DIR/shellpid; t_expect "PROMPT> " || return 1
+  wait_until 3 "the shell pid file" test -s $DIR/shellpid || return 1
+  local spid=$(<$DIR/shellpid)
+  [[ $spid == <-> ]] || { REASON="no shell pid: $spid"; return 1 }
+  t_line "hold please"; t_expect "HOLD started" || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  turn_files out; (( $#REPLY == 1 )) || { REASON="no out file"; return 1 }
+  local outf=$REPLY[1]
+  kill -KILL $spid
+  zpty -d Z
+  wait_until 8 "claude to be interrupted" grep -qs '"interrupt"' $DIR/stdin.log || return 1
+  wait_until 8 "the out file to go" eval '[[ ! -e $outf ]]' || return 1
+}
+
+# Notification: OSC 9 only when the turn ends in the background.
+test_notification_only_when_detached() {
+  bg_start TERM_PROGRAM=ghostty || return 1
+  t_line "hold one"; t_expect "HOLD started" || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  : > $REL
+  t_expect "reply ready" 8 || return 1
+  [[ $RAW == *$'\e]9;cli-agent: reply ready\a'* ]] || { REASON="no OSC 9 in the output"; return 1 }
+  t_send $K_TOGGLE; t_expect "$MARK" || return 1
+  # watched: no notification
+  RAW=""
+  rm -f $REL
+  t_line "hold two"; t_expect "HOLD started" || return 1
+  : > $REL
+  t_expect "HOLD done" 5 || return 1
+  t_expect "$MARK" || return 1
+  [[ $RAW != *$'\e]9;'* ]] || { REASON="notified for a watched turn"; return 1 }
 }
 
 t_run_tests e2e "${1-}"

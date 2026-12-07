@@ -15,7 +15,9 @@
 // one line. A message starting with "slow" streams nothing until it is
 // interrupted; one starting with "nested" runs `cli-agent ask -- hi` like a
 // Bash tool call would and answers "NESTED exit=<status> <its stderr>".
-// "envprobe X" runs a Bash tool call `printf %s "${X-unset}"` the way Claude
+// "tool ..." streams "TOOL start", makes a Bash tool call `echo toolstep-marker`
+// and holds until the file $FAKE_RELEASE exists, like "hold ..." (which
+// streams "HOLD started" ... "HOLD done"). "envprobe X" runs a Bash tool call `printf %s "${X-unset}"` the way Claude
 // Code would: through the PreToolUse hook of its --settings file (if any),
 // with the hook's updatedInput, under sh with this process's environment;
 // it answers "ENVPROBE X=<output>".
@@ -187,6 +189,24 @@ func answer(sid string, turn int, prompt string, lines <-chan string) {
 		}
 		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": "HOLD done\n"}}, "session_id": sid})
 		emit(obj{"type": "result", "subtype": "success", "is_error": false, "session_id": sid, "result": "hold done"})
+		return
+	}
+	if strings.HasPrefix(msg, "tool") {
+		// "TOOL start", a Bash tool call `echo toolstep-marker`, then nothing
+		// until $FAKE_RELEASE exists, then "TOOL done" and the end of the turn.
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_start", "index": 0, "content_block": obj{"type": "text", "text": ""}}, "session_id": sid})
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 0, "delta": obj{"type": "text_delta", "text": "TOOL start\n"}}, "session_id": sid})
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_start", "index": 1, "content_block": obj{"type": "tool_use", "name": "Bash"}}, "session_id": sid})
+		emit(obj{"type": "assistant", "message": obj{"role": "assistant", "content": []obj{{"type": "tool_use", "name": "Bash", "input": obj{"command": "echo toolstep-marker"}}}}, "session_id": sid})
+		for {
+			if _, err := os.Stat(os.Getenv("FAKE_RELEASE")); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_start", "index": 2, "content_block": obj{"type": "text", "text": ""}}, "session_id": sid})
+		emit(obj{"type": "stream_event", "event": obj{"type": "content_block_delta", "index": 2, "delta": obj{"type": "text_delta", "text": "TOOL done\n"}}, "session_id": sid})
+		emit(obj{"type": "result", "subtype": "success", "is_error": false, "session_id": sid, "result": "tool done"})
 		return
 	}
 	if strings.HasPrefix(msg, "drip") {
