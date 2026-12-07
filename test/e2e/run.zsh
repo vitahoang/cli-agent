@@ -279,7 +279,8 @@ test_second_tab_waits_its_turn() {
   second_shell || return 1
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 t_line "second"
-  on Z2 t_expect "connecting" || return 1
+  # (the "connecting" note is not in stored output: it is a live status, T5/T6)
+  zselect -t 50
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first streamed"; return 1 }
   on Z2 t_expect "ECHO 2: second" 15 || return 1
   on Z2 t_expect "PROMPT> " || return 1
@@ -543,7 +544,8 @@ test_upgrade_drains_old_daemon_in_place() {
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1   # its warm asks for the upgrade
   wait_until 5 "the old daemon to drain" eval 'cli daemon status; [[ $REPLY == *upgrading* ]]' || return 1
   on Z2 t_line "second"
-  on Z2 t_expect "connecting" || return 1
+  # (the "connecting" note is not in stored output: it is a live status, T5/T6)
+  zselect -t 50
   zselect -t 50
   pid_alive $old || { REASON="the old daemon exited during the reply"; return 1 }
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude during the reply"; return 1 }

@@ -970,6 +970,274 @@ test_key_conflict_silent_when_none_or_missing() {
   [[ ! -e $DIR/state/cli-agent/keymap.warned ]] || { REASON="warned written without a cache"; return 1 }
 }
 
+# ---- background turns (spec §4.1, §7, §8; ADR 0006) --------------------------------
+
+# The fake turn's folder, its out file and a release (the fake waits for it).
+t_turn_dir() { local -a d=($DIR/state/turns/*(N/)); REPLY=${d[1]-} }
+t_release() { : > $DIR/state/release$1 }
+# t_wait_out <text>: wait until the fake turn's out file holds <text>.
+t_wait_out() {
+  local deadline=$(( EPOCHREALTIME + TIMEOUT )) REPLY
+  while (( EPOCHREALTIME < deadline )); do
+    t_turn_dir
+    [[ -n $REPLY && -r $REPLY/out && "$(<$REPLY/out)" == *"$1"* ]] && return 0
+    zselect -t 5
+  done
+  REASON="the turn never wrote ${(qqqq)1}"; return 1
+}
+# Alive unless a read hits the end of the pty: `zpty -rt` returns 0 with data,
+# 1 without, 2 once the shell is gone and the output drained (`zpty -t` blocks
+# on a live shell). Output read on the way is kept in OUT and RAW.
+t_alive() {
+  local c; integer rc
+  while :; do
+    zpty -rt $PTY c 2>/dev/null; rc=$?
+    (( rc == 0 )) || break
+    RAW+=$c; OUT+=$c
+  done
+  (( rc != 2 ))
+}
+t_wait_dead() {
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )); do t_alive || return 0; zselect -t 5; done
+  REASON="the shell did not exit"; return 1
+}
+# t_bg: agent mode, start a streaming reply, then Ctrl+Space to the background.
+t_bg() { # [message]
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line ${1:-stream}; t_expect PART1 || return 1
+  t_send $K_TOGGLE
+  t_expect "PROMPT> " || return 1
+  t_show || return 1
+  is "$SHOW_PD" "" "agent mode off after the detach" || return 1
+}
+
+# Spec §4.1 watching -> background: a shell prompt, shell commands run, and
+# the agent keeps going.
+test_bg_ctrl_space_gives_shell_prompt() {
+  t_start || return 1
+  t_bg || return 1
+  t_line 'print BG$((1+1))OK'
+  t_expect BG2OK || return 1
+  t_show || return 1
+  is "$SHOW_PD" "" "shell prompt, no agent marker" || return 1
+  t_line 'print RC=$?'; t_expect RC=0 || return 1   # §7.15: $? stays 0
+  log_count 'ask*'; is "$REPLY" 1 "ask calls" || return 1
+  t_turn_dir; [[ -n $REPLY ]] || { REASON="no turn folder"; return 1 }
+  t_release
+  t_wait_out DONE || return 1
+  # §7.15: the next question's "last command" is the user's, not the turn
+  t_send $K_TOGGLE
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_line again; t_expect "REPLY:again" || return 1
+  log_has "$ASK | manual | last=print RC=\$?:0 | msg=again" || return 1
+}
+
+# Ctrl+Space again: what was missed, then the rest, then agent mode.
+test_bg_resume_shows_missed_then_rest() {
+  t_start || return 1
+  t_bg stream2 || return 1
+  t_release
+  t_wait_out PART2 || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  lacks "$BEFORE" PART1 "already seen output is not repeated" || return 1
+  t_release 2
+  t_expect PART3 || return 1
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder not deleted"; return 1 }
+}
+
+# Ready: the reply ended while in the background.
+test_bg_ready_prints_then_agent_mode() {
+  t_start || return 1
+  t_bg || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_line 'print AT$((1+1))PROMPT'; t_expect AT2PROMPT || return 1
+  t_show || return 1
+  is "$SHOW_PD" "" "still a shell prompt while ready" || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder not deleted"; return 1 }
+  # a new question works again
+  t_line again; t_expect "REPLY:again" || return 1
+}
+
+# Half-typed input survives watching, a detach and a replay.
+test_bg_half_typed_input_kept() {
+  t_start || return 1
+  t_bg || return 1
+  t_send 'echo half'
+  t_send $K_TOGGLE                 # watching again
+  zselect -t 20
+  t_send $K_TOGGLE                 # and back to the background
+  t_expect "PROMPT> " || return 1
+  t_show || return 1
+  is "$SHOW_BUF" 'echo half' "buffer after watch + detach" || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_BUF" 'echo half' "buffer after the replay" || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " "agent mode" || return 1
+}
+
+# §7.15: OSC 133 around what is printed.
+test_bg_osc133_marks() {
+  t_start '_ghostty_state=1' || return 1
+  t_bg || return 1
+  contains "$RAW" $'\e]133;C\a' || return 1
+  contains "$RAW" $'\e]133;D;0\a' "the detach closes the block with 0" || return 1
+  RAW=""
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> " || return 1
+  contains "$RAW" $'\e]133;C\a' "replay block" || return 1
+  contains "$RAW" $'\e]133;D;0\a' "replay block ends with the turn's status" || return 1
+}
+
+# §8: exit warns once, the second one exits and stops the turn.
+test_bg_exit_warns_once() {
+  t_start || return 1
+  t_bg || return 1
+  t_line exit
+  t_expect "agent turn running; exit again to stop it" || return 1
+  t_alive || { REASON="exited on the first exit"; return 1 }
+  t_line exit
+  t_wait_dead || return 1
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do zselect -t 5; done
+  log_has ask-stopped || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder left behind"; return 1 }
+}
+
+# An ended turn (ready) is not "running": exit leaves at once, folder deleted.
+test_bg_exit_when_ready_exits() {
+  t_start || return 1
+  t_bg || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_line 'print AT$((1+1))PROMPT'; t_expect AT2PROMPT || return 1
+  t_line exit
+  t_wait_dead || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder left behind"; return 1 }
+}
+
+test_bg_ctrl_d_warns_once() {
+  t_start || return 1
+  t_bg || return 1
+  t_send $'\x04'
+  t_expect "agent turn running; exit again to stop it" || return 1
+  t_alive || { REASON="exited on the first Ctrl+D"; return 1 }
+  t_send $'\x04'
+  t_wait_dead || return 1
+}
+
+# No warning without a running turn.
+test_exit_without_turn_exits() {
+  t_start || return 1
+  t_line exit
+  t_wait_dead || return 1
+}
+
+# Watching: Ctrl+C stops the turn (as today).
+test_bg_ctrl_c_while_watching() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line stream; t_expect PART1 || return 1
+  t_send $K_CTRLC
+  t_expect INTERRUPTED || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_pd "$MARK_MANUAL" || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder not deleted"; return 1 }
+}
+
+# Typed-ahead keys while watching are discarded, not run later.
+test_bg_keys_discarded_while_watching() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line stream; t_expect PART1 || return 1
+  t_send "echo TYPED$K_ENTER"
+  zselect -t 20
+  t_release
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  _t_clean $RAW
+  lacks "$REPLY" "command not found" || return 1
+  t_show || return 1
+  is "$SHOW_BUF" "" || return 1
+}
+
+# Re-sourcing the plugin keeps a running turn.
+test_bg_resource_picks_up_turn() {
+  t_start || return 1
+  t_bg || return 1
+  t_line "source ${(q)PLUGIN}"
+  t_expect "PROMPT> " || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+}
+
+# `exec zsh` in the same tab: the turn is found again.
+test_bg_exec_zsh_picks_up_turn() {
+  t_start || return 1
+  t_bg || return 1
+  t_line "exec zsh -d -i"
+  t_expect "PROMPT> " || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  log_count 'turn-dir*'; is "$REPLY" 1 "turn-dir calls" || return 1
+}
+
+# Spec §5: sourcing the plugin runs nothing (also startup.zsh).
+test_bg_no_process_at_source() {
+  t_start || return 1
+  [[ ! -s $FAKE_LOG ]] || { REASON="the binary ran at source time: $(<$FAKE_LOG)"; return 1 }
+}
+
+# A binary without `attach` (Windows, old): the foreground path, unchanged.
+test_bg_foreground_when_no_attach() {
+  t_start "" "" FAKE_NO_TURN=1 || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  [[ ! -e $FAKE_LOG.flags ]] || { REASON="ask got turn flags: $(<$FAKE_LOG.flags)"; return 1 }
+  t_line again
+  t_expect "REPLY:again" || return 1
+  log_count 'turn-dir*'; is "$REPLY" 1 "turn-dir probed once" || return 1
+}
+
+# The ask gets the turn flags.
+test_bg_ask_flags() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  local f=$(<$FAKE_LOG.flags)
+  contains "$f" "--turn-dir $DIR/state/turns/" || return 1
+  contains "$f" "--width " || return 1
+  contains "$f" "--color on" || return 1
+  contains "$f" "--parent " || return 1
+  contains "$f" "--tty /dev/" || return 1
+  log_has "$ASK | manual | msg=hello" || return 1
+}
+
 # ---- runner ---------------------------------------------------------------------
 
 t_run_tests zsh "${1-}"

@@ -5,21 +5,67 @@
 # (\x1f). For `ask` it appends `last=<CLI_AGENT_LAST_CMD>:<CLI_AGENT_LAST_EXIT>`
 # when those env vars are set, and `msg=<stdin>` when --stdin is given
 # (newlines in the message are logged as a literal \n). Prints canned output.
+#
+# Background turns (ADR 0006), simplified:
+#   turn-dir --tab ID   prints $FAKE_TURNS/<id> (FAKE_NO_TURN=1: fails, like a
+#                       binary without `attach`)
+#   ask ... --turn-dir D --parent P ...
+#                       the turn: appends its lines to the plain file D/out and
+#                       keeps D/status.json (pid, state, exit). The turn flags
+#                       are left out of the logged line (they are in
+#                       $FAKE_LOG.flags). It stops (logging "ask-stopped") on
+#                       SIGTERM/SIGHUP or when the parent P is gone.
+#   attach --turn-dir D [--pid N] [--key B] [--semantic]
+#                       prints D/out from the line count in D/seen, follows it,
+#                       reads the tty raw: the key (default NUL) detaches (exit
+#                       10), Ctrl+C is SIGINT to the turn, other keys are
+#                       discarded; when the turn ends it exits with its code.
+# Turn messages: "stream" prints PART1, waits for the file $FAKE_RELEASE
+# (default $XDG_STATE_HOME/release), then PART2 and DONE.
 emulate -R zsh
-zmodload zsh/zselect
+zmodload zsh/zselect zsh/system zsh/files
 
-local -a fields=("$@")
-local msg=""
-if [[ $1 == ask ]]; then
+local -a fields=()
+local turndir="" parent="" msg="" key=$'\0' pid="" semantic=0
+integer i=1
+while (( i <= $# )); do
+  case ${@[i]} in
+    --turn-dir) turndir=${@[i+1]}; (( i += 2 )); continue ;;
+    --parent) parent=${@[i+1]}; (( i += 2 )); continue ;;
+    --width|--color|--tty) (( i += 2 )); continue ;;
+  esac
+  fields+=(${@[i]}); (( i++ ))
+done
+local cmd=$1
+if [[ $cmd == ask ]]; then
   (( ${+CLI_AGENT_LAST_CMD} )) && fields+=("last=$CLI_AGENT_LAST_CMD:${CLI_AGENT_LAST_EXIT-}")
   if (( ${@[(Ie)--stdin]} )); then
     msg=$(cat; print x); msg=${msg%x}
     fields+=("msg=${msg//$'\n'/\\n}")
   fi
+  [[ -n $turndir ]] && print -r -- "$*" >> ${FAKE_LOG:?}.flags
 fi
 print -r -- ${(pj:\x1f:)fields} >> ${FAKE_LOG:?}
 
-case $1 in
+# ---- the turn ---------------------------------------------------------------
+
+emit() { if [[ -n $turndir ]]; then print -r -- $1 >> $turndir/out; else print -r -- $1; fi }
+set_status() { # state exit
+  [[ -n $turndir ]] || return 0
+  print -r -- '{"pid":'$$',"id":1,"state":"'$1'","started":0,"step":"","exit":'$2',"detached":false}' > $turndir/status.tmp
+  zf_mv -f $turndir/status.tmp $turndir/status.json
+}
+finish() { set_status ended $1; exit $1 }
+# nap: 50 ms, and notice the parent's death
+nap() {
+  zselect -t 5
+  if [[ -n $parent ]] && ! kill -0 $parent 2>/dev/null; then
+    print -r -- ask-stopped >> $FAKE_LOG
+    finish 143
+  fi
+}
+
+case $cmd in
   backends)
     if [[ -n ${FAKE_BACKENDS-} ]]; then print -rn -- ${(g::)FAKE_BACKENDS}
     else print -r -- $'claude\tinstalled'; fi ;;
@@ -32,23 +78,97 @@ case $1 in
   reset) print -r -- "✦ new conversation for ~/proj" ;;
   resume) print -r -- "FAKE-RESUME ${(j: :)@[2,-1]}" ;;
   warm) ;;  # silent, like the real command
+  turn-dir)
+    [[ -n ${FAKE_NO_TURN-} ]] && exit 2
+    local tab=${@[3]}
+    print -r -- ${FAKE_TURNS:-${XDG_STATE_HOME:-/tmp}/turns}/${${tab//:/-}//\//-}
+    print -r -- parent ;;   # (ask takes --parent and --tty)
   ask)
+    if [[ -n $turndir ]]; then
+      zf_mkdir -p -m 700 $turndir
+      : > $turndir/out
+      set_status running 0
+      trap 'print -r -- ask-stopped >> $FAKE_LOG; finish 143' TERM HUP
+      trap 'emit INTERRUPTED; finish 130' INT
+    fi
     # fail2/fail3: exit 2 or 3 with a message on stderr, like the real core.
     if [[ $msg == fail<2-3> ]]; then
-      print -u2 -r -- "cli-agent: failure ${msg#fail} on stderr"
-      exit ${msg#fail}
+      if [[ -n $turndir ]]; then emit "cli-agent: failure ${msg#fail} on stderr"
+      else print -u2 -r -- "cli-agent: failure ${msg#fail} on stderr"; fi
+      finish ${msg#fail}
     fi
     # slow: wait for Ctrl+C. Like the real core, it ignores the job-control
     # stop signals (Ctrl+Z); slowstop does not.
     if [[ $msg == slow* ]]; then
       [[ $msg == slow ]] && trap '' TSTP TTIN TTOU
-      trap 'print -r -- INTERRUPTED; exit 130' INT
-      print -r -- WAITING
-      zselect -t 3000
-      print -r -- NOT-INTERRUPTED
-      exit 0
+      trap 'emit INTERRUPTED; finish 130' INT
+      emit WAITING
+      for (( i = 0; i < 60; i++ )); do nap; done
+      emit NOT-INTERRUPTED
+      finish 0
     fi
-    print -r -- "REPLY:$msg"
-    print -r -- "LINE2" ;;
-  *) print -u2 "fake: unknown command $1"; exit 2 ;;
+    if [[ $msg == stream* ]]; then   # stream2: a second wait, for release2
+      local rel=${FAKE_RELEASE:-${XDG_STATE_HOME:-/tmp}/release}
+      emit PART1
+      for (( i = 0; i < 200; i++ )); do [[ -e $rel ]] && break; nap; done
+      emit PART2
+      if [[ $msg == stream2 ]]; then
+        for (( i = 0; i < 200; i++ )); do [[ -e ${rel}2 ]] && break; nap; done
+        emit PART3
+      fi
+      emit DONE
+      finish 0
+    fi
+    emit "REPLY:$msg"
+    emit "LINE2"
+    finish 0 ;;
+  attach)
+    exec </dev/tty   # like the real attach: the controlling terminal
+    local dir=""
+    i=2
+    while (( i <= $# )); do
+      case ${@[i]} in
+        --turn-dir) dir=${@[i+1]}; (( i += 2 )) ;;
+        --pid) pid=${@[i+1]}; (( i += 2 )) ;;
+        --key) key=${@[i+1]}; (( i += 2 )) ;;
+        --semantic) semantic=1; (( i++ )) ;;
+        *) (( i++ )) ;;
+      esac
+    done
+    local saved; saved=$(stty -g 2>/dev/null)
+    stty -icanon -echo -isig 2>/dev/null
+    trap '[[ -n $saved ]] && stty $saved 2>/dev/null' EXIT
+    integer seen=0 code
+    [[ -r $dir/seen ]] && seen=$(<$dir/seen)
+    (( semantic )) && print -rn -- $'\e]133;C\a'
+    local json state="" k
+    local -a lines
+    while :; do
+      state=""; code=0
+      if [[ -r $dir/status.json ]]; then
+        json=$(<$dir/status.json)
+        [[ $json =~ '"state":"([a-z]+)"' ]] && state=$match[1]
+        [[ $json =~ '"exit":([0-9]+)' ]] && code=$match[1]
+      fi
+      lines=()
+      [[ -s $dir/out ]] && lines=("${(@f)$(<$dir/out)}")
+      if (( $#lines > seen )); then
+        print -rl -- "${(@)lines[seen+1,-1]}"
+        seen=$#lines
+        print -r -- $seen > $dir/seen
+      fi
+      if [[ $state == ended ]]; then
+        (( semantic )) && print -rn -- $'\e]133;D;'$code$'\a'
+        exit $code
+      fi
+      if sysread -t 0.05 -s 1 k; then
+        if [[ $k == $key ]]; then
+          (( semantic )) && print -rn -- $'\e]133;D;0\a'
+          exit 10
+        elif [[ $k == $'\x03' && -n $pid ]]; then
+          kill -INT $pid 2>/dev/null
+        fi
+      fi
+    done ;;
+  *) print -u2 "fake: unknown command $cmd"; exit 2 ;;
 esac

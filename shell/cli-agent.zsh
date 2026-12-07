@@ -9,6 +9,10 @@
 #   Enter        agent mode: send the line to the AI (so do the other keys
 #                that run a line, e.g. Ctrl+O and Alt+Shift+A in emacs mode)
 #
+# While a reply streams, Ctrl+Space sends the turn to the background (a shell
+# prompt; the agent keeps working); Ctrl+Space again shows what was missed.
+# `exit` / Ctrl+D then warn once before stopping the turn.
+#
 # In agent mode: /new, /resume [N], /exit, /agent [name], /mode [name], /help, !cmd runs cmd.
 #
 # Settings, read when this file is sourced (shell key notation):
@@ -72,6 +76,15 @@ export CLI_AGENT_PLUGIN_VERSION=1
     typeset -gi _cli_agent_memo=$(( v[1] > 5 || (v[1] == 5 && v[2] >= 9) ))
   fi
   (( ${+_cli_agent_hl} )) || typeset -g _cli_agent_hl=""
+  # background turn (ADR 0006): the tab's state is "" (idle), watching,
+  # background or ready; the turn folder is "" until asked for, "-" when the
+  # binary has no `attach`; exit_warned: `exit` already warned once.
+  (( ${+_cli_agent_bgstate} ))      || typeset -g  _cli_agent_bgstate=""
+  (( ${+_cli_agent_turn_dir} ))     || typeset -g  _cli_agent_turn_dir=""
+  (( ${+_cli_agent_exit_warned} ))  || typeset -gi _cli_agent_exit_warned=0
+  (( ${+_cli_agent_eof_orig} ))     || typeset -gA _cli_agent_eof_orig=()   # keymap -> widget of ^D
+  (( ${+_cli_agent_newline} ))      || typeset -gi _cli_agent_newline=0     # end the line after a detach
+  (( ${+_cli_agent_turn_parent} ))  || typeset -gi _cli_agent_turn_parent=0 # ask takes --parent/--tty
 }
 
 # The effective keys, for `cli-agent doctor` and the daemon's key scan. Built
@@ -131,6 +144,11 @@ _cli_agent_hist_add() {
 _cli_agent_preexec() {
   _cli_agent_last_cmd=$1
   _cli_agent_pending=1
+  # `exit` warns once while a turn runs; any other command starts over
+  case $1 in
+    exit|logout|exit\ *|logout\ *) ;;
+    *) _cli_agent_exit_warned=0 ;;
+  esac
 }
 _cli_agent_precmd() {
   local st=$?   # must be first: the status of the user's command
@@ -140,6 +158,10 @@ _cli_agent_precmd() {
     _cli_agent_ran=1
   fi
   _cli_agent_fresh=1
+  if [[ -n $_cli_agent_bgstate || ${#_cli_agent_eof_orig} -gt 0 ]] && (( ${+functions[_cli_agent_bg_refresh]} )); then
+    _cli_agent_bg_refresh
+    _cli_agent_eof_sync
+  fi
   (( ${+functions[_cli_agent_hook_check]} )) && _cli_agent_hook_check
   return $st
 }
@@ -373,8 +395,312 @@ _cli_agent_turn_off() {
   _cli_agent_unmute
 }
 
-cli-agent-toggle() {
+# ---- background turns (spec §4.1, ADR 0006) ---------------------------------------
+#
+# An agent question starts `cli-agent ask --turn-dir D ...` disowned, then runs
+# `cli-agent attach` in the foreground. Attach exits 10 when the toggle key
+# detaches: the turn runs on, agent mode goes off, and the tab is in the
+# `background` state. When the turn has ended meanwhile (status.json, read at
+# each prompt: no process) it is `ready`. The toggle key then attaches again
+# (it replays what was missed), and lands in agent mode when the turn is over.
+# The turn folder is also exported (CLI_AGENT_TURN_DIR/_TAB) so that
+# `exec zsh` in the same tab finds its turn again. Nothing here runs at
+# source time.
+
+# The tab's turn folder, from the binary, once: `cli-agent turn-dir` exists
+# only where `attach` does, so this also tells whether it is supported.
+_cli_agent_turn_usable() {
   emulate -L zsh
+  if [[ -z $_cli_agent_turn_dir ]]; then
+    local bin out REPLY
+    _cli_agent_bin; bin=$REPLY
+    if out=$("$bin" turn-dir --tab "$$:${TTY-}" 2>/dev/null) && [[ $out == /* ]]; then
+      _cli_agent_turn_dir=${out%%$'\n'*}
+      # a second line, "parent": ask takes --parent and --tty
+      [[ $out == *$'\n'parent ]] && _cli_agent_turn_parent=1
+    else
+      _cli_agent_turn_dir=-
+    fi
+  fi
+  [[ $_cli_agent_turn_dir != - ]]
+}
+
+# Read the turn's status.json (no process): sets _cli_agent_ts_state (""
+# when there is none) and _cli_agent_ts_pid.
+_cli_agent_turn_status() {
+  emulate -L zsh
+  typeset -g _cli_agent_ts_state="" _cli_agent_ts_pid=""
+  local f=$_cli_agent_turn_dir/status.json json
+  [[ -n $_cli_agent_turn_dir && $_cli_agent_turn_dir != - && -r $f ]] || return 1
+  json=$(<$f) || return 1
+  [[ $json =~ '"state" *: *"([a-z]+)"' ]] && _cli_agent_ts_state=$match[1]
+  [[ $json =~ '"pid" *: *([0-9]+)' ]] && _cli_agent_ts_pid=$match[1]
+  [[ -n $_cli_agent_ts_state ]]
+}
+
+# At each prompt: a background turn that has ended is ready; one whose folder
+# is gone is forgotten.
+_cli_agent_bg_refresh() {
+  emulate -L zsh
+  [[ $_cli_agent_bgstate == background ]] || return 0
+  if ! _cli_agent_turn_status; then
+    [[ -d $_cli_agent_turn_dir ]] || _cli_agent_bgstate=""
+    return 0
+  fi
+  if [[ $_cli_agent_ts_state == ended ]]; then
+    _cli_agent_bgstate=ready
+  fi
+  return 0
+}
+
+# Forget the turn and delete its folder (it can hold secrets from tool output).
+_cli_agent_turn_clear() {
+  emulate -L zsh
+  local d=$_cli_agent_turn_dir
+  if [[ $d == */turns/* && -e $d ]]; then
+    zmodload -F zsh/files b:zf_rm 2>/dev/null
+    if (( ${+builtins[zf_rm]} )); then zf_rm -rf -- $d 2>/dev/null; else command rm -rf -- $d; fi
+  fi
+  _cli_agent_bgstate=""
+  unset CLI_AGENT_TURN_DIR CLI_AGENT_TURN_TAB
+  return 0
+}
+
+# Run attach in the foreground (the caller has done `zle -I`), with the tty
+# mode saved and restored around it. [pid]: the ask just started.
+# Status: attach's (10 detached, N the turn's code, 1 failed, 128+N killed).
+_cli_agent_attach_turn() {
+  emulate -L zsh
+  local bin REPLY pid=$1 saved st key=${CLI_AGENT_KEY_TOGGLE-}
+  _cli_agent_bin; bin=$REPLY
+  if [[ -z $pid ]] && _cli_agent_turn_status; then pid=$_cli_agent_ts_pid; fi
+  local -a args=(attach --turn-dir $_cli_agent_turn_dir)
+  [[ -n $pid ]] && args+=(--pid $pid)
+  _cli_agent_semantic && args+=(--semantic)
+  [[ -z ${NO_COLOR-} ]] && args+=(--color on)
+  # the toggle key's bytes; NUL (the default) cannot be passed: left out
+  if [[ -n $key ]]; then
+    key=${(g:oec:)key}
+    [[ $key == $'\0' || -z $key ]] || args+=(--key $key)
+  fi
+  _cli_agent_bgstate=watching
+  # (a widget's stdin is not always the terminal: name it)
+  saved=$(stty -g 2>/dev/null </dev/tty)
+  {
+    # as in _cli_agent_run: a SIGINT must not abort the widget before clean-up
+    trap ':' INT
+    "$bin" "${args[@]}" </dev/tty
+    st=$?
+  } always {
+    [[ -n $saved ]] && stty $saved 2>/dev/null </dev/tty
+  }
+  return $st
+}
+
+# After attach (status $1): background (0) or the turn is over (1, folder gone).
+_cli_agent_turn_after() {
+  emulate -L zsh
+  local st=$1
+  if (( st != 10 )); then
+    # not a normal end: attach failed or was killed while the turn still runs
+    if (( st == 1 || st >= 128 )) && _cli_agent_turn_status &&
+       [[ $_cli_agent_ts_state == (running|waiting) ]] &&
+       kill -0 $_cli_agent_ts_pid 2>/dev/null; then
+      :
+    else
+      _cli_agent_turn_clear
+      return 1
+    fi
+  fi
+  _cli_agent_bgstate=background
+  _cli_agent_exit_warned=0
+  return 0
+}
+
+# Start the turn for a question ($_cli_agent_stdin, a local of the caller) and
+# watch it. Called by _cli_agent_run after zle -I, with the line emptied.
+_cli_agent_run_turn() { # ask args
+  emulate -L zsh
+  local bin pid REPLY
+  _cli_agent_bin; bin=$REPLY
+  if [[ -n $_cli_agent_bgstate ]]; then
+    # an earlier turn first (spec §4.4): show it; if it goes to the
+    # background again, the question goes back to the line
+    _cli_agent_attach_turn
+    if _cli_agent_turn_after $?; then
+      BUFFER=$_cli_agent_stdin; CURSOR=$#BUFFER
+      (( _cli_agent_on )) && _cli_agent_turn_off
+      _cli_agent_marker
+      return 0
+    fi
+  fi
+  _cli_agent_turn_clear
+  export CLI_AGENT_TURN_DIR=$_cli_agent_turn_dir CLI_AGENT_TURN_TAB=$$:${TTY-}
+  # CLI_AGENT_TAB names this tab (see _cli_agent_run)
+  local -x CLI_AGENT_TAB=$$:${TTY-}
+  if (( _cli_agent_ran )); then
+    local -x CLI_AGENT_LAST_CMD=$_cli_agent_last_cmd CLI_AGENT_LAST_EXIT=$_cli_agent_last_exit
+    _cli_agent_ran=0
+  fi
+  local color=on
+  [[ -n ${NO_COLOR-} ]] && color=off
+  local -a flags=(--turn-dir $_cli_agent_turn_dir --width ${COLUMNS:-80} --color $color)
+  if (( _cli_agent_turn_parent )); then
+    flags+=(--parent $$)
+    [[ -n ${TTY-} ]] && flags+=(--tty $TTY)
+  fi
+  "$bin" "$@" $flags < <(print -rn -- "$_cli_agent_stdin") >/dev/null 2>&1 &!
+  pid=$!
+  _cli_agent_attach_turn $pid
+  if _cli_agent_turn_after $?; then
+    (( _cli_agent_on )) && _cli_agent_turn_off   # going background leaves agent mode
+    _cli_agent_newline=1
+  fi
+  _cli_agent_hist_idx=$(( $#_cli_agent_hist + 1 ))
+  _cli_agent_hist_draft=""
+  [[ $KEYMAP == vicmd ]] && zle -K main
+  _cli_agent_marker
+  return 0
+}
+
+# The toggle key with a turn in the background or ready: show it (the missed
+# output, then live); the half-typed line is kept. Over: land in agent mode.
+_cli_agent_toggle_attach() {
+  emulate -L zsh
+  local buf=$BUFFER cur=$CURSOR
+  CURSOR=$#BUFFER
+  zle -I
+  BUFFER=""
+  _cli_agent_attach_turn
+  if _cli_agent_turn_after $?; then
+    (( _cli_agent_on )) && _cli_agent_turn_off
+    BUFFER=$buf; CURSOR=$cur
+  else
+    BUFFER=$buf; CURSOR=$cur
+    (( _cli_agent_on )) || _cli_agent_turn_on
+    _cli_agent_hist_idx=$(( $#_cli_agent_hist + 1 ))
+    _cli_agent_hist_draft=""
+  fi
+  [[ $KEYMAP == vicmd ]] && zle -K main
+  _cli_agent_marker
+  return 0
+}
+
+# `exit` / Ctrl+D at an empty prompt with a turn running (spec §8): the first
+# time it only warns. Status 0: hold (warned); 1: go ahead.
+_cli_agent_exit_guard() {
+  emulate -L zsh
+  [[ $_cli_agent_bgstate == background && $ZSH_SUBSHELL == 0 && -o interactive ]] || return 1
+  _cli_agent_bg_refresh
+  [[ $_cli_agent_bgstate == background ]] || return 1
+  (( _cli_agent_exit_warned )) && return 1
+  _cli_agent_exit_warned=1
+  return 0
+}
+
+exit() {
+  emulate -L zsh
+  if _cli_agent_exit_guard; then
+    print -u2 -r -- "agent turn running; exit again to stop it"
+    return 0
+  fi
+  builtin exit "$@"
+}
+logout() {
+  emulate -L zsh
+  if _cli_agent_exit_guard; then
+    print -u2 -r -- "agent turn running; exit again to stop it"
+    return 0
+  fi
+  builtin logout "$@"
+}
+
+# Ctrl+D: at an empty line zle ends the shell on the end-of-file key before any
+# binding is looked at, unless IGNORE_EOF is set. So while a turn runs in the
+# background, IGNORE_EOF is on and the key is bound to this widget: the first
+# press warns, the second exits (a non-empty line: the key's old widget).
+_cli_agent_eof() {
+  emulate -L zsh
+  if [[ -z $BUFFER ]]; then
+    if _cli_agent_exit_guard; then
+      zle -I
+      print -r -- "agent turn running; exit again to stop it"
+    else
+      exit
+    fi
+    return 0
+  fi
+  local w
+  if [[ -o vi ]]; then w=${_cli_agent_eof_orig[viins]:-list-choices}
+  else w=${_cli_agent_eof_orig[emacs]:-delete-char-or-list}
+  fi
+  zle $w -- "$@"
+}
+# Run by precmd, before each prompt: IGNORE_EOF and the key's binding follow
+# the state (background: on; otherwise the user's own again). This must not be
+# a function with `emulate -L` or called from one: the option change would be
+# undone when it returns. The widget above covers the rest of the line, where
+# the state can change without a new prompt.
+#
+# zle looks at IGNORE_EOF when a line starts, not at each key: a turn that went
+# to the background during this line gets a new line (see _cli_agent_accept_done).
+# `up` (from widgets): only switch it on; the state can change again within a
+# line, and the widget copes with that.
+_cli_agent_eof_sync() {
+  local km out
+  if [[ $_cli_agent_bgstate == background ]]; then
+    (( ${#_cli_agent_eof_orig} )) && return 0
+    if [[ -o ignore_eof ]]; then _cli_agent_eof_orig[ignore_eof]=on; else _cli_agent_eof_orig[ignore_eof]=off; fi
+    setopt ignore_eof
+    for km in emacs viins; do
+      out=$(bindkey -M $km '^D' 2>/dev/null)
+      _cli_agent_eof_orig[$km]=${${(Q)${(z)out}}[2]}
+      bindkey -M $km '^D' _cli_agent_eof
+    done
+  elif [[ $1 != up ]] && (( ${#_cli_agent_eof_orig} )); then
+    [[ $_cli_agent_eof_orig[ignore_eof] == on ]] || unsetopt ignore_eof
+    for km in emacs viins; do
+      if [[ -n $_cli_agent_eof_orig[$km] ]]; then bindkey -M $km '^D' $_cli_agent_eof_orig[$km]
+      else bindkey -r -M $km '^D'
+      fi
+    done
+    _cli_agent_eof_orig=()
+  fi
+  return 0
+}
+
+# The shell is going away (not `exec`): stop the turn, drop its output. The
+# turn also stops by itself when its parent is gone (core).
+_cli_agent_zshexit() {
+  emulate -L zsh
+  [[ -n $_cli_agent_bgstate ]] || return 0
+  if _cli_agent_turn_status && [[ $_cli_agent_ts_state != ended && -n $_cli_agent_ts_pid ]]; then
+    local pid=$_cli_agent_ts_pid i
+    kill -TERM $pid 2>/dev/null
+    # let it stop (up to 1 s): it writes into the folder until then
+    zmodload -F zsh/zselect b:zselect 2>/dev/null
+    for (( i = 0; i < 20; i++ )); do
+      kill -0 $pid 2>/dev/null || break
+      zselect -t 5
+    done
+  fi
+  _cli_agent_turn_clear
+}
+
+# (the widget itself has no `emulate -L`, so that _cli_agent_eof_sync's option
+# change outlives it)
+cli-agent-toggle() {
+  _cli_agent_toggle
+  _cli_agent_eof_sync up
+  return 0
+}
+
+_cli_agent_toggle() {
+  emulate -L zsh
+  if [[ $_cli_agent_bgstate == (background|ready) ]]; then
+    _cli_agent_toggle_attach
+    return 0
+  fi
   if (( _cli_agent_on )); then _cli_agent_turn_off
   else _cli_agent_turn_on || return 0
   fi
@@ -476,6 +802,12 @@ _cli_agent_run() {
   # Empty the line now (zle -I has drawn it): if the command is stopped
   # (Ctrl+Z), zsh leaves the widget early and would run the line (spec §4).
   BUFFER=""
+  # An agent question runs as a background-capable turn (Ctrl+Space detaches);
+  # without `attach` in the binary it stays in the foreground, below.
+  if [[ $1 == ask ]] && _cli_agent_turn_usable; then
+    _cli_agent_run_turn "$@"
+    return 0
+  fi
   local semantic=0 st
   if _cli_agent_semantic; then semantic=1; print -n -- $'\e]133;C\a'; fi
   {
@@ -571,10 +903,22 @@ _cli_agent_accept() { # orig-widget [args]
       _cli_agent_run ask --stdin --backend $_cli_agent_backend --mode $_cli_agent_mode ;;
   esac
 }
-_cli_agent_accept_line()                   { _cli_agent_accept _cli_agent_orig_accept_line "$@" }
-_cli_agent_accept_and_hold()               { _cli_agent_accept _cli_agent_orig_accept_and_hold "$@" }
-_cli_agent_accept_line_and_down_history()  { _cli_agent_accept _cli_agent_orig_accept_line_and_down_history "$@" }
-_cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_accept_and_infer_next_history "$@" }
+# After an accept widget: IGNORE_EOF for a running turn, and when the question
+# just went to the background, end this line (empty) so the next one starts
+# with it (no `emulate -L`, see _cli_agent_eof_sync).
+_cli_agent_accept_done() {
+  _cli_agent_eof_sync up
+  if (( _cli_agent_newline )); then
+    _cli_agent_newline=0
+    zle -I   # nothing to redraw: the line is empty and the reply is above it
+    zle .accept-line
+  fi
+  return 0
+}
+_cli_agent_accept_line()                   { _cli_agent_accept _cli_agent_orig_accept_line "$@"; local st=$?; _cli_agent_accept_done; return $st }
+_cli_agent_accept_and_hold()               { _cli_agent_accept _cli_agent_orig_accept_and_hold "$@"; local st=$?; _cli_agent_accept_done; return $st }
+_cli_agent_accept_line_and_down_history()  { _cli_agent_accept _cli_agent_orig_accept_line_and_down_history "$@"; local st=$?; _cli_agent_accept_done; return $st }
+_cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_accept_and_infer_next_history "$@"; local st=$?; _cli_agent_accept_done; return $st }
 
 # ---- registration ---------------------------------------------------------------
 
@@ -598,6 +942,8 @@ _cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_a
     zle -A $w _cli_agent_orig_$u
     zle -N $w _cli_agent_$u
   done
+  zle -N _cli_agent_eof
+  add-zsh-hook zshexit _cli_agent_zshexit
   autoload -Uz add-zle-hook-widget
   add-zle-hook-widget line-init _cli_agent_line_init
   add-zle-hook-widget line-pre-redraw _cli_agent_pre_redraw
@@ -606,5 +952,18 @@ _cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_a
   done
   # Re-sourced while on: the rc file may have rebound our keys.
   (( _cli_agent_on )) && _cli_agent_bind_on
+  return 0
+}
+
+# After `exec zsh` in the same tab (same pid and tty), or a re-source that lost
+# the state: the turn folder exported by the old shell is picked up again, as
+# background (ready once it has ended). Only builtins: no process.
+() {
+  emulate -L zsh
+  [[ -z $_cli_agent_bgstate && -n ${CLI_AGENT_TURN_DIR-} &&
+     ${CLI_AGENT_TURN_TAB-} == "$$:${TTY-}" && -r $CLI_AGENT_TURN_DIR/status.json ]] || return 0
+  _cli_agent_turn_dir=$CLI_AGENT_TURN_DIR
+  _cli_agent_bgstate=background
+  _cli_agent_bg_refresh
   return 0
 }
