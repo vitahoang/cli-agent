@@ -77,6 +77,8 @@ type Inputs struct {
 	// Keys returns the key-conflict scan (the cache, or a fresh scan when run
 	// by hand). Nil means the check is skipped.
 	Keys func() (keymap.Result, error)
+	// TabEnv is the per-tab environment state (main session, hook on).
+	TabEnv TabEnv
 
 	// Login adds one check per entry of Backends (doctor --login).
 	Login    bool
@@ -128,6 +130,7 @@ func Run(in Inputs) Report {
 		checkDaemon(in),
 		checkSocket(in),
 		checkKeys(in),
+		checkTabEnv(in),
 	}}
 	if in.Login {
 		for _, p := range in.Backends {

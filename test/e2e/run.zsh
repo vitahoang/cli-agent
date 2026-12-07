@@ -470,15 +470,20 @@ test_slash_new_in_main_scope_affects_other_shell() {
 # question, without a restart. The recorded files are private.
 test_main_scope_each_tab_its_own_env() {
   t_start || return 1
-  t_line "export X=one"; t_expect "PROMPT> " || return 1
+  # ONLYA is in the claude process's own environment (this tab starts it) but
+  # not in the second tab's: its commands must not see it.
+  t_line "export X=one ONLYA=a"; t_expect "PROMPT> " || return 1
   t_send $K_TOGGLE; t_expect "$MARK" || return 1
   warm_ready || return 1
   ask "envprobe X" "ENVPROBE X=one" || return 1
+  ask "envprobe ONLYA" "ENVPROBE ONLYA=a" || return 1
   second_shell || return 1
   on Z2 t_line "export X=two"; on Z2 t_expect "PROMPT> " || return 1
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 ask "envprobe X" "ENVPROBE X=two" || return 1
+  on Z2 ask "envprobe ONLYA" "ENVPROBE ONLYA=unset" || return 1
   ask "envprobe X" "ENVPROBE X=one" || return 1
+  ask "envprobe ONLYA" "ENVPROBE ONLYA=a" || return 1
   t_line '!export X="three 3"'; t_expect "PROMPT> " || return 1
   ask "envprobe X" "ENVPROBE X=three 3" || return 1
   on Z2 ask "envprobe X" "ENVPROBE X=two" || return 1

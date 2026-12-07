@@ -194,6 +194,7 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		return d, err
 	}
 	in.Keys = func() (keymap.Result, error) { return keyScan(env) }
+	in.TabEnv = tabEnvInput(env)
 	return in
 }
 

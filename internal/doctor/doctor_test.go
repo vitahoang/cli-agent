@@ -38,7 +38,7 @@ func TestAllPass(t *testing.T) {
 	for _, c := range r.Checks {
 		names = append(names, c.Name)
 	}
-	want := "binary,config,shell plugin,daemon,socket,key conflicts"
+	want := "binary,config,shell plugin,daemon,socket,key conflicts,tab environment"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("order %v", names)
 	}
@@ -182,7 +182,7 @@ func TestJSONOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(b.String()), &got); err != nil {
 		t.Fatal(err, b.String())
 	}
-	if got.OK || len(got.Checks) != 6 || got.Checks[2].Status != "FAIL" || got.Checks[5].Status != "skip" {
+	if got.OK || len(got.Checks) != 7 || got.Checks[2].Status != "FAIL" || got.Checks[5].Status != "skip" {
 		t.Fatalf("%+v", got)
 	}
 }

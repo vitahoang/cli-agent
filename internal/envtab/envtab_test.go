@@ -75,14 +75,14 @@ func TestVolatileAndInvalidNamesLeftOut(t *testing.T) {
 		"BASH_FUNC_f%%=() { :; }", "1BAD=x", "WITH-DASH=x", "=x", "NOEQUALS",
 	}
 	got := string(Render(env))
-	want := "export KEEP='1'\nexport PATH='/bin'\n"
+	want := "# names: KEEP PATH\nexport KEEP='1'\nexport PATH='/bin'\n"
 	if got != want {
 		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
 	}
 }
 
 func TestRenderIsSorted(t *testing.T) {
-	if got := string(Render([]string{"B=2", "A=1"})); got != "export A='1'\nexport B='2'\n" {
+	if got := string(Render([]string{"B=2", "A=1"})); got != "# names: A B\nexport A='1'\nexport B='2'\n" {
 		t.Fatalf("%q", got)
 	}
 }
@@ -189,7 +189,7 @@ func TestActivate(t *testing.T) {
 	if err := Activate(dir, a); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(Current(dir)); string(got) != "export X='one'\n" {
+	if got, _ := os.ReadFile(Current(dir)); string(got) != "# names: X\nexport X='one'\n" {
 		t.Fatalf("%q", got)
 	}
 	if runtime.GOOS != "windows" {
@@ -204,7 +204,7 @@ func TestActivate(t *testing.T) {
 	} else if err := Activate(dir, b); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(Current(dir)); string(got) != "export X='two'\n" {
+	if got, _ := os.ReadFile(Current(dir)); string(got) != "# names: X\nexport X='two'\n" {
 		t.Fatalf("%q", got)
 	}
 	ents, _ := os.ReadDir(dir)
@@ -253,7 +253,7 @@ func jsonString(s string) string {
 }
 
 func TestPrefix(t *testing.T) {
-	if got := Prefix("/s/env/current.sh"); got != `. '/s/env/current.sh' >/dev/null 2>&1; ` {
+	if got := Prefix("/s/env/current.sh", nil); got != `. '/s/env/current.sh' >/dev/null 2>&1; ` {
 		t.Fatalf("%q", got)
 	}
 }

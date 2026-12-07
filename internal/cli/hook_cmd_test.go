@@ -25,7 +25,7 @@ func hookDir(t *testing.T) string {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(envtab.Current(dir), []byte("export X='1'\n"), 0o600); err != nil {
+	if err := os.WriteFile(envtab.Current(dir), envtab.Render([]string{"X=1"}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -37,6 +37,7 @@ const bashIn = `{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Ba
 // A Bash command gets the prefix; the rest of its input is kept as is; no
 // permission decision is ever made.
 func TestHookBashPrefixesCommand(t *testing.T) {
+	withHookEnviron(t)
 	dir := hookDir(t)
 	code, out, errs := hookRun(t, bashIn, "bash-env", envtab.Current(dir))
 	if code != 0 || errs != "" {
@@ -58,7 +59,7 @@ func TestHookBashPrefixesCommand(t *testing.T) {
 	if err := json.Unmarshal(got.H["updatedInput"], &in); err != nil {
 		t.Fatal(err)
 	}
-	want := envtab.Prefix(envtab.Current(dir)) + "echo $X"
+	want := envtab.Prefix(envtab.Current(dir), nil) + "echo $X"
 	if in["command"] != want || in["description"] != "print X" || in["timeout"] != 5000.0 || len(in) != 3 {
 		t.Fatalf("updatedInput %v, want command %q", in, want)
 	}
@@ -100,6 +101,7 @@ func TestHookLeavesOthersAlone(t *testing.T) {
 
 // Without an argument the env folder comes from the environment.
 func TestHookDefaultFolder(t *testing.T) {
+	withHookEnviron(t)
 	state := t.TempDir()
 	dir := filepath.Join(state, "cli-agent", "env")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -113,7 +115,7 @@ func TestHookDefaultFolder(t *testing.T) {
 		}
 		return ""
 	}}
-	if code := NewRoot("dev").Run([]string{"hook", "bash-env"}, env); code != 0 || !strings.Contains(out.String(), envtab.Prefix(envtab.Current(dir))) {
+	if code := NewRoot("dev").Run([]string{"hook", "bash-env"}, env); code != 0 || !strings.Contains(out.String(), envtab.Prefix(envtab.Current(dir), nil)) {
 		t.Fatalf("code=%d out=%q", code, out.String())
 	}
 }

@@ -37,6 +37,9 @@ const (
 // Session configures how conversations are scoped.
 type Session struct {
 	Scope string `toml:"scope"` // ScopeMain or ScopeFolder
+	// TabEnv: in the main session, run each tab's commands with that tab's
+	// environment (a Bash hook rewrites the commands). false: no hook.
+	TabEnv bool `toml:"tab_env"`
 }
 
 // Render configures output rendering.
@@ -78,7 +81,7 @@ func Defaults() Config {
 		Daemon:         Daemon{IdleMinutes: 10},
 		Backends:       Backends{Claude: Claude{MCP: true}},
 		Render:         Render{ColdCacheNote: 2000},
-		Session:        Session{Scope: ScopeMain},
+		Session:        Session{Scope: ScopeMain, TabEnv: true},
 	}
 }
 

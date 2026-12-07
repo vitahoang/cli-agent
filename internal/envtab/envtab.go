@@ -112,22 +112,26 @@ func validName(s string) bool {
 // Nothing inside single quotes is special (newlines, $, `, \ included).
 func Quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// Render is the tab file for env ("K=V" entries): sorted `export K='V'`
-// lines, without volatile variables, shell specials and names that are not
-// shell identifiers.
+// Render is the tab file for env ("K=V" entries): a first line
+// `# names: A B C` listing the variables it exports (how the hook learns the
+// names without parsing values, which may contain anything), then sorted
+// `export K='V'` lines, without volatile variables, shell specials and names
+// that are not shell identifiers.
 func Render(env []string) []byte {
 	seen := map[string]bool{}
-	var lines []string
+	var names, lines []string
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || !validName(k) || Volatile(k) || notRecorded[k] || seen[k] {
 			continue
 		}
 		seen[k] = true
+		names = append(names, k)
 		lines = append(lines, "export "+k+"="+Quote(v)+"\n")
 	}
+	slices.Sort(names)
 	slices.Sort(lines)
-	return []byte(strings.Join(lines, ""))
+	return []byte(strings.TrimRight(namesPrefix+" "+strings.Join(names, " "), " ") + "\n" + strings.Join(lines, ""))
 }
 
 // TabFile is the file name for a tab id "<shell pid>:<tty>" (the tty may be
@@ -267,15 +271,32 @@ func Activate(dir, tab string) error {
 	return writeAtomic(dir, CurrentName, b)
 }
 
+// ActivateNeutral makes current.sh the neutral file (see Neutral), for a turn
+// whose tab could not be recorded. Atomic like Activate.
+func ActivateNeutral(dir string) error {
+	if err := ensureDir(dir); err != nil {
+		return err
+	}
+	return writeAtomic(dir, CurrentName, Neutral())
+}
+
 // HookCommand is the shell command of the hook: bin's `hook bash-env` with
 // the current.sh path, both quoted.
 func HookCommand(bin, current string) string {
 	return Quote(bin) + " hook bash-env " + Quote(current)
 }
 
-// Prefix is what the hook puts before each Bash command: source current
-// silently (a broken line in it must not stop the command).
-func Prefix(current string) string { return ". " + Quote(current) + " >/dev/null 2>&1; " }
+// Prefix is what the hook puts before each Bash command: unset the given
+// variables (see Unsets), then source current silently (a broken line in it
+// must not stop the command). `command` keeps a failing unset (a readonly
+// variable) from ending a POSIX shell.
+func Prefix(current string, unsets []string) string {
+	p := ". " + Quote(current) + " >/dev/null 2>&1; "
+	if len(unsets) > 0 {
+		p = "command unset -v " + strings.Join(unsets, " ") + " 2>/dev/null; " + p
+	}
+	return p
+}
 
 // settingsJSON is the --settings file: only the Bash PreToolUse hook.
 func settingsJSON(hookCmd string) []byte {

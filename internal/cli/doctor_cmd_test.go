@@ -75,7 +75,7 @@ func TestDoctorJSON(t *testing.T) {
 		OK     bool           `json:"ok"`
 		Checks []doctor.Check `json:"checks"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &got); err != nil || !got.OK || len(got.Checks) != 6 {
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || !got.OK || len(got.Checks) != 7 {
 		t.Fatalf("%v %s", err, out)
 	}
 }

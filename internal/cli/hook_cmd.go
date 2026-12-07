@@ -16,11 +16,18 @@ import (
 // maxHookInput bounds the hook JSON read from stdin.
 const maxHookInput = 16 << 20
 
+// hookEnviron is the hook's own environment (a variable for tests).
+var hookEnviron = os.Environ
+
 // runHook is `cli-agent hook bash-env [<current.sh>]`, the Claude Code
 // PreToolUse hook the main session's process runs before each Bash command
 // (spec §12 item 6a). It reads the hook JSON on stdin and, for a Bash call,
 // prints an updatedInput whose command first sources current.sh, the
 // environment of the tab whose turn is running.
+//
+// It also unsets the variables the process inherited that the tab does not
+// have (envtab.Unsets), so another tab's AWS_PROFILE cannot leak in; only
+// names are ever put in the command.
 //
 // It never decides anything: no permissionDecision, so the permission mode
 // still applies to the command. Anything else (another tool, malformed
@@ -40,7 +47,15 @@ func runHook(env Env, args []string) int {
 	if !filepath.IsAbs(current) {
 		return 0
 	}
+	// No current.sh (no ask has recorded a tab yet, or even the neutral
+	// file could not be written): leave the command alone, exactly as
+	// without the hook. The safe choice: unsetting on a guess could break a
+	// command, and the unset list needs the file to know the tab's names.
 	if fi, err := os.Stat(current); err != nil || !fi.Mode().IsRegular() {
+		return 0
+	}
+	cur, err := os.ReadFile(current)
+	if err != nil {
 		return 0
 	}
 	in := env.Stdin
@@ -51,7 +66,7 @@ func runHook(env Env, args []string) int {
 	if err != nil || len(b) > maxHookInput {
 		return 0
 	}
-	out, ok := bashEnvOutput(b, envtab.Prefix(current))
+	out, ok := bashEnvOutput(b, envtab.Prefix(current, envtab.Unsets(hookEnviron(), cur)))
 	if !ok {
 		return 0
 	}
