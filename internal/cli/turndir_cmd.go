@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 
@@ -50,6 +51,6 @@ func runTurnDir(env Env, args []string) int {
 func askKnowsParent(env Env) bool {
 	e := env
 	e.Stderr = io.Discard
-	_, ok := parseAsk(e, []string{"--parent", "1", "--tty", "/dev/null", "--", "m"})
+	_, ok := parseAsk(e, []string{"--turn-dir", os.TempDir(), "--parent", "1", "--tty", "/dev/null", "--", "m"})
 	return ok
 }

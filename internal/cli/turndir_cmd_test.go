@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bytes"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,5 +44,16 @@ func TestTurnDirRefusesBadTabAndIsHidden(t *testing.T) {
 	NewRoot("v").Run([]string{"help"}, Env{Stdout: &out, Stderr: &errs})
 	if strings.Contains(out.String(), "turn-dir") {
 		t.Errorf("usage lists the hidden command")
+	}
+}
+
+// This binary's ask takes --parent/--tty (with --turn-dir), so the plugin
+// must be told to pass them.
+func TestTurnDirSaysAskTakesParent(t *testing.T) {
+	if !turnSupported {
+		t.Skip("no background turns here")
+	}
+	if !askKnowsParent(Env{Stdout: io.Discard, Stderr: io.Discard, Getenv: func(string) string { return "" }}) {
+		t.Fatal("askKnowsParent = false, but ask takes --parent and --tty")
 	}
 }
