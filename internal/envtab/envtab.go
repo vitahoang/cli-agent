@@ -134,10 +134,11 @@ func Render(env []string) []byte {
 	return []byte(strings.TrimRight(namesPrefix+" "+strings.Join(names, " "), " ") + "\n" + strings.Join(lines, ""))
 }
 
-// TabFile is the file name for a tab id "<shell pid>:<tty>" (the tty may be
-// empty). The tty is reduced to [A-Za-z0-9._] so the name is one path
-// element. ok is false for an id without a positive pid.
-func TabFile(id string) (string, bool) {
+// TabKey is the part of a tab id "<shell pid>:<tty>" that names its files:
+// "<pid>" or "<pid>-<tty>". The tty (it may be empty) is reduced to
+// [A-Za-z0-9._] so the key is one path element. ok is false for an id
+// without a positive pid.
+func TabKey(id string) (string, bool) {
 	pidS, tty, ok := strings.Cut(id, ":")
 	pid, err := strconv.Atoi(pidS)
 	if !ok || err != nil || pid <= 0 || strconv.Itoa(pid) != pidS {
@@ -151,11 +152,19 @@ func TabFile(id string) (string, bool) {
 		}
 		return '_'
 	}, tty)
-	name := tabPrefix + pidS
 	if tty != "" {
-		name += "-" + tty
+		pidS += "-" + tty
 	}
-	return name + tabSuffix, true
+	return pidS, true
+}
+
+// TabFile is the file name for a tab id (see TabKey).
+func TabFile(id string) (string, bool) {
+	key, ok := TabKey(id)
+	if !ok {
+		return "", false
+	}
+	return tabPrefix + key + tabSuffix, true
 }
 
 // tabPID is the shell pid of a tab file name (ok false for other files).
@@ -173,9 +182,9 @@ func tabPID(name string) (int, bool) {
 	return pid, true
 }
 
-// ensureDir creates dir (mode 0700) or makes an existing one 0700. A
+// EnsureDir creates dir (mode 0700) or makes an existing one 0700. A
 // symlink is refused: the files must stay where we put them.
-func ensureDir(dir string) error {
+func EnsureDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -189,9 +198,9 @@ func ensureDir(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-// writeAtomic writes data to dir/name with mode 0600 through a temp file and
+// WriteAtomic writes data to dir/name with mode 0600 through a temp file and
 // a rename, so a reader sees the old or the new content, never a part.
-func writeAtomic(dir, name string, data []byte) error {
+func WriteAtomic(dir, name string, data []byte) error {
 	f, err := os.CreateTemp(dir, tmpPrefix+"*") // mode 0600
 	if err != nil {
 		return err
@@ -228,11 +237,11 @@ func Write(dir, id string, env []string) (string, error) {
 	if !ok {
 		return "", errors.New("invalid tab id")
 	}
-	if err := ensureDir(dir); err != nil {
+	if err := EnsureDir(dir); err != nil {
 		return "", err
 	}
 	Prune(dir)
-	if err := writeAtomic(dir, name, Render(env)); err != nil {
+	if err := WriteAtomic(dir, name, Render(env)); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, name), nil
@@ -268,16 +277,16 @@ func Activate(dir, tab string) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(dir, CurrentName, b)
+	return WriteAtomic(dir, CurrentName, b)
 }
 
 // ActivateNeutral makes current.sh the neutral file (see Neutral), for a turn
 // whose tab could not be recorded. Atomic like Activate.
 func ActivateNeutral(dir string) error {
-	if err := ensureDir(dir); err != nil {
+	if err := EnsureDir(dir); err != nil {
 		return err
 	}
-	return writeAtomic(dir, CurrentName, Neutral())
+	return WriteAtomic(dir, CurrentName, Neutral())
 }
 
 // HookCommand is the shell command of the hook: bin's `hook bash-env` with
@@ -325,7 +334,7 @@ func settingsJSON(hookCmd string) []byte {
 // WriteSettings writes dir's Claude Code settings file (the hook running
 // bin) unless it already holds exactly that, and returns its path.
 func WriteSettings(dir, bin string) (string, error) {
-	if err := ensureDir(dir); err != nil {
+	if err := EnsureDir(dir); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, SettingsName)
@@ -335,7 +344,7 @@ func WriteSettings(dir, bin string) (string, error) {
 			return path, nil
 		}
 	}
-	if err := writeAtomic(dir, SettingsName, want); err != nil {
+	if err := WriteAtomic(dir, SettingsName, want); err != nil {
 		return "", err
 	}
 	return path, nil
