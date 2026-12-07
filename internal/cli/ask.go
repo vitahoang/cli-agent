@@ -75,6 +75,10 @@ type askOpts struct {
 	turnDir string
 	width   int
 	color   string // "on", "off"; "" is on unless NO_COLOR is set
+	// parent is the pid of the tab's shell: the turn stops when it is gone.
+	// tty is where the end-of-turn notification is written ("" = nowhere).
+	parent int
+	tty    string
 	// turn is set while runAskToFile runs the turn (never from the command line).
 	turn *turnRun
 }
@@ -98,6 +102,8 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 	fs.StringVar(&o.turnDir, "turn-dir", "", "background turn folder")
 	fs.IntVar(&o.width, "width", 0, "terminal width of a background turn")
 	fs.StringVar(&o.color, "color", "", "colour of a background turn: on or off")
+	fs.IntVar(&o.parent, "parent", 0, "pid whose death stops a background turn")
+	fs.StringVar(&o.tty, "tty", "", "terminal to notify when a background turn ends")
 	usage := func(format string, a ...any) (askOpts, bool) {
 		fmt.Fprintf(env.Stderr, "cli-agent: "+format+"\n%s\n", append(a, askUsage)...)
 		return o, false
@@ -105,7 +111,7 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 	if err := fs.Parse(args); err != nil {
 		return usage("%v", err)
 	}
-	hasExit, hasWidth := false, false
+	hasExit, hasWidth, hasParent := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "last-cmd":
@@ -114,9 +120,11 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 			hasExit = true
 		case "width":
 			hasWidth = true
+		case "parent":
+			hasParent = true
 		}
 	})
-	if msg := checkTurnFlags(&o, hasWidth); msg != "" {
+	if msg := checkTurnFlags(&o, hasWidth, hasParent); msg != "" {
 		return usage("%s", msg)
 	}
 	if !o.hasLastCmd {

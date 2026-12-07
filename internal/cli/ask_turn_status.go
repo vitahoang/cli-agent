@@ -17,12 +17,15 @@ const defaultTurnWidth = 80
 
 // checkTurnFlags validates the hidden flags and fills in the defaults
 // (width 80). It returns a usage message, or "" when they are fine.
-func checkTurnFlags(o *askOpts, hasWidth bool) string {
+func checkTurnFlags(o *askOpts, hasWidth, hasParent bool) string {
 	if o.turnDir == "" {
-		if hasWidth || o.color != "" {
-			return "--width and --color need --turn-dir"
+		if hasWidth || o.color != "" || hasParent || o.tty != "" {
+			return "--width, --color, --parent and --tty need --turn-dir"
 		}
 		return ""
+	}
+	if hasParent && o.parent <= 0 {
+		return "--parent must be a positive process id"
 	}
 	if !turnSupported {
 		return "--turn-dir is not supported on this platform"
@@ -97,7 +100,10 @@ func turnColor(env Env, flag string) bool {
 
 // peekTurnDir is the value of the last --turn-dir in args (before "--"), or
 // "". It lets a turn's status end even when the command line is wrong.
-func peekTurnDir(args []string) string {
+func peekTurnDir(args []string) string { return peekFlag(args, "turn-dir") }
+
+// peekFlag is the value of the last --name in args (before "--"), or "".
+func peekFlag(args []string, flagName string) string {
 	dir := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -105,7 +111,7 @@ func peekTurnDir(args []string) string {
 			break
 		}
 		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
-		if !strings.HasPrefix(a, "-") || name != "turn-dir" {
+		if !strings.HasPrefix(a, "-") || name != flagName {
 			continue
 		}
 		if hasVal {
@@ -157,19 +163,33 @@ func (t *turnStatus) running() { t.setOutside(turnfile.Running, render.StepThink
 // step records the current step (render.Stepper's wording).
 func (t *turnStatus) step(step string) { t.set(turnfile.Running, step) }
 
-// end records the exit code; nothing changes the status afterwards.
-func (t *turnStatus) end(exit int) {
+// turnEndHook, when set (tests), runs just before the status is ended.
+var turnEndHook func()
+
+// end records the exit code; nothing changes the status afterwards. It
+// returns the status's Detached as read INSIDE the same locked update that
+// writes the ended state: attach sets Detached only while the state is not
+// ended, in one update, so either end sees it (and the turn notifies) or attach
+// sees the ended state (and the user is told by the shell side).
+func (t *turnStatus) end(exit int) (detached bool) {
 	if t == nil {
-		return
+		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ended {
-		return
+		return false
+	}
+	if turnEndHook != nil {
+		turnEndHook()
 	}
 	t.ended, t.state, t.cur = true, turnfile.Ended, ""
-	_, _ = t.d.Update(func(s *turnfile.Status) { s.State, s.Step, s.Exit = turnfile.Ended, "", exit })
+	_, _ = t.d.Update(func(s *turnfile.Status) {
+		s.State, s.Step, s.Exit = turnfile.Ended, "", exit
+		detached = s.Detached
+	})
 	if turnStatusHook != nil {
 		turnStatusHook(turnfile.Ended, "")
 	}
+	return detached
 }

@@ -39,12 +39,17 @@ func runAskGuarded(env Env, args []string, dir string) (rc int) {
 	now := time.Now()
 	id := now.UnixNano()
 	ts := newTurnStatus(d, os.Getpid(), id, now)
+	// the tab going away (the parent, SIGHUP, SIGTERM) interrupts the turn
+	watch := startTabWatch(peekParent(args), env.Signals)
+	env.Signals = watch.out
 	finished := false
 	defer func() {
 		if !finished { // a panic is on its way
 			rc = exitBackendErr
 		}
-		ts.end(rc)
+		watch.close()
+		detached := ts.end(rc)
+		finishTurn(env, d, watch.gone.Load(), detached, rc, peekFlag(args, "tty"))
 	}()
 	out, err := d.CreateOut(id)
 	if err != nil {
