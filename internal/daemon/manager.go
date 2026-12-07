@@ -263,16 +263,6 @@ func (m *Manager) releaseTurnLocked(key string) {
 	close(w)
 }
 
-// waiting is the number of asks queued on key (not counting the running one).
-func (m *Manager) waiting(key string) int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if q := m.queues[key]; q != nil {
-		return len(q.waiting)
-	}
-	return 0
-}
-
 // fingerprint is what a warm session was started with, besides the session
 // id and the mode. A request with another fingerprint replaces an idle one.
 //

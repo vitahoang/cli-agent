@@ -104,7 +104,7 @@ func TestQueueSecondAskWaitsThenRunsOnSameSession(t *testing.T) {
 	if got := h.b.session(0).entries(); got != "turn:one turn:two" || h.b.spawned() != 1 {
 		t.Fatalf("log %q spawned %d", got, h.b.spawned())
 	}
-	if n := h.m.waiting("k"); n != 0 {
+	if n := queuedOn(h.m, "k"); n != 0 {
 		t.Fatalf("queue %d", n)
 	}
 }
@@ -116,7 +116,7 @@ func TestQueueFIFO(t *testing.T) {
 	for _, p := range []string{"two", "three", "four"} {
 		qs = append(qs, h.queuedAsk(context.Background(), h.req(p)))
 	}
-	if n := h.m.waiting("k"); n != 3 {
+	if n := queuedOn(h.m, "k"); n != 3 {
 		t.Fatalf("queue %d", n)
 	}
 	if st := h.m.Status(); len(st) != 1 || st[0].Queued != 3 || !st[0].Busy {
@@ -146,7 +146,7 @@ func TestQueuedClientGoneLeavesQueue(t *testing.T) {
 	if res.end.OK || res.sent || len(res.evs) != 0 || closed(b.accepted) {
 		t.Fatalf("queued %+v", res)
 	}
-	if n := h.m.waiting("k"); n != 0 {
+	if n := queuedOn(h.m, "k"); n != 0 {
 		t.Fatalf("queue %d", n)
 	}
 	if got := h.b.session(0).entries(); got != "turn:one" {
@@ -269,4 +269,14 @@ func TestInterruptStaleTurnSparesNextTurn(t *testing.T) {
 	if e, ok := last(res.evs).(event.Error); !res.end.OK || !ok || e.Kind != event.ErrInterrupted {
 		t.Fatalf("second %+v %#v", res.end, last(res.evs))
 	}
+}
+
+// queuedOn is the number of asks queued on key (not counting the running one).
+func queuedOn(m *Manager, key string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if q := m.queues[key]; q != nil {
+		return len(q.waiting)
+	}
+	return 0
 }
