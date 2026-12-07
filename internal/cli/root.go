@@ -56,6 +56,8 @@ type Command struct {
 	Name    string
 	Summary string
 	Run     func(env Env, args []string) int
+	// Hidden commands are left out of the usage listing.
+	Hidden bool
 }
 
 // Root is the subcommand dispatcher.
@@ -79,6 +81,7 @@ func NewRoot(version string) *Root {
 	r.Register(Command{Name: "backends", Summary: "list backends and whether they are installed", Run: runBackends})
 	r.Register(Command{Name: "hook", Summary: "internal: the main session's Claude Code hook (hook bash-env)", Run: runHook})
 	r.Register(Command{Name: "modes", Summary: "list a backend's modes (modes B)", Run: runModes})
+	registerAttach(r)
 	return r
 }
 
@@ -112,7 +115,10 @@ func (r *Root) usage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: cli-agent <command> [args]")
 	fmt.Fprintln(w, "\nCommands:")
 	names := make([]string, 0, len(r.cmds))
-	for n := range r.cmds {
+	for n, c := range r.cmds {
+		if c.Hidden {
+			continue
+		}
 		names = append(names, n)
 	}
 	sort.Strings(names)
