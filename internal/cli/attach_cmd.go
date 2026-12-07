@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -22,10 +23,18 @@ import (
 // it replays <turn dir>/out from the saved "seen" offset, follows it until
 // the turn ends, and reads the terminal raw meanwhile.
 //
-//	cli-agent attach --turn-dir D [--key BYTES] [--semantic] [--color on|off]
+//	cli-agent attach --turn-dir D [--pid PID] [--key BYTES] [--semantic] [--color on|off]
 //
 //	--turn-dir D   the turn folder (required)
-//	--key BYTES    the toggle key's bytes as typed (default NUL, ^@); may be
+//	--pid PID      the pid of the ask the plugin just started ($!). Attach
+//	               then ignores a status.json (and an out) of any other
+//	               turn, such as a stale one, as "not started yet", until
+//	               the turn writes its own. After a 2 s grace a dead PID
+//	               ends attach with 1. Without it, whatever status is in
+//	               the folder is taken as the turn's
+//	--key BYTES    the toggle key's raw bytes, as the terminal sends them
+//	               (default NUL, ^@, which cannot be passed in argv, so the
+//	               default is what you get by leaving the flag out); may be
 //	               several bytes, such as an escape sequence
 //	--semantic     wrap what is printed in OSC 133 C ... D;<status>
 //	--color on|off dim the "earlier output dropped" line (default off)
@@ -33,25 +42,41 @@ import (
 // Exit codes (the plugin relies on them):
 //
 //	10   the user pressed the toggle key: attach set detached=true in
-//	     status.json, saved "seen" and left; the turn runs on
-//	N    the turn ended with exit code N (the rest was printed, "seen" saved,
-//	     detached cleared). The folder is NOT deleted: the plugin does that
-//	1    attach could not run (bad folder, no terminal), or the turn vanished
-//	     (no status after a grace period, or its pid is dead before "ended")
+//	     status.json (unless the turn had already ended: then it is an end,
+//	     see N), saved "seen" and left; the turn runs on
+//	N    the turn ended with exit code N: the rest was printed, "seen"
+//	     saved. The folder is NOT deleted: the plugin does that
+//	1    attach could not run (bad folder, no terminal), or the turn
+//	     vanished (no status of its own after a grace period, or its pid
+//	     dead, or recycled, before "ended")
 //	2    usage error
-//	128+N  attach was killed by signal N (SIGTERM, SIGHUP); the terminal
-//	     mode was restored first
+//	128+N  attach was ended by signal N (TERM, HUP, INT, QUIT): "seen" is
+//	     saved and the terminal mode restored. A hangup of the terminal
+//	     (EIO, POLLHUP) or a failing stdout counts as SIGHUP: 129, not
+//	     detached, "seen" never past what was written
 //
 // Keys, while attached (the terminal is raw: no echo, no signals):
 //
 //	the toggle key  detach, as above (OSC 133: D;0 closes the block)
 //	Ctrl+C          SIGINT to the turn's pid (again for each press)
-//	Ctrl+Z          restore the terminal, stop our own process group with
-//	                SIGTSTP; raw mode returns when it is continued
-//	anything else   discarded
+//	anything else   discarded, Ctrl+Z too: like today's ask, which ignores
+//	                job control, attach cannot be stopped from the keyboard
+//
+// What the plugin must do: save the tty mode (stty -g) before attach and
+// restore it after, because attach cannot restore it when it is killed by
+// SIGKILL; pass --pid $!; and keep the toggle key's bytes in sync with
+// --key. attach ignores SIGPIPE.
+//
+// Output is held back when it ends in an unfinished escape sequence or UTF-8
+// character, until the rest is there (and "seen" with it), so a detach never
+// leaves the terminal in the middle of one.
+//
+// The recorded pid is trusted only if the process started about when the turn
+// did (Linux: /proc; elsewhere a plain kill(pid, 0) check).
 const (
 	attachExitDetached = 10
 	attachExitFailed   = 1
+	attachExitHangup   = 128 + int(syscall.SIGHUP)
 )
 
 const (
@@ -61,27 +86,30 @@ const (
 
 type attachOpts struct {
 	dir      *turnfile.Dir
+	pid      int // the expected turn pid; 0: any status is the turn's
 	key      []byte
 	semantic bool
 	color    bool
 	tty      *os.File         // the terminal: input is read from it, mode set on it
 	out      io.Writer        // where the turn's output is shown
 	errOut   io.Writer        // attach's own messages
-	signals  <-chan os.Signal // SIGTERM/SIGHUP: restore the terminal and leave
-	stop     func()           // Ctrl+Z: stop our process group (returns on continue)
+	signals  <-chan os.Signal // TERM/HUP/INT/QUIT: restore the terminal and leave
 	poll     time.Duration
-	grace    time.Duration // how long a turn with no status/pid may be silent
+	grace    time.Duration // how long a turn with no status of its own may be silent
 }
 
 func registerAttach(r *Root) {
 	r.Register(Command{Name: "attach", Hidden: true, Summary: "internal: show a background turn (attach --turn-dir D)", Run: runAttach})
 }
 
+const attachUsage = "usage: cli-agent attach --turn-dir D [--pid PID] [--key BYTES] [--semantic] [--color on|off]"
+
 func runAttach(env Env, args []string) int {
 	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	fs.SetOutput(env.Stderr)
 	var (
 		dir      = fs.String("turn-dir", "", "turn folder")
+		pid      = fs.Int("pid", 0, "pid of the turn")
 		key      = fs.String("key", "", "toggle key bytes (default NUL)")
 		semantic = fs.Bool("semantic", false, "wrap output in OSC 133")
 		color    = fs.String("color", "off", "on|off")
@@ -89,8 +117,8 @@ func runAttach(env Env, args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
-	if *dir == "" || fs.NArg() != 0 || (*color != "on" && *color != "off") {
-		fmt.Fprintln(env.Stderr, "usage: cli-agent attach --turn-dir D [--key BYTES] [--semantic] [--color on|off]")
+	if *dir == "" || fs.NArg() != 0 || *pid < 0 || (*color != "on" && *color != "off") {
+		fmt.Fprintln(env.Stderr, attachUsage)
 		return exitUsage
 	}
 	d, err := turnfile.Open(*dir)
@@ -108,13 +136,13 @@ func runAttach(env Env, args []string) int {
 	if len(k) == 0 {
 		k = []byte{0}
 	}
+	signal.Ignore(syscall.SIGPIPE) // a dead stdout is a write error, not a kill
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
 	return attach(attachOpts{
-		dir: d, key: k, semantic: *semantic, color: *color == "on",
+		dir: d, pid: *pid, key: k, semantic: *semantic, color: *color == "on",
 		tty: tty, out: env.Stdout, errOut: env.Stderr, signals: sigs,
-		stop: func() { _ = syscall.Kill(0, syscall.SIGTSTP) },
 		poll: attachPoll, grace: attachGrace,
 	})
 }
@@ -147,57 +175,156 @@ func pidAlive(pid int) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// turnAlive: the status's pid is a live process that is the turn, not a
+// process that got its pid later.
+func turnAlive(st turnfile.Status) bool {
+	return pidAlive(st.PID) && pidStartMatches(st.PID, st.Started)
+}
+
+// escEnd is the index just after the escape sequence starting at b[i] (an
+// ESC), or -1 when b ends inside it.
+func escEnd(b []byte, i int) int {
+	if i+1 >= len(b) {
+		return -1
+	}
+	switch c := b[i+1]; c {
+	case '[': // CSI: parameters, intermediates, a final byte 0x40-0x7e
+		for j := i + 2; j < len(b); j++ {
+			if b[j] >= 0x40 && b[j] <= 0x7e {
+				return j + 1
+			}
+			if b[j] < 0x20 {
+				return j
+			}
+		}
+		return -1
+	case ']', 'P', 'X', '^', '_': // strings: end with BEL (OSC) or ST (ESC \)
+		for j := i + 2; j < len(b); j++ {
+			if b[j] == 7 && c == ']' {
+				return j + 1
+			}
+			if b[j] == 0x1b {
+				if j+1 >= len(b) {
+					return -1
+				}
+				if b[j+1] == '\\' {
+					return j + 2
+				}
+				return j
+			}
+		}
+		return -1
+	default: // ESC, intermediates, a final byte
+		j := i + 1
+		for j < len(b) && b[j] >= 0x20 && b[j] <= 0x2f {
+			j++
+		}
+		if j >= len(b) {
+			return -1
+		}
+		return j + 1
+	}
+}
+
+// incompleteTail is how many bytes at the end of b start an escape sequence
+// or a UTF-8 character that is not finished.
+func incompleteTail(b []byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] != 0x1b {
+			continue
+		}
+		j := escEnd(b, i)
+		if j < 0 {
+			return len(b) - i
+		}
+		i = j - 1
+	}
+	for n := 1; n <= utf8.UTFMax-1 && n <= len(b); n++ {
+		c := b[len(b)-n]
+		if c < 0xc0 { // a continuation byte (or ASCII): look further back
+			if c < 0x80 {
+				return 0
+			}
+			continue
+		}
+		if !utf8.FullRune(b[len(b)-n:]) {
+			return n
+		}
+		return 0
+	}
+	return 0
+}
+
 // attach is the whole of the command, with its terminal and sources injected.
 func attach(o attachOpts) (rc int) {
 	if o.poll <= 0 {
 		o.poll = attachPoll
 	}
-	fail := func(format string, a ...any) int {
-		fmt.Fprintf(o.errOut, "cli-agent: "+format+"\n", a...)
-		return attachExitFailed
-	}
 	restore, err := rawMode(o.tty)
 	if err != nil {
-		return fail("terminal: %v", err)
+		fmt.Fprintf(o.errOut, "cli-agent: terminal: %v\n", err)
+		return attachExitFailed
 	}
-	restored := false
-	undo := func() {
-		if !restored {
-			restored = true
-			restore()
-		}
-	}
-	defer undo() // also on a panic
+	defer restore() // also on a panic
 
-	clearDetached := func() { // watched: the turn must not notify
-		if st, err := o.dir.Status(); err == nil && st.Detached {
-			_ = o.dir.SetDetached(false)
-		}
+	// Watched: the turn must not notify.
+	if st, err := o.dir.Status(); err == nil && st.Detached {
+		_ = o.dir.SetDetached(false)
 	}
-	clearDetached()
 	if o.semantic {
 		fmt.Fprint(o.out, "\x1b]133;C\a")
 	}
-	seen, turnID := o.dir.Seen()
 	closeBlock := func(status int) {
 		if o.semantic {
 			fmt.Fprintf(o.out, "\x1b]133;D;%d\a", status)
 		}
 	}
-	// show prints what the turn has written since seen.
-	show := func() {
+
+	seen, turnID := o.dir.Seen()
+	canShow := true // out belongs to the turn (see --pid)
+	var wantID int64
+	// show prints what the turn has written since seen. Unless final, an
+	// unfinished escape sequence or character at the end waits for its rest.
+	// On a write error seen only covers what was written.
+	show := func(final bool) error {
+		if !canShow {
+			return nil
+		}
 		c, err := o.dir.ReadOut(seen, turnID, o.color)
-		if err != nil {
-			return
+		if err != nil || (wantID != 0 && c.TurnID != wantID) {
+			return nil
 		}
-		if len(c.Data) > 0 {
-			o.out.Write(c.Data)
+		hold := 0
+		if !final {
+			hold = incompleteTail(c.Data)
 		}
-		seen = c.Next
-		turnID = c.TurnID
+		data := c.Data[:len(c.Data)-hold]
+		if len(data) > 0 {
+			n, err := o.out.Write(data)
+			if err != nil {
+				notice := 0
+				if c.Dropped {
+					notice = len(turnfile.DropNotice) + 1
+					if o.color {
+						notice += len("\x1b[2m\x1b[0m")
+					}
+				}
+				start := c.Next - int64(len(c.Data)-notice)
+				seen, turnID = start+int64(max(0, n-notice)), c.TurnID
+				return err
+			}
+		}
+		seen, turnID = c.Next-int64(hold), c.TurnID
+		return nil
+	}
+	hangup := func() int { // the terminal or stdout is gone: stop watching
+		_ = o.dir.SaveSeen(seen, turnID)
+		return attachExitHangup
 	}
 	finish := func(code int) int {
-		show()
+		if show(true) != nil {
+			return hangup()
+		}
 		_ = o.dir.SaveSeen(seen, turnID)
 		closeBlock(code)
 		return code
@@ -206,21 +333,29 @@ func attach(o attachOpts) (rc int) {
 	start := time.Now()
 	var pending []byte
 	fds := []unix.PollFd{{Fd: int32(o.tty.Fd()), Events: unix.POLLIN}}
-	tick := o.poll
 	for {
 		// The status is read before the output, so a turn seen as ended has
 		// all its output on disk when we read it.
 		st, serr := o.dir.Status()
-		show()
+		mine := serr == nil && (o.pid == 0 || st.PID == o.pid)
+		canShow = o.pid == 0 || mine
+		if mine && o.pid != 0 {
+			wantID = st.ID
+		}
+		if show(false) != nil {
+			return hangup()
+		}
 		switch {
-		case serr == nil && st.State == turnfile.Ended:
-			clearDetached()
+		case mine && st.State == turnfile.Ended:
 			return finish(st.Exit)
-		case serr == nil && st.PID > 0 && !pidAlive(st.PID):
+		case mine && st.PID > 0 && !turnAlive(st):
+			// It may have ended while we were showing: look again.
+			if again, err := o.dir.Status(); err == nil && again.State == turnfile.Ended {
+				return finish(again.Exit)
+			}
 			fmt.Fprintln(o.errOut, "cli-agent: the turn is gone")
-			clearDetached()
 			return finish(attachExitFailed)
-		case (serr != nil || st.PID == 0) && time.Since(start) > o.grace:
+		case (!mine || st.PID == 0) && time.Since(start) > o.grace && (o.pid == 0 || !pidAlive(o.pid)):
 			fmt.Fprintln(o.errOut, "cli-agent: the turn left no status")
 			return finish(attachExitFailed)
 		}
@@ -228,17 +363,14 @@ func attach(o attachOpts) (rc int) {
 		select {
 		case sig := <-o.signals:
 			_ = o.dir.SaveSeen(seen, turnID)
-			undo()
-			if s, ok := sig.(syscall.Signal); ok {
-				return 128 + int(s)
-			}
-			return 128 + int(syscall.SIGTERM)
+			return 128 + int(sig.(syscall.Signal))
 		default:
 		}
 
-		n, perr := unix.Poll(fds, int(tick/time.Millisecond))
+		n, perr := unix.Poll(fds, int(o.poll/time.Millisecond))
 		if perr != nil && !errors.Is(perr, syscall.EINTR) {
-			return fail("terminal: %v", perr)
+			fmt.Fprintf(o.errOut, "cli-agent: terminal: %v\n", perr)
+			return attachExitFailed
 		}
 		if n <= 0 {
 			continue
@@ -246,43 +378,45 @@ func attach(o attachOpts) (rc int) {
 		var buf [256]byte
 		m, rerr := o.tty.Read(buf[:])
 		if m == 0 && (rerr != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0) {
-			// the terminal went away: stop watching, the turn goes on
-			_ = o.dir.SetDetached(true)
-			_ = o.dir.SaveSeen(seen, turnID)
-			return attachExitDetached
+			return hangup() // as SIGHUP: the turn's own parent logic takes over
 		}
 		pending = append(pending, buf[:m]...)
+	keys:
 		for len(pending) > 0 {
 			switch {
 			case bytes.HasPrefix(pending, o.key):
-				show()
-				_ = o.dir.SetDetached(true)
+				// Detach: one locked update, unless the turn has ended
+				// meanwhile, which is an end.
+				if show(false) != nil {
+					return hangup()
+				}
+				if o.pid != 0 && !mine { // no status of the turn's own to mark
+					_ = o.dir.SaveSeen(seen, turnID)
+					closeBlock(0)
+					return attachExitDetached
+				}
+				var ended *turnfile.Status
+				_, _ = o.dir.Update(func(s *turnfile.Status) {
+					if s.State == turnfile.Ended {
+						c := *s
+						ended = &c
+						return
+					}
+					s.Detached = true
+				})
+				if ended != nil {
+					return finish(ended.Exit)
+				}
 				_ = o.dir.SaveSeen(seen, turnID)
 				closeBlock(0)
 				return attachExitDetached
 			case len(pending) < len(o.key) && bytes.HasPrefix(o.key, pending):
-				// the start of the key: wait for the rest
-				goto more
+				break keys // the start of the key: wait for the rest
 			}
-			switch pending[0] {
-			case 0x03:
-				if st.PID > 0 {
-					_ = syscall.Kill(st.PID, syscall.SIGINT)
-				}
-			case 0x1a:
-				undo()
-				if o.stop != nil {
-					o.stop()
-				}
-				// continued: take the terminal over again
-				rr, err := rawMode(o.tty)
-				if err != nil {
-					return fail("terminal: %v", err)
-				}
-				restore, restored = rr, false
+			if pending[0] == 0x03 && mine && turnAlive(st) {
+				_ = syscall.Kill(st.PID, syscall.SIGINT)
 			}
 			pending = pending[1:]
 		}
-	more:
 	}
 }

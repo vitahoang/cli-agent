@@ -27,12 +27,22 @@ func ptyPair(t *testing.T) (master, slave *os.File) {
 	if err != nil {
 		t.Skipf("no /dev/ptmx: %v", err)
 	}
-	if err := unix.IoctlSetPointerInt(int(m.Fd()), unix.TIOCSPTLCK, 0); err != nil {
-		t.Fatal(err)
-	}
-	n, err := unix.IoctlGetInt(int(m.Fd()), unix.TIOCGPTN)
+	// Control, not Fd(): Fd would make the master blocking, and a Close
+	// during the drain's read would then not hang it up.
+	sc, err := m.SyscallConn()
 	if err != nil {
 		t.Fatal(err)
+	}
+	n := 0
+	var ioerr error
+	sc.Control(func(fd uintptr) {
+		if ioerr = unix.IoctlSetPointerInt(int(fd), unix.TIOCSPTLCK, 0); ioerr != nil {
+			return
+		}
+		n, ioerr = unix.IoctlGetInt(int(fd), unix.TIOCGPTN)
+	})
+	if ioerr != nil {
+		t.Fatal(ioerr)
 	}
 	s, err := os.OpenFile("/dev/pts/"+itoa(n), os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -101,7 +111,6 @@ func newRig(t *testing.T) *attachRig {
 	r.opts = attachOpts{
 		dir: d, key: []byte{0}, tty: s, out: r.out, errOut: r.errs,
 		poll: 5 * time.Millisecond, grace: 100 * time.Millisecond,
-		stop: func() { t.Error("unexpected stop") },
 	}
 	return r
 }
@@ -368,7 +377,7 @@ func TestAttachDiscardsOtherBytes(t *testing.T) {
 	r.running(pid)
 	ch := r.start()
 	waitUntil(t, "raw mode", func() bool { return termios(t, r.slave).Lflag&unix.ISIG == 0 })
-	r.type_("hello\r\x04\x1c\x7f")
+	r.type_("hello\r\x04\x1c\x7f\x1a")
 	time.Sleep(100 * time.Millisecond)
 	r.type_("\x00")
 	r.wait(ch)
@@ -429,31 +438,6 @@ func TestAttachRestoresTTYOnPanic(t *testing.T) {
 	}()
 	if after := termios(t, r.slave); after != before {
 		t.Error("tty not restored after a panic")
-	}
-}
-
-func TestAttachCtrlZRestoresTTYThenStops(t *testing.T) {
-	r := newRig(t)
-	r.running(os.Getpid())
-	before := termios(t, r.slave)
-	stopped := make(chan unix.Termios, 1)
-	r.opts.stop = func() { stopped <- termios(t, r.slave) }
-	ch := r.start()
-	waitUntil(t, "raw mode", func() bool { return termios(t, r.slave).Lflag&unix.ISIG == 0 })
-	r.type_("\x1a")
-	select {
-	case at := <-stopped:
-		if at != before {
-			t.Error("tty not restored when stopping")
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("stop not called")
-	}
-	// after "continuing" attach is raw again and still works
-	waitUntil(t, "raw again", func() bool { return termios(t, r.slave).Lflag&unix.ISIG == 0 })
-	r.type_("\x00")
-	if rc := r.wait(ch); rc != 10 {
-		t.Errorf("rc = %d, want 10", rc)
 	}
 }
 
