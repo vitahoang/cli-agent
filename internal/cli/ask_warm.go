@@ -103,7 +103,9 @@ type warmAsk struct {
 	sigs      <-chan os.Signal
 	note      func(string)
 	remember  func(id string) error
-	cl        daemon.Client
+	// ts is the background turn's status file (nil in the foreground).
+	ts *turnStatus
+	cl daemon.Client
 	// interrupts counts the interrupt requests seen so far (all attempts).
 	// One that arrived before the turn was sent ends ask with 130: the turn
 	// is neither sent nor run cold.
@@ -478,9 +480,11 @@ func (w *warmAsk) turn(cl daemon.Client, dreq daemon.Request) warmResult {
 			switch f := f.(type) {
 			case queuedFrame:
 				res.queued = true
+				w.ts.waiting()
 				continue
 			case acceptedFrame:
 				res.accepted, res.turn = true, f.turn
+				w.ts.running()
 				continue
 			case sentFrame:
 				res.sent = true

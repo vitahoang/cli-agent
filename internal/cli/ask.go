@@ -69,6 +69,14 @@ type askOpts struct {
 	lastExit      int
 	hasLastCmd    bool
 	msg           string
+
+	// Hidden flags of a background turn (ADR 0006): the turn's output goes
+	// to turnDir/out instead of stdout, at a fixed width and colour.
+	turnDir string
+	width   int
+	color   string // "on", "off"; "" is on unless NO_COLOR is set
+	// turn is set while runAskToFile runs the turn (never from the command line).
+	turn *turnRun
 }
 
 const askUsage = `Usage: cli-agent ask [--backend B] [--mode M] [--last-cmd S] [--last-exit N] (--stdin | -- MSG...)
@@ -86,6 +94,10 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 	fs.StringVar(&o.lastCmd, "last-cmd", "", "last command line (context)")
 	fs.IntVar(&o.lastExit, "last-exit", 0, "exit status of the last command")
 	fs.BoolVar(&useStdin, "stdin", false, "read the message from stdin")
+	// internal: not in askUsage
+	fs.StringVar(&o.turnDir, "turn-dir", "", "background turn folder")
+	fs.IntVar(&o.width, "width", 0, "terminal width of a background turn")
+	fs.StringVar(&o.color, "color", "", "colour of a background turn: on or off")
 	usage := func(format string, a ...any) (askOpts, bool) {
 		fmt.Fprintf(env.Stderr, "cli-agent: "+format+"\n%s\n", append(a, askUsage)...)
 		return o, false
@@ -93,15 +105,20 @@ func parseAsk(env Env, args []string) (askOpts, bool) {
 	if err := fs.Parse(args); err != nil {
 		return usage("%v", err)
 	}
-	hasExit := false
+	hasExit, hasWidth := false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "last-cmd":
 			o.hasLastCmd = true
 		case "last-exit":
 			hasExit = true
+		case "width":
+			hasWidth = true
 		}
 	})
+	if msg := checkTurnFlags(&o, hasWidth); msg != "" {
+		return usage("%s", msg)
+	}
 	if !o.hasLastCmd {
 		if v := env.Getenv("CLI_AGENT_LAST_CMD"); v != "" {
 			o.lastCmd, o.hasLastCmd = v, true
@@ -252,6 +269,9 @@ func runAsk(env Env, args []string) int {
 	h := herdr.New(env.Getenv, env.LookPath)
 	h.Working()
 	defer h.Idle()
+	if o.turnDir != "" {
+		return runAskToFile(env, o)
+	}
 	return runAskTurn(env, o)
 }
 
@@ -304,10 +324,21 @@ func runAskTurn(env Env, o askOpts) int {
 		}
 	}
 	color := render.ColorEnabled(tty, env.Getenv)
+	ropts := render.Options{ColdCacheNote: cfg.Render.ColdCacheNote}
+	if o.turn != nil {
+		// rendered to a file: the colour and width were fixed at ask time,
+		// the output is stored as it will be replayed (cold-cache note
+		// included), and the current step goes to the status file instead of
+		// a live status line
+		tty, color = true, o.turn.color
+		ropts.OnStep, ropts.Width = o.turn.status.step, o.turn.width
+	}
 	out := &ignoreErrWriter{w: env.Stdout}
-	// The live status line needs a colour-capable TTY and no opt-out.
-	status := color && env.Getenv("CLI_AGENT_NO_STATUS") == ""
-	r := render.New(out, render.Options{Color: color, Status: status, TTY: tty, ColdCacheNote: cfg.Render.ColdCacheNote})
+	// The live status line needs a colour-capable TTY and no opt-out, and
+	// never goes into a file.
+	status := color && env.Getenv("CLI_AGENT_NO_STATUS") == "" && o.turn == nil
+	ropts.Color, ropts.Status, ropts.TTY = color, status, tty
+	r := render.New(out, ropts)
 	defer r.Close()
 	note := func(s string) {
 		if color {
@@ -322,7 +353,7 @@ func runAskTurn(env Env, o askOpts) int {
 	// ends (and stores its id) before this one reads the stored id, so it
 	// continues that conversation. reset takes the same lock. The daemon's
 	// own queue is only a safety net (spec §12.2).
-	unlock, rc := lockConversation(env, st, key, r, status, sigs)
+	unlock, rc := lockConversation(env, st, key, r, status, sigs, o.turn.statusOrNil())
 	if unlock == nil {
 		return rc
 	}
@@ -379,7 +410,8 @@ func runAskTurn(env Env, o askOpts) int {
 			return exitBackendErr
 		}
 		wa := &warmAsk{env: env, tg: tg, req: req, stored: stored, pendingID: pendingID,
-			r: r, out: out, status: status, color: color, sigs: sigs, note: note, remember: remember}
+			r: r, out: out, status: status, color: color, sigs: sigs, note: note, remember: remember,
+			ts: o.turn.statusOrNil()}
 		if rc, fallback := wa.run(); !fallback {
 			return rc
 		}
@@ -743,7 +775,7 @@ func takeLock(ctx context.Context, st *session.Store, key string, limit time.Dur
 // one a single waitingLine goes to stderr (the wait has no limit unless
 // env.LockTimeout says so); an interrupt request ends the wait with exit
 // 130 and nothing sent.
-func lockConversation(env Env, st *session.Store, key string, r *render.Renderer, status bool, sigs <-chan os.Signal) (unlock func(), rc int) {
+func lockConversation(env Env, st *session.Store, key string, r *render.Renderer, status bool, sigs <-chan os.Signal, ts *turnStatus) (unlock func(), rc int) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	type result struct {
@@ -760,7 +792,9 @@ func lockConversation(env Env, st *session.Store, key string, r *render.Renderer
 	for {
 		select {
 		case <-waiting:
-			if status {
+			if ts != nil {
+				ts.waiting() // the status file says it; nothing goes to the output
+			} else if status {
 				r.Handle(event.Status{Phase: event.Connecting})
 				tk := time.NewTicker(statusInterval)
 				defer tk.Stop()
@@ -784,6 +818,7 @@ func lockConversation(env Env, st *session.Store, key string, r *render.Renderer
 				fmt.Fprintf(env.Stderr, "cli-agent: %v\n", res.err) // ErrBusy: "conversation busy in another shell"
 				return nil, exitBackendErr
 			}
+			ts.running()
 			return res.unlock, 0
 		}
 	}
