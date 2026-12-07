@@ -55,6 +55,20 @@ func TestAskReportsHerdrWorkingThenIdle(t *testing.T) {
 	}
 }
 
+// A nested ask (from inside a turn) fails at once and must not touch the
+// pane's state: the outer turn is still working.
+func TestNestedAskReportsNothingToHerdr(t *testing.T) {
+	a := newAskEnv(t)
+	log := a.fakeHerdr(t, "")
+	a.setEnv(map[string]string{"CLI_AGENT_IN_TURN": "1"})
+	if rc := a.run("ask", "--", "hi"); rc != exitUsage {
+		t.Fatalf("rc=%d err=%q", rc, a.err.String())
+	}
+	if b, err := os.ReadFile(log); err == nil {
+		t.Fatalf("herdr was called: %q", b)
+	}
+}
+
 func TestAskReportsHerdrIdleOnError(t *testing.T) {
 	a := newAskEnv(t)
 	log := a.fakeHerdr(t, "")

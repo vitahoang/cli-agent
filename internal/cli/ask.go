@@ -240,13 +240,8 @@ func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
 // runAsk runs one ask and tells herdr (when we run in one of its panes) that
 // the agent is working until it ends, whatever way it ends.
 func runAsk(env Env, args []string) int {
-	h := herdr.New(env.Getenv, env.LookPath)
-	h.Working()
-	defer h.Idle()
-	return runAskTurn(env, args)
-}
-
-func runAskTurn(env Env, args []string) int {
+	// A nested ask fails at once, and a bad command line is a usage error:
+	// neither may report the pane working (or idle, while the outer turn runs).
 	if inTurn(env, "ask") {
 		return exitUsage
 	}
@@ -254,6 +249,13 @@ func runAskTurn(env Env, args []string) int {
 	if !ok {
 		return exitUsage
 	}
+	h := herdr.New(env.Getenv, env.LookPath)
+	h.Working()
+	defer h.Idle()
+	return runAskTurn(env, o)
+}
+
+func runAskTurn(env Env, o askOpts) int {
 	ignoreStopSignals()
 	errf := func(format string, a ...any) { fmt.Fprintf(env.Stderr, format+"\n", a...) }
 	ctx := context.Background()
