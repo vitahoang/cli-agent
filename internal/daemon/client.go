@@ -25,8 +25,22 @@ const (
 var ErrConnection = errors.New("daemon: connection lost")
 
 // Dial connects to the daemon's socket.
+// It first requires the socket's folder to be ours and private, and after
+// connecting that the listener runs as our uid (see ErrUnsafeSocketDir,
+// ErrUnsafePeer).
 func Dial(socket string) (net.Conn, error) {
-	return net.DialTimeout("unix", socket, dialTimeout)
+	if err := checkSocketDir(socket, false); err != nil {
+		return nil, err
+	}
+	c, err := net.DialTimeout("unix", socket, dialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPeer(c); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
 }
 
 // Ensure makes sure a daemon answers on socket. If connecting fails it takes
@@ -53,12 +67,18 @@ const RestartWait = 8 * time.Second
 const handoverGrace = 2 * time.Second
 
 func EnsureWithin(ctx context.Context, socket string, spawn func() error, wait time.Duration) error {
+	if err := checkSocketDir(socket, false); err != nil {
+		return err
+	}
 	if c, err := Dial(socket); err == nil {
 		c.Close()
 		return nil
 	}
 	dir := filepath.Dir(socket)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkSocketDir(socket, true); err != nil {
 		return err
 	}
 	unlock, err := lockSpawn(ctx, filepath.Join(dir, "spawn.lock"))
