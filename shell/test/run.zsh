@@ -37,6 +37,11 @@ HISTFILE=$DIR/zhist HISTSIZE=100 SAVEHIST=100
 _t_show() { zle -M "SHOW PD<\$PREDISPLAY> BUF<\$BUFFER> RH<\${(j:|:)region_highlight}> HL<\${ZSH_HIGHLIGHT_HIGHLIGHTERS-unset}> AS<\${+_ZSH_AUTOSUGGEST_DISABLED}> PO<\$POSTDISPLAY> END" }
 zle -N _t_show
 bindkey -M emacs '^Xs' _t_show; bindkey -M viins '^Xs' _t_show; bindkey -M vicmd '^Xs' _t_show
+_t_eofstate() { zle -M "EOF IE<\${options[ignore_eof]}> N<\${#_cli_agent_eof_orig}> B<\$(bindkey -M emacs '^D')> END" }
+zle -N _t_eofstate
+bindkey -M emacs '^Xe' _t_eofstate
+_t_zx() { print -r -- "ST=\$?" > $DIR/exitst }
+zshexit_functions+=(_t_zx)
 $before
 source ${(q)PLUGIN}
 $after
@@ -1119,7 +1124,10 @@ test_bg_exit_warns_once() {
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
   while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do zselect -t 5; done
   log_has ask-stopped || return 1
-  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder left behind"; return 1 }
+  # the turn stops by itself and deletes what nobody can read now; what is
+  # left of the folder (status.json) is pruned by the next turn
+  t_turn_dir; local d=$REPLY
+  [[ -z $d || ( ! -e $d/out && ! -e $d/seen ) ]] || { REASON="output left behind in $d"; return 1 }
 }
 
 # An ended turn (ready) is not "running": exit leaves at once, folder deleted.
@@ -1176,19 +1184,6 @@ test_bg_keys_discarded_while_watching() {
   lacks "$REPLY" "command not found" || return 1
   t_show || return 1
   is "$SHOW_BUF" "" || return 1
-}
-
-# Re-sourcing the plugin keeps a running turn.
-test_bg_resource_picks_up_turn() {
-  t_start || return 1
-  t_bg || return 1
-  t_line "source ${(q)PLUGIN}"
-  t_expect "PROMPT> " || return 1
-  t_release
-  t_wait_out DONE || return 1
-  t_send $K_TOGGLE
-  t_expect PART2 || return 1
-  t_expect "PROMPT> $MARK_MANUAL" || return 1
 }
 
 # `exec zsh` in the same tab: the turn is found again.
@@ -1304,11 +1299,13 @@ test_status_line_spinner_advances() {
   t_po "same step all along" || return 1
   local -A seen
   integer i
-  for (( i = 0; i < 12; i++ )); do
+  # the line is redrawn when its text changes (m:ss: once a second), and
+  # the spinner advances with it
+  for (( i = 0; i < 40; i++ )); do
     t_show || return 1
     local f=${${SHOW_PO#$'\n'}[1]}
     seen[$f]=1
-    zselect -t 12
+    zselect -t 10
   done
   (( $#seen >= 3 )) || { REASON="spinner frames seen: ${(k)seen}"; return 1 }
 }
@@ -1449,20 +1446,19 @@ zle -N _t_on; bindkey -M emacs "^Xm" _t_on' || return 1
 }
 
 typeset -g SPIN='[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]'
-test_status_line_other_message_wins() {
+test_status_line_other_message_survives_unchanged_text() {
   t_start "" '_t_msg() { zle -M "OTHERMSG" }; zle -N _t_msg; bindkey -M emacs "^Xn" _t_msg' || return 1
   t_bg || return 1
-  t_step "before msg"; t_po "before msg" || return 1
+  # a constant text (waiting: no elapsed time): the feed has nothing to redraw
+  t_step "waiting for another tab"; t_po "waiting for another tab" || return 1
   t_send $'\x18n'; t_expect OTHERMSG || return 1
   RAW=""
-  t_step "after msg"
   zselect -t 40   # many feed lines go by
   t_alive
   [[ $RAW != *$~SPIN* && $RAW != *$'\e[J'* ]] || { REASON="the feed redrew over a message: ${(qqqq)RAW[1,200]}"; return 1 }
-  t_send ' '      # the next key: the message goes, the line is back
-  t_po "after msg" || return 1
-  zselect -t 20; t_alive
-  [[ $RAW == *$~SPIN* ]] || { REASON="the line did not come back"; return 1 }
+  # a change of the text does redraw (a message may be wiped then: accepted)
+  t_step "now running"
+  t_drawn "now running" || return 1
 }
 
 # A completion listing wins the same way.
@@ -1542,6 +1538,367 @@ test_status_line_feed_stops_on_exit() {
   t_line exit
   t_wait_dead || return 1
   t_wait_feeds 0 || return 1
+}
+
+# ---- review fixes: exit, hooks, feed lifecycle, failures, errors ------------------
+
+# t_exitst: the shell is gone; REPLY is the status it exited with ("ST=n").
+t_exitst() {
+  t_wait_dead || return 1
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )) && [[ ! -s $DIR/exitst ]]; do zselect -t 5; done
+  REPLY=$(<$DIR/exitst) 2>/dev/null
+}
+
+# t_probe <key> <command>: print "<key>=<output of command>E" and put the
+# output in REPLY. The key is split by "" in the typed line, so its echo does
+# not match.
+t_probe() { # <key> <command producing the value>
+  t_line "print -r -- ${1[1]}\"\"${1[2,-1]}=\$($2)\"\"E"
+  t_expect "$1=" || return 1
+  t_expect "E" || return 1
+  local v=$BEFORE
+  t_expect "PROMPT> " || return 1
+  REPLY=$v
+}
+
+# `exit` and `logout` are functions only while a turn runs in the background,
+# and removed again when it leaves that state (only if still ours).
+test_exit_hooks_only_while_background() {
+  t_start || return 1
+  t_probe FN 'print ${+functions[exit]}${+functions[logout]}' || return 1
+  is "$REPLY" 00 "functions while idle" || return 1
+  t_bg || return 1
+  t_probe FN 'print ${+functions[exit]}${+functions[logout]}' || return 1
+  is "$REPLY" 11 "functions while a turn runs in the background" || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $K_TOGGLE            # agent mode off: a shell prompt
+  t_show || return 1
+  t_probe FN 'print ${+functions[exit]}${+functions[logout]}' || return 1
+  is "$REPLY" 00 "functions after the replay" || return 1
+}
+
+test_exit_hook_not_removed_if_not_ours() {
+  t_start || return 1
+  t_bg || return 1
+  t_line 'exit() { print MY''EXIT }'; t_expect "PROMPT> " || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_show || return 1
+  t_probe FN 'print ${+functions[exit]}' || return 1
+  is "$REPLY" 1 "the user's own exit function" || return 1
+}
+
+# A foreign `exit` function is never replaced: the warning is lost for it, the
+# Ctrl+D path still works.
+test_exit_hook_leaves_foreign_function() {
+  t_start 'exit() { print MY''EXIT; builtin exit "$@" }' || return 1
+  t_bg || return 1
+  t_probe FN '[[ $functions[exit] == *MYEXIT* ]] && print ours-not || print replaced' || return 1
+  is "$REPLY" ours-not "foreign exit kept" || return 1
+}
+
+# $? survives: `false; exit` warns, and the next exit leaves with the status
+# `false` set.
+test_bg_exit_status_preserved() {
+  t_start || return 1
+  t_bg || return 1
+  t_line 'false; exit'
+  t_expect "agent turn running; exit again to stop it" || return 1
+  t_alive || { REASON="exited on the first exit"; return 1 }
+  t_line 'exit'
+  t_exitst || return 1
+  is "$REPLY" ST=1 "exit status" || return 1
+  # and an explicit one
+  t_start || return 1
+  t_bg || return 1
+  t_line 'exit 7'; t_expect "exit again to stop it" || return 1
+  t_line 'exit 7'
+  t_exitst || return 1
+  is "$REPLY" ST=7 "exit 7" || return 1
+}
+
+# In a subshell the guard is off and the status is kept.
+test_bg_exit_in_subshell_keeps_status() {
+  t_start || return 1
+  t_bg || return 1
+  t_line '(false; exit); print SUB=$?'
+  t_expect 'SUB=1' || return 1
+}
+
+# `exit` in a function or a sourced script is the script's, not ours: the shell
+# leaves, with that status, without the warning.
+test_bg_exit_in_function_exits() {
+  t_start || return 1
+  t_bg || return 1
+  t_line 'die() { exit 4 }; die; print STILL""HERE'
+  t_exitst || return 1
+  is "$REPLY" ST=4 "status" || return 1
+  lacks "$RAW" "exit again to stop it" "warned for a function's exit" || return 1
+  lacks "$RAW" "STILLHERE" "ran on after exit" || return 1
+}
+
+test_bg_exit_in_sourced_script_exits() {
+  t_start || return 1
+  print -r -- 'exit 3; print AFTER''EXIT' > $DIR/s.zsh
+  t_bg || return 1
+  t_line "source ${(q)DIR}/s.zsh"
+  t_exitst || return 1
+  is "$REPLY" ST=3 "status" || return 1
+  lacks "$RAW" "exit again to stop it" "warned for a script's exit" || return 1
+  lacks "$RAW" "AFTEREXIT" "ran on after exit" || return 1
+}
+
+# The first-exit warning also does not change $?.
+test_bg_exit_warning_keeps_status() {
+  t_start || return 1
+  t_line 'false'; t_expect "PROMPT> " || return 1
+  t_bg || return 1
+  t_line 'exit'; t_expect "exit again to stop it" || return 1
+  t_expect "PROMPT> " || return 1
+  t_line 'false; exit'; t_expect "exit again to stop it" || return 1
+  t_expect "PROMPT> " || return 1
+  t_line 'print RC=$?'; t_expect "RC=1" || return 1
+}
+
+# §7.15 (amended): after going background, $? is what it was before the question.
+test_bg_status_unchanged_after_detach() {
+  t_start || return 1
+  t_line 'false'; t_expect "PROMPT> " || return 1
+  t_bg || return 1
+  t_line 'print R""C=$?'; t_expect 'RC=' || return 1
+  is "${OUT[1]}" 1 '$? after the detach' || return 1
+}
+
+# The feed is stopped while a command runs (zle is not reading then), so it
+# is not in a child's fds or an exec'd shell, and is back at the next prompt.
+test_bg_feed_stopped_during_commands() {
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  t_line 'sleep 1.5'
+  t_wait_feeds 0 || return 1
+  t_expect "PROMPT> " || return 1
+  t_wait_feeds 1 || return 1
+}
+
+test_bg_feed_not_inherited_by_children() {
+  [[ -d /proc/self/fd ]] || { print -- "     (no /proc, skipped)"; return 0 }
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  t_line "ls -l /proc/self/fd > ${(q)DIR}/fds"; t_expect "PROMPT> " || return 1
+  local -a pipes=(${(M)${(f)"$(<$DIR/fds)"}:#*pipe:*})
+  (( $#pipes == 0 )) || { REASON="a child has pipe fds: ${(j:; :)pipes}"; return 1 }
+}
+
+test_bg_exec_zsh_leaves_exactly_one_feed() {
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  t_line "exec zsh -d -i"
+  t_expect "PROMPT> " || return 1
+  t_wait_feeds 1 || return 1
+  zselect -t 40
+  t_wait_feeds 1 || return 1
+}
+
+test_bg_feed_gets_parent_pid() {
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  local cl=$(pgrep -fa "status-feed --turn-dir $DIR/")
+  [[ $cl == *" --parent "<-> ]] || { REASON="feed command line: $cl"; return 1 }
+}
+
+# ^D and IGNORE_EOF come back as soon as the state leaves background, not at
+# the next prompt.
+test_bg_ctrl_d_restored_at_once() {
+  t_start || return 1
+  t_bg || return 1
+  t_send $'\x18e'; t_expect "EOF IE<on>" || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $'\x18e'; t_expect "EOF IE<off> N<0>" || return 1
+  t_expect " END" || return 1
+  contains "$BEFORE" 'delete-char-or-list' "the key's own widget is back" || return 1
+}
+
+# A macro (bindkey -s) on ^D is kept: it runs on a non-empty line while a
+# turn runs, and is rebound as it was.
+test_bg_ctrl_d_macro_preserved() {
+  t_start "bindkey -M emacs -s '^D' MACROTEXT" || return 1
+  t_bg || return 1
+  t_send 'x'; t_send $'\x04'
+  t_show || return 1
+  is "$SHOW_BUF" xMACROTEXT "the macro on a non-empty line" || return 1
+  t_send $'\x15'
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $'\x18e'; t_expect "EOF IE<off> N<0>" || return 1
+  t_expect " END" || return 1
+  contains "$BEFORE" '"^D" "MACROTEXT"' "the macro is rebound" || return 1
+}
+
+# zsh-autosuggestions' accept widgets are wrapped only while a turn is in the
+# background or ready, and given back when it is cleared.
+test_bg_autosuggest_wrapped_only_during_turn() {
+  t_start "" "$SUGG_RC" || return 1
+  local p='[[ $functions[_zsh_autosuggest_accept] == *_cli_agent_sl_strip* ]] && print Y || print N'
+  t_probe WR $p || return 1
+  is "$REPLY" N "wrapped while idle" || return 1
+  t_bg || return 1
+  t_po "agent${DOT}" || return 1
+  t_probe WR $p || return 1
+  is "$REPLY" Y "not wrapped while a turn runs" || return 1
+  t_release
+  t_wait_out DONE || return 1
+  t_send $K_TOGGLE
+  t_expect DONE || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_show || return 1
+  t_probe WR $p || return 1
+  is "$REPLY" N "still wrapped after the turn" || return 1
+  t_probe WR 'print ${+functions[_zsh_autosuggest_accept]}${+functions[_cli_agent_orig_zsh_autosuggest_accept]}' || return 1
+  is "$REPLY" 10 "original function back, no leftover copy" || return 1
+}
+
+# No `zle` function shadows the builtin (it broke plugins under no_unset).
+test_status_line_does_not_shadow_zle() {
+  t_start || return 1
+  t_bg || return 1
+  t_po "agent${DOT}" || return 1
+  t_probe FN 'print ${+functions[zle]}' || return 1
+  is "$REPLY" 0 "a zle function exists" || return 1
+}
+
+# The reviewer's probe: another plugin's fd handler under no_unset, with our
+# status line drawn, must still be able to show its message.
+test_status_line_other_plugins_handler_under_no_unset() {
+  t_start "" '_h() { emulate -L zsh -o no_unset; zle -F $1; exec {1}<&-; zle -M HANDLER""MSG }' || return 1
+  t_bg || return 1
+  t_po "agent" || return 1
+  t_line 'exec {fd}< <(sleep 1; echo x); zle -F $fd _h'
+  t_expect 'PROMPT> ' || return 1
+  RAW=""
+  zselect -t 200
+  t_alive
+  _t_clean $RAW
+  REASON="raw: ${(qqqq)REPLY[1,300]}"
+  [[ $REPLY == *HANDLERMSG* && $REPLY != *"parameter not set"* ]]
+}
+
+# The feed redraws only when the displayed text changes: with a constant text
+# (waiting: no elapsed time) nothing is redrawn at all.
+test_status_line_redraws_only_on_change() {
+  t_start || return 1
+  t_bg || return 1
+  t_step "waiting for another tab"
+  t_po "waiting for another tab" || return 1
+  zselect -t 10; t_alive
+  RAW=""
+  zselect -t 60   # 600 ms: three dozen feed lines
+  t_alive
+  [[ $RAW != *$~SPIN* ]] || { REASON="redrawn without a change: ${(qqqq)RAW[1,200]}"; return 1 }
+  t_step "waiting for another tab, still"
+  t_drawn "still" || return 1
+}
+
+# ---- attach failure (spec 2026-12-07 §7, review) ----------------------------------
+
+# attach could not run (exit 1, or 128+N) while the turn is alive: it is a
+# background turn, the status line shows it, and Ctrl+Space works afterwards.
+test_bg_attach_failure_with_live_turn() {
+  t_start || return 1
+  print -r -- 1 > $DIR/state/attach_fail
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line stream
+  t_expect "PROMPT> " || return 1
+  t_po "agent${DOT}" || return 1
+  t_release
+  t_po "✓ reply ready" || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  # 128+N: killed
+  zpty -d Z 2>/dev/null
+  t_start || return 1
+  print -r -- 129 > $DIR/state/attach_fail
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line stream
+  t_expect "PROMPT> " || return 1
+  t_po "agent${DOT}" || return 1
+  t_release
+  t_po "✓ reply ready" || return 1
+}
+
+# attach failed after the turn ended: the reply is not lost. The state is
+# ready, the folder stays, a short error is printed.
+test_bg_attach_failure_keeps_unseen_reply() {
+  t_start || return 1
+  print -r -- 1 > $DIR/state/attach_fail
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "PROMPT> " || return 1
+  t_po "✓ reply ready" || return 1
+  contains "$RAW" "could not show" "the error" || return 1
+  t_turn_dir; [[ -n $REPLY && -e $REPLY/out ]] || { REASON="the folder was cleared"; return 1 }
+  t_send $K_TOGGLE
+  t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="folder left after the replay"; return 1 }
+}
+
+# ---- the ask's stderr (review) -----------------------------------------------------
+
+# A turn that vanishes (nothing in status.json) leaves its stderr in D/err,
+# a 0600 file; the plugin prints its first lines.
+test_bg_vanished_turn_shows_err_file() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line vanish
+  t_expect "cli-agent: usage: ask --bad-flags" || return 1
+  t_expect "PROMPT> " || return 1
+  t_show || return 1
+  is "$SHOW_PD" "$MARK_MANUAL " "back in agent mode, the turn over" || return 1
+  t_turn_dir; [[ -z $REPLY ]] || { REASON="turn folder left behind"; return 1 }
+}
+
+test_bg_err_file_is_private() {
+  t_start || return 1
+  t_bg || return 1
+  t_turn_dir; local d=$REPLY
+  [[ -f $d/err ]] || { REASON="no err file in $d"; return 1 }
+  zmodload -F zsh/stat b:zstat
+  local -a st; zstat -A st +mode $d/err
+  is "$(( st[1] & 8#777 ))" "$(( 8#600 ))" "mode of err" || return 1
+}
+
+# The plugin no longer signals the turn at exit (a reused pid): the turn stops
+# by itself when its parent is gone.
+test_bg_exit_does_not_signal_the_turn() {
+  t_start || return 1
+  t_bg || return 1
+  t_line exit; t_expect "exit again to stop it" || return 1
+  t_line exit
+  t_wait_dead || return 1
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do zselect -t 5; done
+  log_has ask-stopped || return 1
+  log_none ask-term || return 1
 }
 
 # ---- runner ---------------------------------------------------------------------

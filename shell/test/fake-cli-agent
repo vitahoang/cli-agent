@@ -65,7 +65,9 @@ finish() { set_status ended $1; exit $1 }
 nap() {
   zselect -t 5
   if [[ -n $parent ]] && ! kill -0 $parent 2>/dev/null; then
+    # as the real core: the tab is gone, nobody can read the output
     print -r -- ask-stopped >> $FAKE_LOG
+    [[ -n $turndir ]] && command rm -f $turndir/out $turndir/seen
     finish 143
   fi
 }
@@ -86,14 +88,20 @@ case $cmd in
   turn-dir)
     [[ -n ${FAKE_NO_TURN-} ]] && exit 2
     local tab=${@[3]}
-    print -r -- ${FAKE_TURNS:-${XDG_STATE_HOME:-/tmp}/turns}/${${tab//:/-}//\//-}
-    print -r -- parent ;;   # (ask takes --parent and --tty)
+    print -r -- ${FAKE_TURNS:-${XDG_STATE_HOME:-/tmp}/turns}/${${tab//:/-}//\//-} ;;
   ask)
+    # vanish: dies before it opens the folder, with a message on stderr (the
+    # plugin sends it to D/err): no status at all, like a flag it does not know.
+    if [[ $msg == vanish ]]; then
+      print -u2 -r -- "cli-agent: usage: ask --bad-flags"
+      print -u2 -r -- "second line of the error"
+      exit 2
+    fi
     if [[ -n $turndir ]]; then
       zf_mkdir -p -m 700 $turndir
       : > $turndir/out
       set_status running 0
-      trap 'print -r -- ask-stopped >> $FAKE_LOG; finish 143' TERM HUP
+      trap 'print -r -- ask-term >> $FAKE_LOG; finish 143' TERM HUP
       trap 'emit INTERRUPTED; finish 130' INT
     fi
     # fail2/fail3: exit 2 or 3 with a message on stderr, like the real core.
@@ -155,6 +163,13 @@ case $cmd in
         *) (( i++ )) ;;
       esac
     done
+    # attach_fail: a file with an exit code, used once (the next attach is
+    # normal): attach "could not run" with that code, as at once.
+    if [[ -r ${XDG_STATE_HOME:-/tmp}/attach_fail ]]; then
+      code=$(<${XDG_STATE_HOME:-/tmp}/attach_fail)
+      command rm -f ${XDG_STATE_HOME:-/tmp}/attach_fail
+      exit $code
+    fi
     local saved; saved=$(stty -g 2>/dev/null)
     stty -icanon -echo -isig 2>/dev/null
     trap '[[ -n $saved ]] && stty $saved 2>/dev/null' EXIT
@@ -180,6 +195,15 @@ case $cmd in
       if [[ $state == ended ]]; then
         (( semantic )) && print -rn -- $'\e]133;D;'$code$'\a'
         exit $code
+      fi
+      # the turn process is gone without having ended: like the real attach
+      if [[ -n $pid && $state != ended ]] && ! kill -0 $pid 2>/dev/null; then
+        # it may have ended just now: look again before giving up
+        if [[ -r $dir/status.json ]] && [[ $(<$dir/status.json) == *'"state":"ended"'* ]]; then
+          continue
+        fi
+        print -u2 -r -- "cli-agent: the turn is gone"
+        exit 1
       fi
       if sysread -t 0.05 -s 1 k; then
         if [[ $k == $key ]]; then
