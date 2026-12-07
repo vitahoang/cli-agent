@@ -100,6 +100,7 @@ type attachOpts struct {
 
 func registerAttach(r *Root) {
 	registerTurnDir(r)
+	registerStatusFeed(r)
 	r.Register(Command{Name: "attach", Hidden: true, Summary: "internal: show a background turn (attach --turn-dir D)", Run: runAttach})
 }
 
