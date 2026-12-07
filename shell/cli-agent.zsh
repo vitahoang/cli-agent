@@ -85,6 +85,21 @@ export CLI_AGENT_PLUGIN_VERSION=1
   (( ${+_cli_agent_eof_orig} ))     || typeset -gA _cli_agent_eof_orig=()   # keymap -> widget of ^D
   (( ${+_cli_agent_newline} ))      || typeset -gi _cli_agent_newline=0     # end the line after a detach
   (( ${+_cli_agent_turn_parent} ))  || typeset -gi _cli_agent_turn_parent=0 # ask takes --parent/--tty
+  # the status line (see "the status line under the input"): the last feed line,
+  # our part of POSTDISPLAY and its highlight entry, the feed's fd
+  (( ${+_cli_agent_sl_state} ))     || typeset -g  _cli_agent_sl_state=""
+  (( ${+_cli_agent_sl_elapsed} ))   || typeset -gi _cli_agent_sl_elapsed=0
+  (( ${+_cli_agent_sl_step} ))      || typeset -g  _cli_agent_sl_step=""
+  (( ${+_cli_agent_sl_exit} ))      || typeset -gi _cli_agent_sl_exit=0
+  (( ${+_cli_agent_sl_frame} ))     || typeset -gi _cli_agent_sl_frame=0
+  (( ${+_cli_agent_sl_part} ))      || typeset -g  _cli_agent_sl_part=""
+  (( ${+_cli_agent_sl_hl} ))        || typeset -g  _cli_agent_sl_hl=""
+  (( ${+_cli_agent_feed_fd} ))      || typeset -gi _cli_agent_feed_fd=0
+  (( ${+_cli_agent_feed_buf} ))     || typeset -g  _cli_agent_feed_buf=""
+  (( ${+_cli_agent_feed_got} ))     || typeset -gi _cli_agent_feed_got=0
+  (( ${+_cli_agent_feed_failed} ))  || typeset -gi _cli_agent_feed_failed=0
+  (( ${+_cli_agent_last_w} ))       || typeset -g  _cli_agent_last_w=""  # the widget that ran last, at the last redraw
+  (( ${+_cli_agent_msg_w} ))        || typeset -g  _cli_agent_msg_w=""   # the widget that last showed a zle -M message
 }
 
 # The effective keys, for `cli-agent doctor` and the daemon's key scan. Built
@@ -161,6 +176,9 @@ _cli_agent_precmd() {
   if [[ -n $_cli_agent_bgstate || ${#_cli_agent_eof_orig} -gt 0 ]] && (( ${+functions[_cli_agent_bg_refresh]} )); then
     _cli_agent_bg_refresh
     _cli_agent_eof_sync
+  fi
+  if [[ $_cli_agent_bgstate == background ]]; then _cli_agent_feed_start
+  elif (( _cli_agent_feed_fd )); then _cli_agent_feed_stop
   fi
   (( ${+functions[_cli_agent_hook_check]} )) && _cli_agent_hook_check
   return $st
@@ -258,7 +276,9 @@ _cli_agent_marker() {
 # region_highlight or define their own line-init).
 _cli_agent_pre_redraw() {
   emulate -L zsh
+  _cli_agent_last_w=$LASTWIDGET   # (outside a widget the feed handler sees none)
   _cli_agent_fresh_line
+  [[ -n $_cli_agent_bgstate || -n $_cli_agent_sl_part ]] && _cli_agent_sl_apply
   (( _cli_agent_on )) || return 0
   if [[ $PREDISPLAY != "✦ $_cli_agent_backend [$_cli_agent_mode] ❯ " ]] ||
      { (( _cli_agent_memo )) && [[ -z ${(M)region_highlight:#*memo=cli-agent} ]] }; then
@@ -286,6 +306,8 @@ _cli_agent_line_init() {
   emulate -L zsh
   _cli_agent_fresh=1
   _cli_agent_fresh_line
+  [[ -n $_cli_agent_bgstate ]] && _cli_agent_sl_apply
+  return 0
 }
 
 # Run before each prompt: if zle-line-init is no longer the add-zle-hook-widget
@@ -429,12 +451,13 @@ _cli_agent_turn_usable() {
 # when there is none) and _cli_agent_ts_pid.
 _cli_agent_turn_status() {
   emulate -L zsh
-  typeset -g _cli_agent_ts_state="" _cli_agent_ts_pid=""
+  typeset -g _cli_agent_ts_state="" _cli_agent_ts_pid="" _cli_agent_ts_exit=0
   local f=$_cli_agent_turn_dir/status.json json
   [[ -n $_cli_agent_turn_dir && $_cli_agent_turn_dir != - && -r $f ]] || return 1
   json=$(<$f) || return 1
   [[ $json =~ '"state" *: *"([a-z]+)"' ]] && _cli_agent_ts_state=$match[1]
   [[ $json =~ '"pid" *: *([0-9]+)' ]] && _cli_agent_ts_pid=$match[1]
+  [[ $json =~ '"exit" *: *([0-9]+)' ]] && _cli_agent_ts_exit=$match[1]
   [[ -n $_cli_agent_ts_state ]]
 }
 
@@ -449,6 +472,7 @@ _cli_agent_bg_refresh() {
   fi
   if [[ $_cli_agent_ts_state == ended ]]; then
     _cli_agent_bgstate=ready
+    _cli_agent_sl_state=ended _cli_agent_sl_exit=$_cli_agent_ts_exit
   fi
   return 0
 }
@@ -462,6 +486,8 @@ _cli_agent_turn_clear() {
     if (( ${+builtins[zf_rm]} )); then zf_rm -rf -- $d 2>/dev/null; else command rm -rf -- $d; fi
   fi
   _cli_agent_bgstate=""
+  _cli_agent_feed_stop
+  _cli_agent_sl_state="" _cli_agent_sl_step="" _cli_agent_sl_elapsed=0 _cli_agent_sl_exit=0
   unset CLI_AGENT_TURN_DIR CLI_AGENT_TURN_TAB
   return 0
 }
@@ -484,6 +510,7 @@ _cli_agent_attach_turn() {
     [[ $key == $'\0' || -z $key ]] || args+=(--key $key)
   fi
   _cli_agent_bgstate=watching
+  _cli_agent_feed_stop
   # (a widget's stdin is not always the terminal: name it)
   saved=$(stty -g 2>/dev/null </dev/tty)
   {
@@ -514,6 +541,8 @@ _cli_agent_turn_after() {
   fi
   _cli_agent_bgstate=background
   _cli_agent_exit_warned=0
+  _cli_agent_sl_state=""
+  _cli_agent_feed_start
   return 0
 }
 
@@ -569,10 +598,15 @@ _cli_agent_toggle_attach() {
   emulate -L zsh
   local buf=$BUFFER cur=$CURSOR
   CURSOR=$#BUFFER
+  # the status line must not stay on screen between the prompt and the replay
+  [[ -n $_cli_agent_sl_part ]] && _cli_agent_sl_strip
   zle -I
   BUFFER=""
   _cli_agent_attach_turn
-  if _cli_agent_turn_after $?; then
+  _cli_agent_turn_after $?
+  local -i after=$?
+  _cli_agent_sl_apply
+  if (( after == 0 )); then
     (( _cli_agent_on )) && _cli_agent_turn_off
     BUFFER=$buf; CURSOR=$cur
   else
@@ -582,6 +616,7 @@ _cli_agent_toggle_attach() {
     _cli_agent_hist_draft=""
   fi
   [[ $KEYMAP == vicmd ]] && zle -K main
+  _cli_agent_sl_apply
   _cli_agent_marker
   return 0
 }
@@ -669,10 +704,214 @@ _cli_agent_eof_sync() {
   return 0
 }
 
+# ---- the status line under the input (spec §4.2, §7.16; ADR 0006) -----------------
+#
+# While a turn is in the background (or ready) a dim line is drawn below the
+# buffer: "⠼ agent · 0:42 · Bash: npm test", then "✓ reply ready · Ctrl+Space".
+# It lives in POSTDISPLAY (not `zle -M`, which completion lists and other
+# plugins use): after whatever another plugin put there (an autosuggestion),
+# with a dim region_highlight entry. Only our own part is ever removed.
+#
+# Updates come from `cli-agent status-feed`, a hidden command that prints a line
+# about every 200 ms (state, elapsed seconds, step, exit). It is started only
+# while a background turn exists (not at source time), read through a zle -F
+# handler, and stopped when the state leaves background, when attaching and at
+# exit. When its "ended" line arrives the state becomes ready at once, at an
+# idle prompt too.
+
+# The toggle key as the user knows it: ^@ is Ctrl+Space, ^T Ctrl+T, ^[x Alt+x.
+# Sets REPLY.
+_cli_agent_key_label() {
+  emulate -L zsh
+  local k=${1-}
+  case $k in
+    ''|'^@'|'^ '|'\C-@'|'\C- ') REPLY="Ctrl+Space" ;;
+    '^'[A-Za-z])               REPLY="Ctrl+${(U)k[2]}" ;;
+    '\C-'[A-Za-z])             REPLY="Ctrl+${(U)k[4]}" ;;
+    '^['[^[:cntrl:]]|'\e'[^[:cntrl:]]) REPLY="Alt+${k[3]}" ;;
+    '\M-'[^[:cntrl:]])         REPLY="Alt+${k[4]}" ;;
+    *)                         REPLY=$k ;;
+  esac
+}
+
+# The line's text, from the last feed line: sets REPLY ("" when there is
+# nothing to show yet).
+_cli_agent_sl_text() {
+  emulate -L zsh
+  REPLY=""
+  local frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' f
+  f=${frames[$(( _cli_agent_sl_frame % 10 + 1 ))]}
+  if [[ $_cli_agent_sl_state == ended ]]; then
+    _cli_agent_key_label ${CLI_AGENT_KEY_TOGGLE-}
+    if (( _cli_agent_sl_exit == 0 )); then REPLY="✓ reply ready · $REPLY"
+    else REPLY="✗ agent stopped · $REPLY"
+    fi
+  elif [[ $_cli_agent_sl_state == waiting || $_cli_agent_sl_step == "waiting for another tab" ]]; then
+    REPLY="$f agent · waiting for another tab"
+  elif [[ -n $_cli_agent_sl_state ]]; then
+    local -i s=_cli_agent_sl_elapsed
+    REPLY="$f agent · $(( s / 60 )):${(l:2::0:)$(( s % 60 ))}"
+    [[ -n $_cli_agent_sl_step ]] && REPLY+=" · $_cli_agent_sl_step"
+  fi
+  return 0
+}
+
+# Take our part out of POSTDISPLAY and our entry out of region_highlight.
+_cli_agent_sl_strip() {
+  emulate -L zsh
+  local part=$_cli_agent_sl_part
+  if [[ -n $part ]]; then
+    if [[ $POSTDISPLAY == *"$part" ]]; then
+      POSTDISPLAY=${POSTDISPLAY%"$part"}
+    elif [[ $POSTDISPLAY == *"${part#$'\n'}" ]]; then
+      # another plugin's "typed the next character" shortcut ate the newline
+      POSTDISPLAY=${POSTDISPLAY%"${part#$'\n'}"}
+    fi
+  fi
+  region_highlight=("${(@)region_highlight:#*memo=cli-agent-status}")
+  [[ -n $_cli_agent_sl_hl ]] && region_highlight=("${(@)region_highlight:#${(b)_cli_agent_sl_hl}}")
+  _cli_agent_sl_part="" _cli_agent_sl_hl=""
+  return 0
+}
+
+# Before an autosuggestion is accepted (it does BUFFER+=$POSTDISPLAY) our part
+# must not be in POSTDISPLAY: wrap its widgets' functions once, when ours is
+# first drawn (zsh-autosuggestions loaded or not, it is looked at then).
+_cli_agent_sl_guard() {
+  emulate -L zsh
+  local f
+  for f in _zsh_autosuggest_accept _zsh_autosuggest_partial_accept _zsh_autosuggest_execute; do
+    (( ${+functions[$f]} )) || continue
+    [[ $functions[$f] == *_cli_agent_sl_strip* ]] && continue
+    functions[_cli_agent_orig$f]=$functions[$f]
+    functions[$f]="_cli_agent_sl_strip; _cli_agent_orig$f \"\$@\""
+  done
+  # `zle -M text` is how plugins show a message: note which widget did, so
+  # that the feed leaves it on screen (unless a function zle exists already).
+  if (( ! ${+functions[zle]} )); then
+    functions[zle]='[[ ${1-} == -M && -n ${2-} ]] && _cli_agent_msg_w=$WIDGET; builtin zle "$@"'
+  fi
+}
+
+# Make POSTDISPLAY and region_highlight show the line (or not). Idempotent;
+# run before each redraw and by the feed's widget.
+_cli_agent_sl_apply() {
+  emulate -L zsh
+  if [[ $_cli_agent_bgstate != (background|ready) ]]; then
+    [[ -n $_cli_agent_sl_part ]] && _cli_agent_sl_strip
+    return 0
+  fi
+  _cli_agent_sl_text
+  local text=$REPLY
+  _cli_agent_sl_strip
+  [[ -n $text ]] || return 0
+  _cli_agent_sl_guard
+  local part=$'\n'$text
+  local -i start=$(( $#BUFFER + $#POSTDISPLAY ))
+  POSTDISPLAY+=$part
+  _cli_agent_sl_part=$part
+  _cli_agent_sl_hl="$start $(( start + $#part )) fg=8"
+  if (( _cli_agent_memo )); then
+    region_highlight+=("$_cli_agent_sl_hl memo=cli-agent-status")
+  else
+    region_highlight+=("$_cli_agent_sl_hl")
+  fi
+  return 0
+}
+
+# The feed's widget: the handler is not in widget context, so it cannot touch
+# POSTDISPLAY itself.
+_cli_agent_sl_redraw() {
+  emulate -L zsh
+  _cli_agent_msg_w=""
+  _cli_agent_sl_apply
+  zle -R
+}
+
+# Line finished: the status line must not stay in the scrollback.
+_cli_agent_line_finish() {
+  emulate -L zsh
+  [[ -n $_cli_agent_sl_part ]] && _cli_agent_sl_strip
+  return 0
+}
+
+_cli_agent_feed_start() {
+  emulate -L zsh
+  (( _cli_agent_feed_fd || _cli_agent_feed_failed )) && return 0
+  [[ $_cli_agent_bgstate == background && -n $_cli_agent_turn_dir && $_cli_agent_turn_dir != - ]] || return 0
+  local bin REPLY
+  _cli_agent_bin; bin=$REPLY
+  [[ -n $bin ]] || return 0
+  zmodload -F zsh/system b:sysread 2>/dev/null || return 0
+  local -i fd
+  exec {fd}< <("$bin" status-feed --turn-dir $_cli_agent_turn_dir </dev/null 2>/dev/null) || return 0
+  _cli_agent_feed_fd=$fd
+  _cli_agent_feed_buf="" _cli_agent_feed_got=0
+  zle -F $fd _cli_agent_feed_handler
+  return 0
+}
+
+_cli_agent_feed_stop() {
+  emulate -L zsh
+  local -i fd=_cli_agent_feed_fd
+  (( fd )) || return 0
+  _cli_agent_feed_fd=0 _cli_agent_feed_buf=""
+  zle -F -d $fd 2>/dev/null
+  exec {fd}<&-
+  return 0
+}
+
+# zle -F handler: read what the feed has printed, keep the last line, redraw.
+_cli_agent_feed_handler() {
+  emulate -L zsh
+  local -i fd=$1 rc eof=0 changed=0
+  local chunk
+  [[ $fd == $_cli_agent_feed_fd ]] || { zle -F -d $fd 2>/dev/null; return 0 }
+  [[ -n ${2-} ]] && eof=1   # hup, err
+  while :; do
+    sysread -i $fd -t 0 chunk 2>/dev/null; rc=$?
+    if (( rc == 0 )); then _cli_agent_feed_buf+=$chunk
+    elif (( rc == 5 )); then eof=1; break
+    else break
+    fi
+  done
+  if [[ $_cli_agent_feed_buf == *$'\n'* ]]; then
+    local complete=${_cli_agent_feed_buf%$'\n'*}
+    _cli_agent_feed_buf=${_cli_agent_feed_buf##*$'\n'}
+    local -a f=("${(@ps:\t:)${complete##*$'\n'}}")
+    _cli_agent_sl_state=$f[1]
+    _cli_agent_sl_elapsed=${f[2]:-0}
+    _cli_agent_sl_step=$f[3]
+    _cli_agent_sl_exit=${f[4]:-0}
+    (( _cli_agent_sl_frame++ ))
+    _cli_agent_feed_got=1
+    changed=1
+    if [[ $f[1] == ended ]]; then
+      [[ $_cli_agent_bgstate == background ]] && _cli_agent_bgstate=ready
+      eof=1
+    fi
+  fi
+  if (( eof )); then
+    # no line at all: a binary without the command; do not start it again
+    (( _cli_agent_feed_got )) || _cli_agent_feed_failed=1
+    _cli_agent_feed_stop
+  fi
+  (( changed )) || return 0
+  # A completion listing or another plugin's `zle -M` message is on screen
+  # when the last widget that ran made one: it wins (a redraw would wipe
+  # it); the line comes back with the next key.
+  local lw=$_cli_agent_last_w
+  [[ -n $lw && $lw == $_cli_agent_msg_w ]] && return 0
+  [[ $lw == *(complet|list|menu|expand|correct|approximate)* ]] && return 0
+  zle _cli_agent_sl_redraw 2>/dev/null
+  return 0
+}
+
 # The shell is going away (not `exec`): stop the turn, drop its output. The
 # turn also stops by itself when its parent is gone (core).
 _cli_agent_zshexit() {
   emulate -L zsh
+  _cli_agent_feed_stop
   [[ -n $_cli_agent_bgstate ]] || return 0
   if _cli_agent_turn_status && [[ $_cli_agent_ts_state != ended && -n $_cli_agent_ts_pid ]]; then
     local pid=$_cli_agent_ts_pid i
@@ -798,6 +1037,7 @@ _cli_agent_run() {
   local bin REPLY
   _cli_agent_bin; bin=$REPLY
   CURSOR=$#BUFFER
+  [[ -n $_cli_agent_sl_part ]] && _cli_agent_sl_strip
   zle -I   # leave the line on screen, move below it, restore the tty modes
   # Empty the line now (zle -I has drawn it): if the command is stopped
   # (Ctrl+Z), zsh leaves the widget early and would run the line (spec §4).
@@ -943,10 +1183,12 @@ _cli_agent_accept_and_infer_next_history() { _cli_agent_accept _cli_agent_orig_a
     zle -N $w _cli_agent_$u
   done
   zle -N _cli_agent_eof
+  zle -N _cli_agent_sl_redraw
   add-zsh-hook zshexit _cli_agent_zshexit
   autoload -Uz add-zle-hook-widget
   add-zle-hook-widget line-init _cli_agent_line_init
   add-zle-hook-widget line-pre-redraw _cli_agent_pre_redraw
+  add-zle-hook-widget line-finish _cli_agent_line_finish
   for km in emacs viins vicmd; do
     bindkey -M $km -- ${CLI_AGENT_KEY_TOGGLE:-'^@'} cli-agent-toggle
   done

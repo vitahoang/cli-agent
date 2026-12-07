@@ -34,7 +34,7 @@ t_start() {
   cat > $DIR/.zshrc <<EOF
 PS1='PROMPT> '
 HISTFILE=$DIR/zhist HISTSIZE=100 SAVEHIST=100
-_t_show() { zle -M "SHOW PD<\$PREDISPLAY> BUF<\$BUFFER> RH<\${(j:|:)region_highlight}> HL<\${ZSH_HIGHLIGHT_HIGHLIGHTERS-unset}> AS<\${+_ZSH_AUTOSUGGEST_DISABLED}> END" }
+_t_show() { zle -M "SHOW PD<\$PREDISPLAY> BUF<\$BUFFER> RH<\${(j:|:)region_highlight}> HL<\${ZSH_HIGHLIGHT_HIGHLIGHTERS-unset}> AS<\${+_ZSH_AUTOSUGGEST_DISABLED}> PO<\$POSTDISPLAY> END" }
 zle -N _t_show
 bindkey -M emacs '^Xs' _t_show; bindkey -M viins '^Xs' _t_show; bindkey -M vicmd '^Xs' _t_show
 $before
@@ -56,7 +56,7 @@ EOF
 
 
 # t_show: ask the test widget for the zle state, put the fields in SHOW_*.
-typeset -g SHOW_PD SHOW_BUF SHOW_RH SHOW_HL SHOW_AS
+typeset -g SHOW_PD SHOW_BUF SHOW_RH SHOW_HL SHOW_AS SHOW_PO
 t_show() {
   t_send $K_SHOW
   t_expect "SHOW PD<" || return 1
@@ -66,7 +66,8 @@ t_show() {
   s=${s#*> BUF<}; SHOW_BUF=${s%%> RH<*}
   s=${s#*> RH<};  SHOW_RH=${s%%> HL<*}
   s=${s#*> HL<};  SHOW_HL=${s%%> AS<*}
-  s=${s#*> AS<};  SHOW_AS=${s%>}
+  s=${s#*> AS<};  SHOW_AS=${s%%> PO<*}
+  s=${s#*> PO<};  SHOW_PO=${s%>}
 }
 
 # t_pd <marker>: the marker (PREDISPLAY minus its trailing space) is <marker>.
@@ -1236,6 +1237,311 @@ test_bg_ask_flags() {
   contains "$f" "--parent " || return 1
   contains "$f" "--tty /dev/" || return 1
   log_has "$ASK | manual | msg=hello" || return 1
+}
+
+
+# ---- the status line (spec §4.2, §7.16; T5) -------------------------------------
+
+typeset -g DOT=' · '
+# t_step <text>: what the fake turn is "doing" (its feed prints it).
+t_step() { print -rn -- $1 > $DIR/state/step }
+# t_feeds: the number of status-feed processes of this test's shell.
+t_feeds() { REPLY=$(pgrep -fc "status-feed --turn-dir $DIR/" 2>/dev/null); REPLY=${REPLY:-0} }
+t_wait_feeds() { # <count>: wait until that many feeds run
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )); do
+    t_feeds; (( REPLY == $1 )) && return 0; zselect -t 5
+  done
+  REASON="$REPLY status-feed process(es), want $1"; return 1
+}
+
+# zle redraws only the cells that changed, so a line that is already on
+# screen is not sent again: t_po waits (through the zle state) until
+# POSTDISPLAY holds <text>, t_drawn until <text> has been sent to the terminal.
+t_po() {
+  local deadline=$(( EPOCHREALTIME + TIMEOUT ))
+  while (( EPOCHREALTIME < deadline )); do
+    t_show || return 1
+    [[ $SHOW_PO == *"$1"* ]] && return 0
+    zselect -t 5
+  done
+  REASON="POSTDISPLAY never held ${(qqqq)1}; last: ${(qqqq)SHOW_PO}"; return 1
+}
+t_drawn() {
+  local deadline=$(( EPOCHREALTIME + TIMEOUT )) chunk
+  while (( EPOCHREALTIME < deadline )); do
+    while zpty -rt $PTY chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
+    _t_clean $RAW
+    [[ $REPLY == *"$1"* ]] && return 0
+    zselect -t 5
+  done
+  REASON="never drew ${(qqqq)1}"; return 1
+}
+
+test_status_line_appears_and_updates() {
+  t_start || return 1
+  t_bg || return 1
+  t_step "thinking"
+  t_po "agent${DOT}0:" || return 1
+  t_drawn "agent" || return 1
+  t_step "Bash: npm test"
+  t_po "Bash: npm test" || return 1
+  t_drawn "Bash:" || return 1
+  contains "$SHOW_PO" $'\n' "drawn on its own row" || return 1
+  contains "$SHOW_PO" "agent${DOT}" || return 1
+  contains "$SHOW_PO" "${DOT}Bash: npm test" || return 1
+  [[ $SHOW_PO == $'\n'[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]* ]] || { REASON="no spinner in ${(qqqq)SHOW_PO}"; return 1 }
+  contains "$SHOW_RH" "fg=8" "dim highlight" || return 1
+  is "$SHOW_BUF" "" "the buffer is untouched" || return 1
+  # the shell still works under it
+  t_line 'print AT$((1+1))PROMPT'; t_expect AT2PROMPT || return 1
+}
+
+test_status_line_spinner_advances() {
+  t_start || return 1
+  t_bg || return 1
+  t_step "same step all along"
+  t_po "same step all along" || return 1
+  local -A seen
+  integer i
+  for (( i = 0; i < 12; i++ )); do
+    t_show || return 1
+    local f=${${SHOW_PO#$'\n'}[1]}
+    seen[$f]=1
+    zselect -t 12
+  done
+  (( $#seen >= 3 )) || { REASON="spinner frames seen: ${(k)seen}"; return 1 }
+}
+
+test_status_line_waiting_text() {
+  t_start || return 1
+  t_bg || return 1
+  t_step "waiting for another tab"
+  t_po "agent${DOT}waiting for another tab" || return 1
+  t_drawn "waiting for another tab" || return 1
+  lacks "$SHOW_PO" "agent${DOT}0:" "no elapsed time while waiting" || return 1
+}
+
+test_status_line_ready_while_idle() {
+  t_start || return 1
+  t_bg || return 1
+  t_po "agent${DOT}" || return 1
+  t_release
+  # nobody presses a key: the feed's ended line makes it ready and redraws
+  t_po "✓ reply ready · Ctrl+Space" || return 1
+  t_drawn "✓" || return 1
+  lacks "$SHOW_PO" "agent${DOT}" || return 1
+  # ready for real: Ctrl+Space prints the unseen output
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PO" "" "the line is gone after the replay" || return 1
+  t_wait_feeds 0 || return 1
+}
+
+test_status_line_stopped_on_error() {
+  t_start || return 1
+  t_bg streamfail || return 1
+  t_po "agent${DOT}" || return 1
+  t_release
+  t_po "✗ agent stopped · Ctrl+Space" || return 1
+  t_drawn "✗" || return 1
+  t_send $K_TOGGLE
+  t_expect PART2 || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_show || return 1
+  is "$SHOW_PO" "" || return 1
+}
+
+test_status_line_ready_survives_next_prompt() {
+  t_start || return 1
+  t_bg || return 1
+  t_release
+  t_po "✓ reply ready · Ctrl+Space" || return 1
+  t_line 'print AT$((1+1))PROMPT'; t_expect AT2PROMPT || return 1
+  t_expect "PROMPT> " || return 1
+  t_show || return 1
+  contains "$SHOW_PO" "✓ reply ready · Ctrl+Space" "still there at the next prompt" || return 1
+}
+
+test_status_line_shows_the_toggle_key_in_use() {
+  t_start "" "" CLI_AGENT_KEY_TOGGLE='^T' || return 1
+  t_send $'\x14'; t_expect "$MARK_MANUAL" || return 1
+  t_line stream; t_expect PART1 || return 1
+  t_send $'\x14'; t_expect "PROMPT> " || return 1
+  t_release
+  t_po "✓ reply ready · Ctrl+T" || return 1
+  t_drawn "✓" || return 1
+}
+
+test_key_label() {
+  t_start || return 1
+  t_line 'for k in "^@" "^T" "^[x" "\C-o" "" "^[[5~" "\M-b"; do _cli_agent_key_label $k; print -rn -- "[$REPLY]"; done; print END'
+  t_expect "[Ctrl+Space][Ctrl+T][Alt+x][Ctrl+O][Ctrl+Space][^[[5~][Alt+b]END" || return 1
+}
+
+test_status_line_multiline_buffer() {
+  t_start || return 1
+  t_bg || return 1
+  t_send 'echo one'; t_send $'\x16\n'; t_send 'echo two'
+  t_step "step after typing"
+  t_po "step after typing" || return 1
+  is "$SHOW_BUF" $'echo one\necho two' "multi-line buffer" || return 1
+  [[ $SHOW_PO == $'\n'*"${DOT}step after typing" ]] || { REASON="POSTDISPLAY ${(qqqq)SHOW_PO}"; return 1 }
+  # the line runs as typed, and no status text leaks into it
+  t_send $K_ENTER
+  t_expect "one" || return 1
+  t_sync
+}
+
+test_status_line_with_rprompt_and_vi_mode() {
+  t_start "RPROMPT=RRRR" "bindkey -v; KEYTIMEOUT=1" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line stream; t_expect PART1 || return 1
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  t_step "vi step"
+  t_po "vi step" || return 1
+  t_send $K_ESC; zselect -t 15   # vicmd
+  t_step "vicmd step"
+  t_po "vicmd step" || return 1
+}
+
+# Spec §7.16: another plugin's autosuggestion (POSTDISPLAY) stays, ours comes after.
+typeset -g SUGG_RC='
+_t_self_insert() { zle .self-insert; POSTDISPLAY="-SUGG" }
+zle -N self-insert _t_self_insert
+_zsh_autosuggest_accept() { BUFFER+=$POSTDISPLAY; CURSOR=$#BUFFER; POSTDISPLAY="" }
+zle -N t-accept _zsh_autosuggest_accept
+bindkey -M emacs "^F" t-accept'
+test_status_line_keeps_other_postdisplay() {
+  t_start "" "$SUGG_RC" || return 1
+  t_bg || return 1
+  t_send x
+  t_step "with suggestion"
+  t_po "with suggestion" || return 1
+  [[ $SHOW_PO == "-SUGG"$'\n'*"${DOT}with suggestion" ]] || { REASON="POSTDISPLAY ${(qqqq)SHOW_PO}"; return 1 }
+  # accepting the suggestion must not take our line into the buffer
+  t_send $'\x06'
+  t_show || return 1
+  is "$SHOW_BUF" "x-SUGG" "buffer after accepting" || return 1
+  contains "$SHOW_PO" "agent${DOT}" "our line is back" || return 1
+}
+
+test_status_line_keeps_marker_and_highlighting() {
+  t_start "" '
+_t_hl() { region_highlight+=("0 2 fg=green memo=t-syntax") }
+add-zle-hook-widget line-pre-redraw _t_hl
+_t_on() { _cli_agent_on=1; _cli_agent_marker }
+zle -N _t_on; bindkey -M emacs "^Xm" _t_on' || return 1
+  t_bg || return 1
+  t_send 'echo hi'
+  t_step "coexist"
+  t_po "coexist" || return 1
+  t_send $'\x18m'
+  t_show || return 1
+  contains "$SHOW_RH" "fg=green memo=t-syntax" "the other highlighter's region" || return 1
+  contains "$SHOW_RH" "fg=8" "our dim region" || return 1
+  contains "$SHOW_RH" "memo=cli-agent" "the marker's region" || return 1
+  contains "$SHOW_PD" "✦ claude" "the marker" || return 1
+  contains "$SHOW_PO" "coexist" || return 1
+}
+
+typeset -g SPIN='[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]'
+test_status_line_other_message_wins() {
+  t_start "" '_t_msg() { zle -M "OTHERMSG" }; zle -N _t_msg; bindkey -M emacs "^Xn" _t_msg' || return 1
+  t_bg || return 1
+  t_step "before msg"; t_po "before msg" || return 1
+  t_send $'\x18n'; t_expect OTHERMSG || return 1
+  RAW=""
+  t_step "after msg"
+  zselect -t 40   # many feed lines go by
+  t_alive
+  [[ $RAW != *$~SPIN* && $RAW != *$'\e[J'* ]] || { REASON="the feed redrew over a message: ${(qqqq)RAW[1,200]}"; return 1 }
+  t_send ' '      # the next key: the message goes, the line is back
+  t_po "after msg" || return 1
+  zselect -t 20; t_alive
+  [[ $RAW == *$~SPIN* ]] || { REASON="the line did not come back"; return 1 }
+}
+
+# A completion listing wins the same way.
+test_status_line_completion_list_wins() {
+  t_start || return 1
+  mkdir -p $DIR/c; : > $DIR/c/aa1; : > $DIR/c/aa2
+  t_line "cd ${(q)DIR}/c"; t_expect "PROMPT> " || return 1
+  t_bg || return 1
+  t_send 'echo aa'; t_send $'\t'
+  t_expect "aa1" || return 1
+  RAW=""
+  t_step "after list"
+  zselect -t 40
+  t_alive
+  [[ $RAW != *$~SPIN* && $RAW != *$'\e[J'* ]] || { REASON="the feed redrew over the list: ${(qqqq)RAW[1,200]}"; return 1 }
+  t_send x
+  t_drawn "after list" || return 1
+}
+
+# The real zsh-autosuggestions (when installed): its suggestion stays, ours is
+# after it, and accepting the suggestion does not take our line into the buffer.
+test_status_line_with_real_autosuggestions() {
+  local as=$REAL_HOME/.oh-my-zsh/custom/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
+  if [[ ! -r $as ]]; then
+    print -- "     (zsh-autosuggestions not installed, skipped)"
+    return 0
+  fi
+  t_start "source ${(q)as}" || return 1
+  t_line 'echo suggested-text-$((1+1))'; t_expect "suggested-text-2" || return 1
+  t_expect "PROMPT> " || return 1
+  t_bg || return 1
+  t_send 'echo sugg'; zselect -t 20   # (it fetches when no key is queued)
+  t_step "next to the suggestion"
+  t_po "next to the suggestion" || return 1
+  t_show || return 1
+  [[ $SHOW_PO == "ested-text-\$((1+1))"$'\n'*"next to the suggestion" ]] || { REASON="POSTDISPLAY ${(qqqq)SHOW_PO}"; return 1 }
+  t_send $'\e[C'   # right arrow: accept
+  t_show || return 1
+  is "$SHOW_BUF" 'echo suggested-text-$((1+1))' "buffer after accepting" || return 1
+  contains "$SHOW_PO" "agent${DOT}" "our line is back" || return 1
+  lacks "$SHOW_BUF" "agent" || return 1
+}
+
+test_status_line_no_feed_without_turn() {
+  t_start || return 1
+  t_feeds; is "$REPLY" 0 "feeds at start" || return 1
+  log_none 'status-feed*' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  t_expect "PROMPT> $MARK_MANUAL" || return 1
+  t_feeds; is "$REPLY" 0 "feeds after a foreground-ish turn" || return 1
+  log_none 'status-feed*' || return 1
+}
+
+test_status_line_feed_lifecycle() {
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  # watching again: no feed
+  t_send $K_TOGGLE; zselect -t 20
+  t_wait_feeds 0 || return 1
+  # and back to the background: one again, still just one
+  t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
+  t_wait_feeds 1 || return 1
+  t_release
+  t_po "✓ reply ready" || return 1
+  t_wait_feeds 0 || return 1   # it ended by itself
+  t_line exit
+  t_wait_dead || return 1
+}
+
+test_status_line_feed_stops_on_exit() {
+  t_start || return 1
+  t_bg || return 1
+  t_wait_feeds 1 || return 1
+  t_line exit; t_expect "exit again to stop it" || return 1
+  t_line exit
+  t_wait_dead || return 1
+  t_wait_feeds 0 || return 1
 }
 
 # ---- runner ---------------------------------------------------------------------

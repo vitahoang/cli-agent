@@ -20,10 +20,15 @@
 #                       reads the tty raw: the key (default NUL) detaches (exit
 #                       10), Ctrl+C is SIGINT to the turn, other keys are
 #                       discarded; when the turn ends it exits with its code.
+#   status-feed --turn-dir D
+#                       like the real one: a line "state<TAB>elapsed<TAB>step<TAB>
+#                       exit" about every 50 ms (the step is the content of the
+#                       file $XDG_STATE_HOME/step when there is one), until the
+#                       turn ended or the folder is gone.
 # Turn messages: "stream" prints PART1, waits for the file $FAKE_RELEASE
 # (default $XDG_STATE_HOME/release), then PART2 and DONE.
 emulate -R zsh
-zmodload zsh/zselect zsh/system zsh/files
+zmodload zsh/zselect zsh/system zsh/files zsh/datetime
 
 local -a fields=()
 local turndir="" parent="" msg="" key=$'\0' pid="" semantic=0
@@ -52,7 +57,7 @@ print -r -- ${(pj:\x1f:)fields} >> ${FAKE_LOG:?}
 emit() { if [[ -n $turndir ]]; then print -r -- $1 >> $turndir/out; else print -r -- $1; fi }
 set_status() { # state exit
   [[ -n $turndir ]] || return 0
-  print -r -- '{"pid":'$$',"id":1,"state":"'$1'","started":0,"step":"","exit":'$2',"detached":false}' > $turndir/status.tmp
+  print -r -- '{"pid":'$$',"id":1,"state":"'$1'","started":'$EPOCHSECONDS',"step":"","exit":'$2',"detached":false}' > $turndir/status.tmp
   zf_mv -f $turndir/status.tmp $turndir/status.json
 }
 finish() { set_status ended $1; exit $1 }
@@ -112,6 +117,7 @@ case $cmd in
       emit PART1
       for (( i = 0; i < 200; i++ )); do [[ -e $rel ]] && break; nap; done
       emit PART2
+      [[ $msg == streamfail ]] && finish 2
       if [[ $msg == stream2 ]]; then
         for (( i = 0; i < 200; i++ )); do [[ -e ${rel}2 ]] && break; nap; done
         emit PART3
@@ -122,6 +128,20 @@ case $cmd in
     emit "REPLY:$msg"
     emit "LINE2"
     finish 0 ;;
+  status-feed)
+    local d=${@[3]} sj st stp ex started
+    while [[ -d $d ]]; do
+      if [[ -r $d/status.json ]]; then
+        sj=$(<$d/status.json); st="" ex=0 started=$EPOCHSECONDS stp=""
+        [[ $sj =~ '"state":"([a-z]+)"' ]] && st=$match[1]
+        [[ $sj =~ '"exit":([0-9]+)' ]] && ex=$match[1]
+        [[ $sj =~ '"started":([0-9]+)' ]] && started=$match[1]
+        [[ -r ${XDG_STATE_HOME:-/tmp}/step ]] && stp=$(<${XDG_STATE_HOME:-/tmp}/step)
+        print -r -- "$st"$'\t'$(( EPOCHSECONDS - started ))$'\t'"$stp"$'\t'$ex || exit 0
+        [[ $st == ended ]] && exit 0
+      fi
+      zselect -t 5
+    done ;;
   attach)
     exec </dev/tty   # like the real attach: the controlling terminal
     local dir=""
