@@ -1,6 +1,6 @@
 # Background turns — design
 
-Status: draft for approval. Date: 2026-12-07.
+Status: approved. Date: 2026-12-07.
 Tags: **[user]** = decided by the user; **[mine]** = my call, open to change; **[builder]** = left to whoever builds it.
 
 ## 1. Intent
@@ -169,7 +169,7 @@ All of these are **[mine]** unless tagged otherwise.
 ### Exit, notification and herdr
 
 18. **`exec zsh` is not "closing the tab"** (see 4). A nested zsh is a separate tab id.
-19. **`exit` with a running background turn:** see the open question in 8.
+19. **`exit` with a running background turn:** see 8.
 20. **The notification is sent when a turn ends while its tab is in the background,** even if the user is at the prompt.
     - It is sent only to terminals known to show it (the same detection as the OSC 133 marks: Ghostty, kitty, iTerm2, WezTerm, VS Code), unless the config sets `render.notify = "on"` or `"off"` (default `"auto"`).
 21. **herdr:** the turn process reports working, then idle when the turn ends, as today. An unseen reply is still idle.
@@ -183,9 +183,11 @@ All of these are **[mine]** unless tagged otherwise.
     - background → ready → replay with the real binary, cross-tab waiting, tab close and notification are e2e tests;
     - the fake claude may be extended, e.g. with tool-call events, to test step names.
 
-## 8. Open question for the user
+## 8. Exit with a running background turn [user]
 
-**`exit` while a turn runs in the background:** should it warn first, the way zsh warns about running jobs? With a warning, the first `exit` prints `agent turn running; exit again to stop it`, and a second `exit` stops it. Recommended. Without one, the turn stops silently.
+The user approved the recommendation:
+- The first `exit` (or Ctrl+D at an empty prompt) prints `agent turn running; exit again to stop it` and does not exit.
+- A second `exit` stops the turn and exits.
 
 ## 9. Glossary
 
