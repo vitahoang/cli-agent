@@ -14,9 +14,10 @@
 //
 // # status.json
 //
-// {"pid":N,"state":"waiting|running|ended","started":UNIXSECS,"step":"…",
-// "exit":N,"detached":bool}. pid is the turn process (what Ctrl+C is sent
-// to), started its start time, step the current step in words (render.Stepper),
+// {"pid":N,"id":N,"state":"waiting|running|ended","started":UNIXSECS,
+// "step":"…","exit":N,"detached":bool}. pid is the turn process (what Ctrl+C
+// is sent to), id the turn's id (see below), started its start time, step the
+// current step in words (render.Stepper),
 // exit the turn's exit code once state is "ended" (0 before), detached whether
 // the user sent the turn to the background. Two processes write the file:
 // the turn (state, step, exit) and attach (detached). Both go through Update,
@@ -29,13 +30,13 @@
 // of bytes the turn has written since it started. They only ever grow, and a
 // cap never renumbers them.
 //
-// The file is a 16 byte header (a magic and the logical offset "base" of the
-// first body byte) followed by the body. Until the output reaches MaxOut
+// The file is a 24 byte header (a magic, the logical offset "base" of the
+// first body byte and the id of the turn that wrote it) followed by the body. Until the output reaches MaxOut
 // bytes base is 0 and the body is the whole output. When a write would take
 // the body past MaxOut, the writer rewrites the file (a temp file, renamed
 // over out, so a reader sees the old or the new file) keeping only the
-// newest MaxOut/2 bytes, moved forward to a line boundary, and raises base by
-// what it dropped. So the body never exceeds MaxOut, a rewrite happens at
+// newest MaxOut/2 bytes (exactly: no line alignment, so an up-to-date reader
+// never misses a byte it has not seen) and raises base by what it dropped. So the body never exceeds MaxOut, a rewrite happens at
 // most once per MaxOut/2 bytes written, and the oldest output goes first.
 //
 // A reader asks for the output from a logical offset (Dir.ReadOut). When the
@@ -43,12 +44,16 @@
 // body from base with a dim "… earlier output dropped" line in front
 // (Chunk.Dropped). A reader that is up to date never sees the line. Chunk.Next
 // is the logical offset after the bytes returned, to be passed back as the
-// next "seen". Readers open the file once and read it through that one
+// next "seen".
+//
+// A turn id (the start time in ns, written to status.json before out is
+// replaced, and kept in out's header) tells a reader whether its "seen" belongs
+// to the turn now in the folder: ReadOut(seen, id, …) with another id replays
+// from the start. An offset past the end does the same. Readers open the file once and read it through that one
 // handle, so a rewrite in between cannot mix two versions.
 package turnfile
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -73,7 +78,7 @@ const (
 	lockName   = "status.lock"
 
 	magic     = "CAOUT01\n"
-	headerLen = len(magic) + 8
+	headerLen = len(magic) + 16
 )
 
 // State is where a turn is in its life.
@@ -92,6 +97,7 @@ const (
 // Status is the content of status.json.
 type Status struct {
 	PID      int    `json:"pid"`
+	ID       int64  `json:"id"` // the turn's id: its start time in ns
 	State    State  `json:"state"`
 	Started  int64  `json:"started"` // Unix seconds
 	Step     string `json:"step"`
@@ -185,6 +191,7 @@ func (d *Dir) lock() (func(), error) {
 type OutWriter struct {
 	d    *Dir
 	cap  int
+	id   int64
 	mu   sync.Mutex
 	f    *os.File
 	base int64 // logical offset of the first body byte
@@ -193,13 +200,14 @@ type OutWriter struct {
 
 // CreateOut starts a new out (an existing one is replaced), 0600, capped at
 // MaxOut. A symlink in its place is refused.
-func (d *Dir) CreateOut() (*OutWriter, error) { return d.createOut(MaxOut) }
+// id is the turn's id (Status.ID), kept in the header.
+func (d *Dir) CreateOut(id int64) (*OutWriter, error) { return d.createOut(MaxOut, id) }
 
-func (d *Dir) createOut(limit int) (*OutWriter, error) {
+func (d *Dir) createOut(limit int, id int64) (*OutWriter, error) {
 	if fi, err := os.Lstat(d.OutPath()); err == nil && !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", d.OutPath())
 	}
-	w := &OutWriter{d: d, cap: limit}
+	w := &OutWriter{d: d, cap: limit, id: id}
 	if err := w.rewrite(0, nil); err != nil {
 		return nil, err
 	}
@@ -207,20 +215,27 @@ func (d *Dir) createOut(limit int) (*OutWriter, error) {
 }
 
 // rewrite replaces out by a file with the given base and body, through a
-// temp file and a rename, and reopens it for appending.
+// temp file and a rename, and reopens it for appending. The old handle is
+// closed first: Windows cannot rename over a file that is open.
 func (w *OutWriter) rewrite(base int64, body []byte) error {
 	var h [headerLen]byte
 	copy(h[:], magic)
 	binary.BigEndian.PutUint64(h[len(magic):], uint64(base))
-	if err := envtab.WriteAtomic(w.d.path, outName, append(h[:], body...)); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(w.d.OutPath(), os.O_RDWR|os.O_APPEND|noFollow, 0o600)
-	if err != nil {
-		return err
-	}
+	binary.BigEndian.PutUint64(h[len(magic)+8:], uint64(w.id))
 	if w.f != nil {
 		w.f.Close()
+		w.f = nil
+	}
+	werr := envtab.WriteAtomic(w.d.path, outName, append(h[:], body...))
+	f, err := os.OpenFile(w.d.OutPath(), os.O_RDWR|os.O_APPEND|noFollow, 0o600)
+	if werr != nil {
+		if err == nil {
+			w.f = f // the old file stays as it was; keep writing to it
+		}
+		return werr
+	}
+	if err != nil {
+		return err
 	}
 	w.f, w.base, w.size = f, base, int64(len(body))
 	return nil
@@ -256,9 +271,6 @@ func (w *OutWriter) Write(p []byte) (int, error) {
 		tail = p[len(p)-keep:]
 	}
 	end := w.base + w.size + int64(len(p))
-	if i := bytes.IndexByte(tail, '\n'); i >= 0 && i < len(tail)-1 {
-		tail = tail[i+1:] // start on a line boundary
-	}
 	if err := w.rewrite(end-int64(len(tail)), tail); err != nil {
 		return 0, err
 	}
@@ -288,13 +300,15 @@ type Chunk struct {
 	// Dropped: output between the requested offset and the oldest byte still
 	// kept was dropped by the cap.
 	Dropped bool
+	TurnID  int64
 }
 
 // ReadOut returns the output from logical offset seen to the end of out as it
 // is now. color says whether the drop line is dimmed. A missing out is empty.
-// An offset past the end (a stale one, from an earlier turn) replays from the
-// start of what is kept.
-func (d *Dir) ReadOut(seen int64, color bool) (Chunk, error) {
+// turnID is the id of the turn seen belongs to (0: unknown, trust seen). An
+// offset past the end, or one of another turn, replays from the start of what
+// is kept.
+func (d *Dir) ReadOut(seen, turnID int64, color bool) (Chunk, error) {
 	f, err := os.OpenFile(d.OutPath(), os.O_RDONLY|noFollow, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return Chunk{Next: seen}, nil
@@ -307,9 +321,6 @@ func (d *Dir) ReadOut(seen int64, color bool) (Chunk, error) {
 	if err != nil {
 		return Chunk{}, err
 	}
-	if fi.Size() < int64(headerLen) {
-		return Chunk{Next: seen}, nil // just created
-	}
 	var h [headerLen]byte
 	if _, err := f.ReadAt(h[:], 0); err != nil {
 		return Chunk{}, err
@@ -318,12 +329,12 @@ func (d *Dir) ReadOut(seen int64, color bool) (Chunk, error) {
 		return Chunk{}, fmt.Errorf("%s is not a turn output file", d.OutPath())
 	}
 	base := int64(binary.BigEndian.Uint64(h[len(magic):]))
-	body := fi.Size() - int64(headerLen)
-	end := base + body
-	if seen > end {
-		seen = base
+	id := int64(binary.BigEndian.Uint64(h[len(magic)+8:]))
+	end := base + fi.Size() - int64(headerLen)
+	if seen > end || (turnID != 0 && turnID != id) {
+		seen = 0 // not this turn's offset: replay what is kept
 	}
-	c := Chunk{Next: end, Dropped: seen < base}
+	c := Chunk{Next: end, Dropped: seen < base, TurnID: id}
 	if c.Dropped {
 		notice := DropNotice + "\n"
 		if color {

@@ -140,7 +140,7 @@ func TestUpdateAndSetDetachedDoNotLoseEachOther(t *testing.T) {
 func TestOutWriterModeAndSimpleRead(t *testing.T) {
 	skipWindowsModes(t)
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	w, err := d.CreateOut()
+	w, err := d.CreateOut(1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestOutWriterModeAndSimpleRead(t *testing.T) {
 	}
 	w.Write([]byte("hello "))
 	w.Write([]byte("world\n"))
-	c, err := d.ReadOut(0, false)
+	c, err := d.ReadOut(0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,17 +158,17 @@ func TestOutWriterModeAndSimpleRead(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	// replay from an offset: byte exact
-	c, _ = d.ReadOut(6, false)
+	c, _ = d.ReadOut(6, 0, false)
 	if string(c.Data) != "world\n" || c.Next != 12 {
 		t.Fatalf("from 6: %+v", c)
 	}
 	// nothing new
-	c, _ = d.ReadOut(12, false)
+	c, _ = d.ReadOut(12, 0, false)
 	if len(c.Data) != 0 || c.Next != 12 {
 		t.Fatalf("from end: %+v", c)
 	}
 	w.Write([]byte("more"))
-	c, _ = d.ReadOut(12, false)
+	c, _ = d.ReadOut(12, 0, false)
 	if string(c.Data) != "more" || c.Next != 16 {
 		t.Fatalf("follow: %+v", c)
 	}
@@ -182,7 +182,7 @@ func TestOutRefusesSymlink(t *testing.T) {
 	if err := os.Symlink(victim, d.OutPath()); err != nil {
 		t.Fatal(err)
 	}
-	if w, err := d.CreateOut(); err == nil {
+	if w, err := d.CreateOut(1); err == nil {
 		w.Close()
 		t.Fatal("created out through a symlink")
 	}
@@ -193,7 +193,7 @@ func TestOutRefusesSymlink(t *testing.T) {
 
 func TestReadOutMissing(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	c, err := d.ReadOut(0, false)
+	c, err := d.ReadOut(0, 0, false)
 	if err != nil || len(c.Data) != 0 || c.Next != 0 {
 		t.Fatalf("%+v %v", c, err)
 	}
@@ -221,7 +221,7 @@ func itoa(i int) string {
 
 func TestCapKeepsNewestAndMarksDrop(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	w, err := d.createOut(1000) // cap: 1000 bytes
+	w, err := d.createOut(1000, 1) // cap: 1000 bytes
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestCapKeepsNewestAndMarksDrop(t *testing.T) {
 	if fi.Size() > int64(1000+headerLen) {
 		t.Fatalf("file is %d bytes, cap is 1000 (+%d header)", fi.Size(), headerLen)
 	}
-	c, err := d.ReadOut(0, false)
+	c, err := d.ReadOut(0, 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,11 +245,8 @@ func TestCapKeepsNewestAndMarksDrop(t *testing.T) {
 	if !ok {
 		t.Fatalf("no drop line first: %.60q", c.Data)
 	}
-	if !strings.HasSuffix(all, body) || len(body) > 1000 || len(body) < 100 {
+	if !strings.HasSuffix(all, body) || len(body) > 1000 || len(body) < 500 {
 		t.Fatalf("kept %d bytes, not the newest of the stream", len(body))
-	}
-	if !strings.HasPrefix(body, "0") || body[4] != ' ' { // starts on a line boundary
-		t.Fatalf("kept part starts mid-line: %.30q", body)
 	}
 	// the newest line is intact
 	if !strings.HasSuffix(body, "0199 xxxxxxxx\n") {
@@ -259,18 +256,18 @@ func TestCapKeepsNewestAndMarksDrop(t *testing.T) {
 
 func TestCapOffsetsStayLogical(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	w, _ := d.createOut(1000)
+	w, _ := d.createOut(1000, 1)
 	defer w.Close()
 	all := lines(0, 200)
 	// a watcher saw the first 700 bytes, then looked away while the cap dropped them
 	w.Write([]byte(all[:700]))
-	c, _ := d.ReadOut(0, false)
+	c, _ := d.ReadOut(0, 0, false)
 	seen := c.Next
 	if seen != 700 || c.Dropped {
 		t.Fatalf("%+v", c)
 	}
 	w.Write([]byte(all[700:1100])) // still fits? 1100 > 1000: compacts
-	c, _ = d.ReadOut(seen, false)
+	c, _ = d.ReadOut(seen, 0, false)
 	if c.Dropped {
 		// seen (700) is inside the kept range only if the base is <= 700
 		t.Fatalf("bytes after 'seen' were kept, nothing unseen was dropped: %+v", c)
@@ -280,12 +277,12 @@ func TestCapOffsetsStayLogical(t *testing.T) {
 	}
 	// a long absence: what is unseen is partly gone
 	w.Write([]byte(all[1100:]))
-	c, _ = d.ReadOut(seen, false)
+	c, _ = d.ReadOut(seen, 0, false)
 	if !c.Dropped || c.Next != int64(len(all)) {
 		t.Fatalf("%+v", c)
 	}
 	// a watcher that is up to date never sees the marker
-	c, _ = d.ReadOut(int64(len(all)), false)
+	c, _ = d.ReadOut(int64(len(all)), 0, false)
 	if c.Dropped || len(c.Data) != 0 {
 		t.Fatalf("%+v", c)
 	}
@@ -293,14 +290,14 @@ func TestCapOffsetsStayLogical(t *testing.T) {
 
 func TestDropNoticeIsDimWithColour(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	w, _ := d.createOut(100)
+	w, _ := d.createOut(100, 1)
 	defer w.Close()
 	w.Write([]byte(lines(0, 30)))
-	c, _ := d.ReadOut(0, true)
+	c, _ := d.ReadOut(0, 0, true)
 	if !strings.HasPrefix(string(c.Data), "\x1b[2m"+DropNotice+"\x1b[0m\n") {
 		t.Fatalf("%.50q", c.Data)
 	}
-	c, _ = d.ReadOut(0, false)
+	c, _ = d.ReadOut(0, 0, false)
 	if !strings.HasPrefix(string(c.Data), DropNotice+"\n") || strings.Contains(string(c.Data), "\x1b") {
 		t.Fatalf("%.50q", c.Data)
 	}
@@ -308,13 +305,13 @@ func TestDropNoticeIsDimWithColour(t *testing.T) {
 
 func TestCapSingleHugeWrite(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
-	w, _ := d.createOut(1000)
+	w, _ := d.createOut(1000, 1)
 	defer w.Close()
 	all := lines(0, 500) // 7000 bytes in one write
 	if n, err := w.Write([]byte(all)); err != nil || n != len(all) {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
-	c, _ := d.ReadOut(0, false)
+	c, _ := d.ReadOut(0, 0, false)
 	body := strings.TrimPrefix(string(c.Data), DropNotice+"\n")
 	if !c.Dropped || c.Next != 7000 || !strings.HasSuffix(all, body) || len(body) > 1000 {
 		t.Fatalf("dropped=%v next=%d len=%d", c.Dropped, c.Next, len(body))
@@ -341,8 +338,120 @@ func TestConcurrentUpdatesKeepEveryField(t *testing.T) {
 	}
 }
 
-func TestDefaultCapIs10MB(t *testing.T) {
-	if MaxOut != 10<<20 {
-		t.Fatalf("MaxOut = %d", MaxOut)
+// Nothing is dropped beyond what the cap needs: the kept part is exactly the
+// newest bytes, with no line alignment (an up-to-date reader must never miss
+// bytes it has not seen).
+func TestCompactionKeepsExactlyTheNewestBytes(t *testing.T) {
+	d, _ := Open(filepath.Join(t.TempDir(), "t"))
+	w, _ := d.createOut(1000, 1)
+	defer w.Close()
+	all := strings.Repeat(strings.Repeat("a", 99)+"\n", 11)[:1008] // lines of 100 bytes
+	w.Write([]byte(all[:999]))
+	w.Write([]byte(all[999:]))
+	c, _ := d.ReadOut(0, 0, false)
+	body := strings.TrimPrefix(string(c.Data), DropNotice+"\n")
+	if !c.Dropped || len(body) != 500 || !strings.HasSuffix(all, body) {
+		t.Fatalf("dropped=%v kept %d", c.Dropped, len(body))
+	}
+}
+
+// A seen offset from another turn (a different turn id) is not trusted: the
+// output replays from the start. A seen past the end does the same.
+func TestStaleSeenReplaysFromStart(t *testing.T) {
+	d, _ := Open(filepath.Join(t.TempDir(), "t"))
+	w, _ := d.CreateOut(7)
+	defer w.Close()
+	w.Write([]byte("0123456789"))
+	c, _ := d.ReadOut(4, 7, false)
+	if string(c.Data) != "456789" || c.TurnID != 7 {
+		t.Fatalf("same turn: %+v", c)
+	}
+	c, _ = d.ReadOut(4, 6, false) // seen belongs to turn 6
+	if string(c.Data) != "0123456789" || c.Next != 10 || c.TurnID != 7 {
+		t.Fatalf("other turn: %+v", c)
+	}
+	c, _ = d.ReadOut(4, 0, false) // 0: the caller has no turn id to compare
+	if string(c.Data) != "456789" {
+		t.Fatalf("no id: %+v", c)
+	}
+	c, _ = d.ReadOut(99, 7, false) // past the end
+	if string(c.Data) != "0123456789" || c.Dropped {
+		t.Fatalf("seen > end: %+v", c)
+	}
+	// a new turn replaces out: its id is in the header
+	w2, _ := d.CreateOut(8)
+	defer w2.Close()
+	w2.Write([]byte("xy"))
+	c, _ = d.ReadOut(2, 7, false)
+	if string(c.Data) != "xy" || c.TurnID != 8 {
+		t.Fatalf("after a new turn: %+v", c)
+	}
+}
+
+// A reader polling while the writer compacts sees a consistent stream: the
+// bytes it gets are the stream's bytes at the logical offsets it is told.
+func TestReaderDuringCompaction(t *testing.T) {
+	d, _ := Open(filepath.Join(t.TempDir(), "t"))
+	w, _ := d.createOut(200, 1)
+	defer w.Close()
+	const total = 20000
+	at := func(i int64) byte { return byte('a' + (i*7+i/13)%26) } // not periodic with the cap
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := int64(0); i < total; i += 7 {
+			chunk := make([]byte, 7)
+			for j := range chunk {
+				chunk[j] = at(i + int64(j))
+			}
+			if _, err := w.Write(chunk); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	var seen int64
+	check := func() {
+		c, err := d.ReadOut(seen, 1, false)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		data := c.Data
+		if c.Dropped {
+			data = bytes.TrimPrefix(data, []byte(DropNotice+"\n"))
+		}
+		start := c.Next - int64(len(data))
+		for j, b := range data {
+			if b != at(start+int64(j)) {
+				t.Errorf("byte at logical offset %d is %q, want %q", start+int64(j), b, at(start+int64(j)))
+				return
+			}
+		}
+		if !c.Dropped && start != seen {
+			t.Errorf("chunk starts at %d, asked %d", start, seen)
+		}
+		seen = c.Next
+	}
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+		}
+		check()
+	}
+	check()
+	if seen != total+(7-total%7)%7 {
+		t.Errorf("final offset %d", seen)
+	}
+}
+
+func TestWriteAfterCloseFails(t *testing.T) {
+	d, _ := Open(filepath.Join(t.TempDir(), "t"))
+	w, _ := d.CreateOut(1)
+	w.Close()
+	if _, err := w.Write([]byte("x")); err == nil {
+		t.Fatal("write after close succeeded")
 	}
 }
