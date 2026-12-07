@@ -2,6 +2,7 @@ package claude
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -365,7 +366,7 @@ func TestStatusEvents(t *testing.T) {
 // --settings file, cold and warm; without one, no flag.
 func TestSettingsFlag(t *testing.T) {
 	b := New()
-	req := backend.Request{Mode: "manual", SessionID: sid, Settings: "/state/cli-agent/env/claude-settings.json"}
+	req := backend.Request{Mode: "manual", SessionID: sid, Settings: filepath.Join(t.TempDir(), "claude-settings.json")}
 	for _, warm := range []bool{false, true} {
 		argv, err := b.argv(req, warm)
 		if err != nil {

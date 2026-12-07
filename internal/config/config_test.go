@@ -43,10 +43,10 @@ func TestPathFor(t *testing.T) {
 		wantErr    bool
 	}{
 		{"override", "linux", map[string]string{"CLI_AGENT_CONFIG": "/x/c.toml", "HOME": "/h"}, "/x/c.toml", false},
-		{"linux xdg", "linux", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/h"}, "/xdg/cli-agent/config.toml", false},
-		{"linux home", "linux", map[string]string{"HOME": "/h"}, "/h/.config/cli-agent/config.toml", false},
-		{"darwin home uses .config", "darwin", map[string]string{"HOME": "/Users/u"}, "/Users/u/.config/cli-agent/config.toml", false},
-		{"darwin xdg", "darwin", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/Users/u"}, "/xdg/cli-agent/config.toml", false},
+		{"linux xdg", "linux", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/h"}, filepath.Join("/xdg", "cli-agent", "config.toml"), false},
+		{"linux home", "linux", map[string]string{"HOME": "/h"}, filepath.Join("/h", ".config", "cli-agent", "config.toml"), false},
+		{"darwin home uses .config", "darwin", map[string]string{"HOME": "/Users/u"}, filepath.Join("/Users/u", ".config", "cli-agent", "config.toml"), false},
+		{"darwin xdg", "darwin", map[string]string{"XDG_CONFIG_HOME": "/xdg", "HOME": "/Users/u"}, filepath.Join("/xdg", "cli-agent", "config.toml"), false},
 		{"windows appdata", "windows", map[string]string{"APPDATA": `C:\Users\u\AppData\Roaming`}, filepath.Join(`C:\Users\u\AppData\Roaming`, "cli-agent", "config.toml"), false},
 		{"windows no appdata", "windows", map[string]string{}, "", true},
 		{"linux no home", "linux", map[string]string{}, "", true},

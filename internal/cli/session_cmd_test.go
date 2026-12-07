@@ -32,8 +32,10 @@ func newSessEnv(t *testing.T) *sessEnv {
 			switch k {
 			case "HOME":
 				return s.home
-			case "XDG_STATE_HOME":
+			case "XDG_STATE_HOME", "LOCALAPPDATA": // the state root: XDG on Unix, LOCALAPPDATA on Windows
 				return s.state
+			case "USERPROFILE":
+				return s.home
 			case "CLI_AGENT_CONFIG":
 				return filepath.Join(s.home, "nocfg.toml")
 			}
@@ -85,7 +87,7 @@ func TestSessionFolderScope(t *testing.T) {
 	s.folderScope(t)
 	k := session.Key(s.cwd, "claude")
 	s.store().Put(k, "abc-123")
-	want := "scope: folder ~/proj\nkey: " + k + "\nid: abc-123\n"
+	want := "scope: folder " + filepath.Join("~", "proj") + "\nkey: " + k + "\nid: abc-123\n"
 	if rc := s.run("session"); rc != 0 || s.out.String() != want {
 		t.Fatalf("rc=%d out=%q want %q err=%q", rc, s.out.String(), want, s.err.String())
 	}
@@ -121,7 +123,7 @@ func TestResetDeletesAndPrintsTilde(t *testing.T) {
 	if rc := s.run("reset"); rc != 0 {
 		t.Fatalf("rc=%d err=%q", rc, s.err.String())
 	}
-	if got := strings.TrimSpace(s.out.String()); got != "✦ new conversation for ~/proj" {
+	if got := strings.TrimSpace(s.out.String()); got != "✦ new conversation for "+filepath.Join("~", "proj") {
 		t.Fatalf("out=%q", got)
 	}
 	if _, ok, _ := s.store().Get(k); ok {
@@ -207,6 +209,9 @@ func TestResetTimeoutDefault(t *testing.T) {
 }
 
 func TestTildeHomeResolvesSymlinkedHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinked home is a Unix scenario (symlinks need privileges on Windows)")
+	}
 	real := t.TempDir()
 	real, _ = filepath.EvalSymlinks(real)
 	os.Mkdir(filepath.Join(real, "proj"), 0o755)

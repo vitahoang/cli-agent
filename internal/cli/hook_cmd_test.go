@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -101,6 +102,9 @@ func TestHookLeavesOthersAlone(t *testing.T) {
 
 // Without an argument the env folder comes from the environment.
 func TestHookDefaultFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the per-tab env hook is Unix only")
+	}
 	withHookEnviron(t)
 	state := t.TempDir()
 	dir := filepath.Join(state, "cli-agent", "env")

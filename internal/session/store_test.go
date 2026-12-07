@@ -121,13 +121,13 @@ func TestModes(t *testing.T) {
 
 func TestDefaultDir(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if got := DefaultDir(env(map[string]string{"XDG_STATE_HOME": "/s"}), "linux", "/h"); got != "/s/cli-agent/sessions" {
+	if got := DefaultDir(env(map[string]string{"XDG_STATE_HOME": "/s"}), "linux", "/h"); got != filepath.Join("/s", "cli-agent", "sessions") {
 		t.Fatal(got)
 	}
-	if got := DefaultDir(env(nil), "linux", "/h"); got != "/h/.local/state/cli-agent/sessions" {
+	if got := DefaultDir(env(nil), "linux", "/h"); got != filepath.Join("/h", ".local", "state", "cli-agent", "sessions") {
 		t.Fatal(got)
 	}
-	if got := DefaultDir(env(map[string]string{"LOCALAPPDATA": "/L"}), "windows", "/h"); got != "/L/cli-agent/sessions" {
+	if got := DefaultDir(env(map[string]string{"LOCALAPPDATA": "/L"}), "windows", "/h"); got != filepath.Join("/L", "cli-agent", "sessions") {
 		t.Fatal(got)
 	}
 }
@@ -200,7 +200,7 @@ func TestPutRejectsBadIDs(t *testing.T) {
 
 func TestDefaultDirIgnoresRelativeXDG(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	if got := DefaultDir(env(map[string]string{"XDG_STATE_HOME": "rel/state"}), "linux", "/h"); got != "/h/.local/state/cli-agent/sessions" {
+	if got := DefaultDir(env(map[string]string{"XDG_STATE_HOME": "rel/state"}), "linux", "/h"); got != filepath.Join("/h", ".local", "state", "cli-agent", "sessions") {
 		t.Fatal(got)
 	}
 }
