@@ -253,8 +253,9 @@ func (w *warmEnv) signalWhenReady(t *testing.T, sigs ...os.Signal) {
 
 func TestWarmInterruptedPromotesPendingID(t *testing.T) {
 	w := newWarmEnv(t, "slow")
-	w.warmPending(t)
+	// before the warm process starts, so it inherits FAKE_READY
 	w.signalWhenReady(t, os.Interrupt)
+	w.warmPending(t)
 	if rc := w.run("ask", "--mode", "manual", "--", "one"); rc != 130 {
 		t.Fatalf("rc=%d err=%q", rc, w.err.String())
 	}
@@ -266,8 +267,9 @@ func TestWarmInterruptedPromotesPendingID(t *testing.T) {
 // The second Ctrl+C gives up after abandonWait: the reported id is kept.
 func TestWarmAbandonedPromotesPendingID(t *testing.T) {
 	w := newWarmEnv(t, "ignore")
-	w.warmPending(t)
+	// before the warm process starts, so it inherits FAKE_READY
 	w.signalWhenReady(t, os.Interrupt, os.Interrupt)
+	w.warmPending(t)
 	start := time.Now()
 	if rc := w.run("ask", "--mode", "manual", "--", "one"); rc != 130 {
 		t.Fatalf("rc=%d err=%q", rc, w.err.String())

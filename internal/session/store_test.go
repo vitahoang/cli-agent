@@ -120,6 +120,9 @@ func TestModes(t *testing.T) {
 }
 
 func TestDefaultDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the linux cases use POSIX absolute paths, which Windows does not treat as absolute")
+	}
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	if got := DefaultDir(env(map[string]string{"XDG_STATE_HOME": "/s"}), "linux", "/h"); got != filepath.Join("/s", "cli-agent", "sessions") {
 		t.Fatal(got)
