@@ -170,10 +170,33 @@ func (d *Dir) Update(fn func(*Status)) (Status, error) {
 	return s, envtab.WriteAtomic(d.path, statusName, append(b, '\n'))
 }
 
-// SetDetached records that the turn was sent to the background (or back).
-func (d *Dir) SetDetached(v bool) error {
-	_, err := d.Update(func(s *Status) { s.Detached = v })
+// TryDetach records that the user went away from the turn (status.detached),
+// in one locked update, and only while the turn has not ended. It reports
+// ended=true, leaving the status alone, when it has: that is an end, not a
+// detach, and the turn does not notify for it. The turn's own end reads
+// Detached inside its locked update, so exactly one of the two sees the other.
+func (d *Dir) TryDetach() (ended bool, st Status, err error) {
+	st, err = d.Update(func(s *Status) {
+		if s.State == Ended {
+			ended = true
+			return
+		}
+		s.Detached = true
+	})
+	return ended, st, err
+}
+
+// ClearDetached records that the user is watching the turn again.
+func (d *Dir) ClearDetached() error {
+	_, err := d.Update(func(s *Status) { s.Detached = false })
 	return err
+}
+
+// RemoveOutAndSeen deletes the output and the seen offset. The caller holds
+// the status lock (inside Update) and has checked the status is its own turn's.
+func (d *Dir) RemoveOutAndSeen() {
+	_ = os.Remove(d.OutPath())
+	_ = os.Remove(filepath.Join(d.path, "seen"))
 }
 
 func (d *Dir) lock() (func(), error) {

@@ -307,6 +307,9 @@ func runAskTurn(env Env, o askOpts) int {
 		return rc
 	}
 	cfg, name, be, mode, bin, st, key := tg.cfg, tg.name, tg.be, tg.mode, tg.bin, tg.st, tg.key
+	if o.turn != nil {
+		o.turn.notify = cfg.Render.Notify // the config loaded now decides the notification
+	}
 
 	prompt := o.msg
 	if cfg.Context.Enabled {

@@ -47,6 +47,9 @@ func checkTurnFlags(o *askOpts, hasWidth, hasParent bool) string {
 // turnRun is what runAskTurn needs to know while it renders into a folder.
 type turnRun struct {
 	status *turnStatus
+	// notify is render.notify from the config loaded at the start; "" (no
+	// config could be loaded) means off.
+	notify string
 	color  bool
 	width  int
 }
@@ -63,7 +66,8 @@ func (t *turnRun) statusOrNil() *turnStatus {
 // receiver, so the foreground ask needs no checks. Write errors are ignored:
 // a status file that cannot be written must not fail the turn.
 type turnStatus struct {
-	d *turnfile.Dir
+	d  *turnfile.Dir
+	id int64 // the turn's id: status.ID while the folder is still ours
 
 	mu    sync.Mutex
 	state turnfile.State
@@ -80,7 +84,7 @@ type turnStatus struct {
 // out, so a poller never sees the old turn's status next to the new turn's
 // (empty) output.
 func newTurnStatus(d *turnfile.Dir, pid int, id int64, now time.Time) *turnStatus {
-	t := &turnStatus{d: d, state: turnfile.Running, cur: render.StepThinking}
+	t := &turnStatus{d: d, id: id, state: turnfile.Running, cur: render.StepThinking}
 	_, _ = d.Update(func(s *turnfile.Status) {
 		*s = turnfile.Status{PID: pid, ID: id, State: t.state, Started: now.Unix(), Step: t.cur}
 	})
@@ -163,33 +167,42 @@ func (t *turnStatus) running() { t.setOutside(turnfile.Running, render.StepThink
 // step records the current step (render.Stepper's wording).
 func (t *turnStatus) step(step string) { t.set(turnfile.Running, step) }
 
-// turnEndHook, when set (tests), runs just before the status is ended.
-var turnEndHook func()
-
-// end records the exit code; nothing changes the status afterwards. It
-// returns the status's Detached as read INSIDE the same locked update that
-// writes the ended state: attach sets Detached only while the state is not
-// ended, in one update, so either end sees it (and the turn notifies) or attach
-// sees the ended state (and the user is told by the shell side).
-func (t *turnStatus) end(exit int) (detached bool) {
+// end records the exit code; nothing changes the status afterwards. All of
+// it happens inside one locked update of the status file:
+//   - it checks that the status still belongs to this turn (a newer turn in
+//     the same folder is left alone: owned=false, nothing is written or
+//     deleted);
+//   - tabGone is asked inside the lock too: a turn whose tab went away ends
+//     with exit 130 whatever the backend did, and removes out and seen (nobody
+//     can read them);
+//   - it returns Detached as read there: attach sets it only while the state is
+//     not ended, in one update (turnfile.TryDetach), so either end sees it (and
+//     the turn notifies) or attach sees the ended state.
+func (t *turnStatus) end(exit int, tabGone func() bool) (rc int, detached, lost bool) {
 	if t == nil {
-		return false
+		return exit, false, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.ended {
-		return false
-	}
-	if turnEndHook != nil {
-		turnEndHook()
+		return exit, false, false
 	}
 	t.ended, t.state, t.cur = true, turnfile.Ended, ""
+	rc = exit
 	_, _ = t.d.Update(func(s *turnfile.Status) {
-		s.State, s.Step, s.Exit = turnfile.Ended, "", exit
+		if s.ID != t.id {
+			rc = exit
+			return
+		}
+		if lost = tabGone != nil && tabGone(); lost {
+			rc = 130
+			t.d.RemoveOutAndSeen()
+		}
+		s.State, s.Step, s.Exit = turnfile.Ended, "", rc
 		detached = s.Detached
 	})
 	if turnStatusHook != nil {
 		turnStatusHook(turnfile.Ended, "")
 	}
-	return detached
+	return rc, detached && !lost, lost
 }

@@ -6,15 +6,12 @@ import (
 	"errors"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/config"
-	"github.com/vitahoang/cli-agent/internal/turnfile"
 )
 
 // A background turn belongs to a tab. When the tab goes away (its shell dies,
@@ -25,43 +22,43 @@ import (
 const (
 	// parentPoll is how often the turn looks for its parent's death.
 	parentPoll = time.Second
-	// notifyWait bounds a write to the tty: a stalled terminal must not hold
-	// the process up.
+	// notifyWait bounds opening and writing the tty: a stalled terminal must
+	// not hold the process up.
 	notifyWait = 2 * time.Second
-	seenName   = "seen"
 )
 
 // tabWatch turns "the tab is gone" and Ctrl+C into the interrupt requests
 // runAskTurn already understands, on the channel it hands out as env.Signals.
 type tabWatch struct {
 	gone   atomic.Bool // the tab went away (parent died, SIGHUP, SIGTERM)
-	mu     sync.Mutex
-	second *time.Timer // the abandon-window interrupt, once the tab is gone
+	in     chan os.Signal
 	out    chan os.Signal
 	stop   chan struct{}
 	done   chan struct{}
+	second *time.Timer // the abandon-window interrupt; set by the watch goroutine
 }
 
 // startTabWatch watches parent (when > 0), SIGHUP, SIGTERM and SIGINT, plus
-// whatever arrives on extra (the tests' channel). Call stop when the turn is over.
+// whatever arrives on extra (the tests' channel). Call close when the turn is
+// over.
 //
 // SIGINT is a plain interrupt (attach forwards the user's Ctrl+C that way). The
-// tab going away is an interrupt, followed by a second one if the turn is
-// still running after abandonWait: the same as the user's second Ctrl+C.
+// tab going away happens once: one interrupt at once and, if the turn still
+// runs after abandonWait, a second: the same as the user's second Ctrl+C.
 func startTabWatch(parent int, extra <-chan os.Signal) *tabWatch {
-	w := &tabWatch{out: make(chan os.Signal, 4), stop: make(chan struct{}), done: make(chan struct{})}
-	in := make(chan os.Signal, 4)
+	w := &tabWatch{in: make(chan os.Signal, 4), out: make(chan os.Signal, 4), stop: make(chan struct{}), done: make(chan struct{})}
+	in := w.in
 	signal.Notify(in, askSignals...)
 	go func() {
 		defer close(w.done)
-		defer signal.Stop(in)
 		var tick <-chan time.Time
 		if parent > 0 {
 			tk := time.NewTicker(parentPoll)
 			defer tk.Stop()
 			tick = tk.C
-			if !pidAlive(parent) {
+			if !procExists(parent) {
 				w.tabGone()
+				tick = nil
 			}
 		}
 		for {
@@ -69,8 +66,9 @@ func startTabWatch(parent int, extra <-chan os.Signal) *tabWatch {
 			case <-w.stop:
 				return
 			case <-tick:
-				if !pidAlive(parent) {
+				if !procExists(parent) {
 					w.tabGone()
+					tick = nil
 				}
 			case s := <-in:
 				w.signal(s)
@@ -91,14 +89,13 @@ func (w *tabWatch) signal(s os.Signal) {
 }
 
 // tabGone interrupts the turn, and again after abandonWait if it still runs.
+// Only the first call does anything.
 func (w *tabWatch) tabGone() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.gone.Store(true)
-	w.interrupt()
-	if w.second == nil {
-		w.second = time.AfterFunc(abandonWait, w.interrupt)
+	if w.gone.Swap(true) {
+		return
 	}
+	w.interrupt()
+	w.second = time.AfterFunc(abandonWait, w.interrupt)
 }
 
 func (w *tabWatch) interrupt() {
@@ -108,40 +105,32 @@ func (w *tabWatch) interrupt() {
 	}
 }
 
+// close ends the watch and stops listening for signals (after it a late
+// SIGTERM takes the default action, so the turn's status must have ended).
 func (w *tabWatch) close() {
 	close(w.stop)
 	<-w.done
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	signal.Stop(w.in)
 	if w.second != nil {
 		w.second.Stop()
 	}
 }
 
-// pidAlive: a process with this pid exists (kill with signal 0; EPERM still
-// means it exists).
-func pidAlive(pid int) bool {
+// procExists: a process with this pid exists (kill with signal 0; EPERM still
+// means it exists). The attach side has its own, for the platforms it builds on.
+func procExists(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-// finishTurn runs after the status has ended. A turn whose tab is gone
-// deletes its output; otherwise a turn that was detached when its status
-// ended (turnStatus.end reports that) notifies the terminal.
-func finishTurn(env Env, d *turnfile.Dir, tabGone, detached bool, rc int, tty string) {
-	if tabGone {
-		_ = os.Remove(d.OutPath())
-		_ = os.Remove(filepath.Join(d.Path(), seenName))
+// notifyTurn writes the end-of-turn notification when the turn ended
+// detached, render.notify allows it (mode "" means the config could not be
+// loaded: off) and the tab is still there.
+func notifyTurn(getenv func(string) string, mode string, parent, rc int, tty string) {
+	if tty == "" || !notifyAllowed(mode, getenv) {
 		return
 	}
-	if tty == "" || !detached {
-		return
-	}
-	mode := config.NotifyAuto
-	if cfg, err := loadConfigFor(env); err == nil {
-		mode = cfg.Render.Notify
-	}
-	if !notifyAllowed(mode, env.Getenv) {
+	if parent > 0 && !procExists(parent) { // the tab went away at the last moment
 		return
 	}
 	text := "cli-agent: reply ready"
@@ -162,7 +151,8 @@ func notifyAllowed(mode string, getenv func(string) string) bool {
 	switch mode {
 	case config.NotifyOn:
 		return true
-	case config.NotifyOff:
+	case config.NotifyAuto:
+	default:
 		return false
 	}
 	return getenv("GHOSTTY_RESOURCES_DIR") != "" ||
@@ -172,25 +162,26 @@ func notifyAllowed(mode string, getenv func(string) string) bool {
 		knownNotifyTerminals[getenv("TERM_PROGRAM")]
 }
 
-// writeNotification writes the OSC 9 sequence to tty, which is opened
-// write-only and never becomes our controlling terminal. A path that cannot
-// be opened, or a terminal that does not take the bytes in notifyWait, is
+// writeNotification writes the OSC 9 sequence to tty. The open (non-blocking,
+// so a stuck terminal cannot hold it, and never making the tty our
+// controlling one) and the write both happen within notifyWait; a path that
+// cannot be opened, or a terminal that does not take the bytes in time, is
 // skipped: the notification is a courtesy.
 func writeNotification(tty, text string) {
-	f, err := os.OpenFile(tty, os.O_WRONLY|syscall.O_NOCTTY, 0)
-	if err != nil {
-		return
-	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		f, err := os.OpenFile(tty, os.O_WRONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		_ = f.Fd() // back to blocking mode for the write
 		_, _ = f.WriteString("\x1b]9;" + text + "\a")
 	}()
 	select {
 	case <-done:
-		_ = f.Close()
-	case <-time.After(notifyWait):
-		// the writer goroutine owns f; the process is about to exit
+	case <-time.After(notifyWait): // the goroutine is abandoned; the process is about to exit
 	}
 }
 

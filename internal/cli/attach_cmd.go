@@ -269,7 +269,7 @@ func attach(o attachOpts) (rc int) {
 
 	// Watched: the turn must not notify.
 	if st, err := o.dir.Status(); err == nil && st.Detached {
-		_ = o.dir.SetDetached(false)
+		_ = o.dir.ClearDetached()
 	}
 	if o.semantic {
 		fmt.Fprint(o.out, "\x1b]133;C\a")
@@ -395,17 +395,9 @@ func attach(o attachOpts) (rc int) {
 					closeBlock(0)
 					return attachExitDetached
 				}
-				var ended *turnfile.Status
-				_, _ = o.dir.Update(func(s *turnfile.Status) {
-					if s.State == turnfile.Ended {
-						c := *s
-						ended = &c
-						return
-					}
-					s.Detached = true
-				})
-				if ended != nil {
-					return finish(ended.Exit)
+				ended, st, _ := o.dir.TryDetach()
+				if ended {
+					return finish(st.Exit)
 				}
 				_ = o.dir.SaveSeen(seen, turnID)
 				closeBlock(0)

@@ -127,7 +127,7 @@ func TestStatusMissing(t *testing.T) {
 func TestUpdateAndSetDetachedDoNotLoseEachOther(t *testing.T) {
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
 	d.Update(func(s *Status) { s.State, s.Step = Running, "thinking" })
-	if err := d.SetDetached(true); err != nil {
+	if _, _, err := d.TryDetach(); err != nil {
 		t.Fatal(err)
 	}
 	d.Update(func(s *Status) { s.Step = "Bash: ls" })
@@ -325,7 +325,7 @@ func TestConcurrentUpdatesKeepEveryField(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < 50; i++ {
-			d.SetDetached(true)
+			d.TryDetach()
 		}
 	}()
 	for i := 0; i < 50; i++ {
