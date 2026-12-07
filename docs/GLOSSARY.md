@@ -13,3 +13,6 @@
 - **Core** — the single Go binary `cli-agent`: config, backend adapters, conversations, terminal context, output rendering.
 - **Marker** — the indicator shown before the input while agent mode is on, e.g. `✦ claude [manual] ❯`.
 - **Terminal context** — recent output (~50 lines) or, failing that, the last command and its exit code, sent along with a message so "fix this" works.
+- **Background turn** — a turn sent away from the foreground with `Ctrl+Space` while its reply streams: the agent keeps working, the tab gets a shell prompt back, and a status line under the input shows what the agent is doing. It belongs to its tab and stops when the tab closes.
+- **Watching** — a turn streaming in the foreground (input blocked, as before background turns existed). `Ctrl+Space` sends it to the background; `Ctrl+C` stops it.
+- **Status line** — the dim line under the input while a background turn exists: `⠼ agent · 0:42 · Bash: npm test`, then `✓ reply ready · Ctrl+Space`.
