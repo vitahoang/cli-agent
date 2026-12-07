@@ -47,6 +47,12 @@ type Options struct {
 	// ColdCacheNote is the cache-write token threshold of the cold-cache
 	// note; 0 turns it off. See the note in Handle's event.Done case.
 	ColdCacheNote int
+	// OnStep, when set, is called with the turn's current step (see Stepper)
+	// each time it changes. It works without the live status line: a turn
+	// rendered to a file reports its step this way.
+	OnStep func(step string)
+	// Width, when positive, bounds a step's length in runes (see Stepper).
+	Width int
 }
 
 // coldCacheNote is printed after a reply that had to build the prompt cache.
@@ -93,6 +99,10 @@ type Renderer struct {
 	// exceed both the threshold and the cache reads.
 	coldAt int // threshold; 0 = off, also forced to 0 off a TTY
 	usage  *event.Usage
+
+	// step reporting (Options.OnStep)
+	stepper Stepper
+	onStep  func(string)
 }
 
 // New returns a Renderer writing to w.
@@ -101,7 +111,8 @@ func New(w io.Writer, o Options) *Renderer {
 	if now == nil {
 		now = time.Now
 	}
-	r := &Renderer{w: w, color: o.Color, atBOL: true, statusOn: o.Status && o.Color, now: now}
+	r := &Renderer{w: w, color: o.Color, atBOL: true, statusOn: o.Status && o.Color, now: now,
+		stepper: Stepper{Width: o.Width}, onStep: o.OnStep}
 	if o.TTY && o.ColdCacheNote > 0 {
 		r.coldAt = o.ColdCacheNote
 	}
@@ -157,10 +168,7 @@ func (r *Renderer) setStatus(b *bytes.Buffer, s event.Status) {
 		r.active = false
 		return // Handle has already cleared the line
 	}
-	detail := oneLine(s.Detail)
-	if rs := []rune(detail); len(rs) > maxStatusDetail {
-		detail = string(rs[:maxStatusDetail-1]) + "…"
-	}
+	detail := Cut(s.Detail, maxStatusDetail)
 	if !r.active || s.Phase != r.phase || detail != r.detail {
 		r.since = r.now()
 	}
@@ -181,6 +189,11 @@ func (r *Renderer) clearStatus(b *bytes.Buffer) {
 // Output that is not an event.Status first erases the status line, so it
 // never goes stale; an event.Answering status erases it at once.
 func (r *Renderer) Handle(e event.Event) {
+	if r.onStep != nil {
+		if step, ok := r.stepper.Observe(e); ok {
+			r.onStep(step)
+		}
+	}
 	var b bytes.Buffer
 	terminal := false // ends the status line even if it prints nothing
 	switch e := e.(type) {
