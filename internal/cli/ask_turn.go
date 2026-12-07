@@ -5,6 +5,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/vitahoang/cli-agent/internal/turnfile"
@@ -12,6 +13,18 @@ import (
 
 // turnSupported: --turn-dir and its companions work here.
 var turnSupported = true
+
+// pruneTurns removes the turn folders of dead shells next to dir (keeping dir
+// itself), as envtab.Prune does for tab files. A SIGKILLed shell cannot clear
+// its own. Only a folder directly inside a directory named "turns" counts: a
+// --turn-dir pointed anywhere else never deletes its neighbours.
+func pruneTurns(dir string) {
+	root := filepath.Dir(dir)
+	if filepath.Base(root) != "turns" {
+		return
+	}
+	turnfile.PruneStale(root, filepath.Clean(dir), procExists)
+}
 
 // runAskGuarded runs an ask whose output goes to <dir>/out and whose progress
 // goes to <dir>/status.json (ADR 0006). It owns the folder: it writes a fresh
@@ -36,6 +49,7 @@ func runAskGuarded(env Env, args []string, dir string) (rc int) {
 		fmt.Fprintf(env.Stderr, "cli-agent: %v\n", err)
 		return exitBackendErr
 	}
+	pruneTurns(dir)
 	now := time.Now()
 	id := now.UnixNano()
 	ts := newTurnStatus(d, os.Getpid(), id, now)

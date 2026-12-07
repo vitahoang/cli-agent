@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -73,7 +74,7 @@ func TestStatusFeedExitsAfterEndedLine(t *testing.T) {
 	d := feedDir(t, turnfile.Status{State: turnfile.Ended, Started: 1000, Exit: 2})
 	var out feedBuf
 	done := make(chan struct{})
-	go func() { statusFeed(&out, d.Path(), 10*time.Millisecond, nil); close(done) }()
+	go func() { statusFeed(&out, d.Path(), 10*time.Millisecond, nil, feedOpts{}); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
@@ -88,7 +89,7 @@ func TestStatusFeedExitsWhenFolderGone(t *testing.T) {
 	d := feedDir(t, turnfile.Status{State: turnfile.Running, Started: 1000})
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
-	go func() { statusFeed(pw, d.Path(), 10*time.Millisecond, nil); pw.Close(); close(done) }()
+	go func() { statusFeed(pw, d.Path(), 10*time.Millisecond, nil, feedOpts{}); pw.Close(); close(done) }()
 	r := bufio.NewReader(pr)
 	if _, err := r.ReadString('\n'); err != nil {
 		t.Fatal(err)
@@ -106,12 +107,77 @@ func TestStatusFeedExitsWhenReaderGone(t *testing.T) {
 	d := feedDir(t, turnfile.Status{State: turnfile.Running, Started: 1000})
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
-	go func() { statusFeed(pw, d.Path(), 10*time.Millisecond, nil); close(done) }()
+	go func() { statusFeed(pw, d.Path(), 10*time.Millisecond, nil, feedOpts{}); close(done) }()
 	pr.Close()
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("feed did not exit when its reader went")
+	}
+}
+
+// --parent PID: a feed whose shell is gone (it may have been inherited by an
+// exec'd program or a background job) must not live on.
+func TestStatusFeedExitsWhenParentGone(t *testing.T) {
+	d := feedDir(t, turnfile.Status{State: turnfile.Running, Started: 1000})
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	var out feedBuf
+	done := make(chan struct{})
+	go func() {
+		statusFeed(&out, d.Path(), 10*time.Millisecond, nil, feedOpts{parent: cmd.Process.Pid})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("feed did not exit when its parent was gone")
+	}
+}
+
+func TestStatusFeedKeepsRunningWithLiveParent(t *testing.T) {
+	d := feedDir(t, turnfile.Status{State: turnfile.Running, Started: 1000})
+	var out feedBuf
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		statusFeed(&out, d.Path(), 10*time.Millisecond, stop, feedOpts{parent: os.Getpid()})
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("feed exited with a live parent")
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(stop)
+	<-done
+}
+
+// A reader that stops reading (a stuck or stopped shell) must not hold the
+// feed: a write that blocks for more than the timeout ends it.
+func TestStatusFeedExitsWhenWriteBlocks(t *testing.T) {
+	d := feedDir(t, turnfile.Status{State: turnfile.Running, Started: 1000})
+	pr, pw := io.Pipe() // nobody reads pr
+	defer pr.Close()
+	done := make(chan struct{})
+	go func() {
+		statusFeed(pw, d.Path(), 10*time.Millisecond, nil, feedOpts{writeTimeout: 100 * time.Millisecond})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("feed did not exit with a blocked write")
+	}
+}
+
+func TestStatusFeedParentFlag(t *testing.T) {
+	var out, errs bytes.Buffer
+	env := Env{Stdout: &out, Stderr: &errs, Getenv: func(string) string { return "" }}
+	if rc := NewRoot("v").Run([]string{"status-feed", "--turn-dir", t.TempDir(), "--parent", "x"}, env); rc != exitUsage {
+		t.Errorf("rc = %d for a bad --parent, want usage", rc)
 	}
 }
 
@@ -123,7 +189,7 @@ func TestStatusFeedCadence(t *testing.T) {
 	var out feedBuf
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go func() { statusFeed(&out, d.Path(), 20*time.Millisecond, stop); close(done) }()
+	go func() { statusFeed(&out, d.Path(), 20*time.Millisecond, stop, feedOpts{}); close(done) }()
 	time.Sleep(330 * time.Millisecond)
 	close(stop)
 	<-done

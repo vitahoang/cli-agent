@@ -27,6 +27,11 @@ import (
 // counts as ended, exit 1), when the folder is gone, or when its reader has
 // closed the pipe. Printing starts at once; nothing is printed while the turn
 // has not written a status yet.
+//
+// --parent PID is the shell the feed belongs to: the feed exits when that
+// process is gone, and when a write blocks for more than feedWriteTimeout (a
+// reader that no longer reads), so a feed that leaked into an exec'd program
+// or a background job does not outlive its use.
 func registerStatusFeed(r *Root) {
 	r.Register(Command{Name: "status-feed", Hidden: true, Summary: "internal: print a background turn's status (status-feed --turn-dir D)", Run: runStatusFeed})
 }
@@ -34,29 +39,46 @@ func registerStatusFeed(r *Root) {
 // feedInterval is the pause between two lines.
 const feedInterval = 200 * time.Millisecond
 
+// feedWriteTimeout is how long a write may block before the feed gives up.
+const feedWriteTimeout = time.Second
+
+// feedOpts: parent is the pid whose death ends the feed (0: none);
+// writeTimeout the longest a write may block (0: feedWriteTimeout).
+type feedOpts struct {
+	parent       int
+	writeTimeout time.Duration
+}
+
 func runStatusFeed(env Env, args []string) int {
 	fs := flag.NewFlagSet("status-feed", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dir := fs.String("turn-dir", "", "the turn folder")
-	if err := fs.Parse(args); err != nil || *dir == "" || fs.NArg() != 0 {
-		fmt.Fprintln(env.Stderr, "usage: cli-agent status-feed --turn-dir D")
+	parent := fs.Int("parent", 0, "pid of the shell")
+	if err := fs.Parse(args); err != nil || *dir == "" || fs.NArg() != 0 || *parent < 0 {
+		fmt.Fprintln(env.Stderr, "usage: cli-agent status-feed --turn-dir D [--parent PID]")
 		return exitUsage
 	}
-	statusFeed(env.Stdout, *dir, feedInterval, nil)
+	statusFeed(env.Stdout, *dir, feedInterval, nil, feedOpts{parent: *parent})
 	return 0
 }
 
 // statusFeed prints the lines until the turn ends, the folder is gone, w
-// fails or stop is closed.
-func statusFeed(w io.Writer, dir string, every time.Duration, stop <-chan struct{}) {
+// fails or blocks for too long, the parent is gone or stop is closed.
+func statusFeed(w io.Writer, dir string, every time.Duration, stop <-chan struct{}, fo feedOpts) {
+	if fo.writeTimeout <= 0 {
+		fo.writeTimeout = feedWriteTimeout
+	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		if _, err := os.Stat(dir); err != nil {
 			return
 		}
+		if fo.parent > 0 && !pidAlive(fo.parent) {
+			return
+		}
 		if line, ended, ok := feedLine(dir, time.Now()); ok {
-			if _, err := io.WriteString(w, line+"\n"); err != nil || ended {
+			if !writeWithin(w, line+"\n", fo.writeTimeout) || ended {
 				return
 			}
 		}
@@ -65,6 +87,21 @@ func statusFeed(w io.Writer, dir string, every time.Duration, stop <-chan struct
 		case <-stop:
 			return
 		}
+	}
+}
+
+// writeWithin writes s to w; false when the write failed or had not finished
+// after d (the write goroutine is left behind: the caller is about to exit).
+func writeWithin(w io.Writer, s string, d time.Duration) bool {
+	res := make(chan error, 1)
+	go func() { _, err := io.WriteString(w, s); res <- err }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case err := <-res:
+		return err == nil
+	case <-t.C:
+		return false
 	}
 }
 

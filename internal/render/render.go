@@ -154,10 +154,45 @@ func (r *Renderer) drawStatus(b *bytes.Buffer, now time.Time) {
 	default:
 		return
 	}
-	b.WriteString(clearLine + ansiOrange + spinnerFrames[r.frame%len(spinnerFrames)] + ansiReset +
-		" " + ansiDim + text + " " + strconv.Itoa(secs) + "s" + ansiReset)
+	b.WriteString(StatusLine(r.frame, text, secs))
 	r.frame++
 	r.drawn = true
+}
+
+// StatusLine is the in-stream status line for animation frame frame (any
+// number: it wraps) and text from StatusWording or the renderer's own
+// wording, with secs elapsed: the clear-line prefix, the orange spinner, the
+// dim text and seconds. Tick draws exactly this, so `attach` (which draws the
+// status of a turn it watches from a file) cannot drift from the foreground.
+func StatusLine(frame int, text string, secs int) string {
+	if frame < 0 {
+		frame = 0
+	}
+	return clearLine + ansiOrange + spinnerFrames[frame%len(spinnerFrames)] + ansiReset +
+		" " + ansiDim + text + " " + strconv.Itoa(secs) + "s" + ansiReset
+}
+
+// ClearStatus is what erases a drawn status line.
+const ClearStatus = clearLine
+
+// StatusWording is the in-stream status text for a turn that is waiting (for
+// another tab) or running with the given step (see Stepper); step "" is a
+// turn that has not reported one yet, which the foreground shows as
+// connecting. ok is false when no status is shown: once the reply is being
+// written the renderer clears its line.
+func StatusWording(waiting bool, step string) (text string, ok bool) {
+	switch {
+	case waiting:
+		return StepWaiting + "…", true
+	case step == "":
+		return "connecting…", true
+	case step == StepThinking:
+		return "thinking…", true
+	case step == StepWriting:
+		return "", false
+	}
+	name, _, _ := strings.Cut(step, ": ")
+	return "running " + name + "…", true
 }
 
 // setStatus handles an event.Status.

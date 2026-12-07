@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vitahoang/cli-agent/internal/render"
 	"github.com/vitahoang/cli-agent/internal/turnfile"
 )
 
@@ -81,6 +82,7 @@ const (
 
 const (
 	attachPoll  = 50 * time.Millisecond
+	statusFrame = 80 * time.Millisecond // the spinner's pace, as the foreground's tick
 	attachGrace = 2 * time.Second
 )
 
@@ -92,6 +94,7 @@ type attachOpts struct {
 	color    bool
 	tty      *os.File         // the terminal: input is read from it, mode set on it
 	out      io.Writer        // where the turn's output is shown
+	status   io.Writer        // where the transient status line is drawn; nil: none
 	errOut   io.Writer        // attach's own messages
 	signals  <-chan os.Signal // TERM/HUP/INT/QUIT: restore the terminal and leave
 	poll     time.Duration
@@ -142,11 +145,21 @@ func runAttach(env Env, args []string) int {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	defer signal.Stop(sigs)
-	return attach(attachOpts{
+	o := attachOpts{
 		dir: d, pid: *pid, key: k, semantic: *semantic, color: *color == "on",
 		tty: tty, out: env.Stdout, errOut: env.Stderr, signals: sigs,
 		poll: attachPoll, grace: attachGrace,
-	})
+	}
+	if attachStatusEnabled(o.color, env.Getenv) {
+		o.status = env.Stdout
+	}
+	return attach(o)
+}
+
+// attachStatusEnabled: the in-stream status line needs colour, as the
+// foreground's does, and CLI_AGENT_NO_STATUS turns it off.
+func attachStatusEnabled(color bool, getenv func(string) string) bool {
+	return color && getenv != nil && getenv("CLI_AGENT_NO_STATUS") == ""
 }
 
 // rawMode switches the terminal to raw input (no line editing, echo or
@@ -276,7 +289,56 @@ func attach(o attachOpts) (rc int) {
 	if o.semantic {
 		fmt.Fprint(o.out, "\x1b]133;C\a")
 	}
+
+	// The transient status line (spec §7.9): drawn at the start of a line
+	// only, with the foreground renderer's wording and frames, from the
+	// status file; cleared before output, before the block closes and before
+	// leaving. It goes to o.status, never to out, so it is not part of seen.
+	var (
+		drawn     bool
+		atBOL     = true // nothing written yet, or the last byte was a newline
+		frame     int
+		lastText  string
+		lastSince time.Time
+		lastDraw  time.Time
+	)
+	clearStatus := func() {
+		if drawn {
+			_, _ = io.WriteString(o.status, render.ClearStatus)
+			drawn = false
+		}
+	}
+	defer clearStatus() // every way out, before the terminal mode goes back
+	drawStatus := func(st turnfile.Status, mine bool) {
+		if o.status == nil {
+			return
+		}
+		var text string
+		ok := true
+		switch {
+		case !mine || st.PID == 0:
+			text, ok = render.StatusWording(false, "")
+		case st.State == turnfile.Ended:
+			ok = false
+		default:
+			text, ok = render.StatusWording(st.State == turnfile.Waiting, st.Step)
+		}
+		if !ok || !atBOL {
+			clearStatus()
+			return
+		}
+		now := time.Now()
+		if text != lastText {
+			lastText, lastSince = text, now
+		} else if drawn && now.Sub(lastDraw) < statusFrame {
+			return
+		}
+		_, _ = io.WriteString(o.status, render.StatusLine(frame, text, int(now.Sub(lastSince)/time.Second)))
+		frame++
+		drawn, lastDraw = true, now
+	}
 	closeBlock := func(status int) {
+		clearStatus()
 		if o.semantic {
 			fmt.Fprintf(o.out, "\x1b]133;D;%d\a", status)
 		}
@@ -302,6 +364,8 @@ func attach(o attachOpts) (rc int) {
 		}
 		data := c.Data[:len(c.Data)-hold]
 		if len(data) > 0 {
+			clearStatus()
+			atBOL = data[len(data)-1] == '\n'
 			n, err := o.out.Write(data)
 			if err != nil {
 				notice := 0
@@ -355,12 +419,16 @@ func attach(o attachOpts) (rc int) {
 			if again, err := o.dir.Status(); err == nil && again.State == turnfile.Ended {
 				return finish(again.Exit)
 			}
+			clearStatus()
 			fmt.Fprintln(o.errOut, "cli-agent: the turn is gone")
 			return finish(attachExitFailed)
 		case (!mine || st.PID == 0) && time.Since(start) > o.grace && (o.pid == 0 || !pidAlive(o.pid)):
+			clearStatus()
 			fmt.Fprintln(o.errOut, "cli-agent: the turn left no status")
 			return finish(attachExitFailed)
 		}
+
+		drawStatus(st, mine)
 
 		select {
 		case sig := <-o.signals:

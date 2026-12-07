@@ -184,3 +184,41 @@ func TestStatusReappearsBetweenTurns(t *testing.T) {
 		t.Errorf("got %q\nwant %q", got, want)
 	}
 }
+
+// The shell-side watcher (attach) draws the same line the renderer does,
+// from a turn's status file: same wording, same frames, same layout.
+func TestStatusLineIsWhatTickDraws(t *testing.T) {
+	s := newRig(true)
+	s.r.Handle(st(event.Running, "Bash"))
+	s.take()
+	s.advance(3 * time.Second)
+	s.tick()
+	text, ok := StatusWording(false, ToolStep("Bash", "ls", 0))
+	if !ok {
+		t.Fatal("no wording for a tool step")
+	}
+	if got, want := StatusLine(1, text, 3), s.take(); got != want {
+		t.Errorf("StatusLine = %q, Tick drew %q", got, want)
+	}
+}
+
+func TestStatusWording(t *testing.T) {
+	for _, c := range []struct {
+		waiting bool
+		step    string
+		want    string
+		ok      bool
+	}{
+		{false, "", "connecting…", true},
+		{false, StepThinking, "thinking…", true},
+		{false, "Bash: npm test", "running Bash…", true},
+		{false, "Read", "running Read…", true},
+		{true, StepWaiting, "waiting for another tab…", true},
+		{false, StepWriting, "", false}, // the renderer clears its line when the answer starts
+	} {
+		got, ok := StatusWording(c.waiting, c.step)
+		if got != c.want || ok != c.ok {
+			t.Errorf("StatusWording(%v, %q) = %q, %v; want %q, %v", c.waiting, c.step, got, ok, c.want, c.ok)
+		}
+	}
+}
