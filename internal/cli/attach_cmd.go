@@ -178,7 +178,7 @@ func attach(o attachOpts) (rc int) {
 	if o.semantic {
 		fmt.Fprint(o.out, "\x1b]133;C\a")
 	}
-	seen := o.dir.Seen()
+	seen, turnID := o.dir.Seen()
 	closeBlock := func(status int) {
 		if o.semantic {
 			fmt.Fprintf(o.out, "\x1b]133;D;%d\a", status)
@@ -186,7 +186,7 @@ func attach(o attachOpts) (rc int) {
 	}
 	// show prints what the turn has written since seen.
 	show := func() {
-		c, err := o.dir.ReadOut(seen, o.color)
+		c, err := o.dir.ReadOut(seen, turnID, o.color)
 		if err != nil {
 			return
 		}
@@ -194,10 +194,11 @@ func attach(o attachOpts) (rc int) {
 			o.out.Write(c.Data)
 		}
 		seen = c.Next
+		turnID = c.TurnID
 	}
 	finish := func(code int) int {
 		show()
-		_ = o.dir.SaveSeen(seen)
+		_ = o.dir.SaveSeen(seen, turnID)
 		closeBlock(code)
 		return code
 	}
@@ -226,7 +227,7 @@ func attach(o attachOpts) (rc int) {
 
 		select {
 		case sig := <-o.signals:
-			_ = o.dir.SaveSeen(seen)
+			_ = o.dir.SaveSeen(seen, turnID)
 			undo()
 			if s, ok := sig.(syscall.Signal); ok {
 				return 128 + int(s)
@@ -247,7 +248,7 @@ func attach(o attachOpts) (rc int) {
 		if m == 0 && (rerr != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0) {
 			// the terminal went away: stop watching, the turn goes on
 			_ = o.dir.SetDetached(true)
-			_ = o.dir.SaveSeen(seen)
+			_ = o.dir.SaveSeen(seen, turnID)
 			return attachExitDetached
 		}
 		pending = append(pending, buf[:m]...)
@@ -256,7 +257,7 @@ func attach(o attachOpts) (rc int) {
 			case bytes.HasPrefix(pending, o.key):
 				show()
 				_ = o.dir.SetDetached(true)
-				_ = o.dir.SaveSeen(seen)
+				_ = o.dir.SaveSeen(seen, turnID)
 				closeBlock(0)
 				return attachExitDetached
 			case len(pending) < len(o.key) && bytes.HasPrefix(o.key, pending):

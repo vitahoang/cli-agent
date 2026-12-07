@@ -92,7 +92,7 @@ func newRig(t *testing.T) *attachRig {
 	}
 	m, s := ptyPair(t)
 	r := &attachRig{t: t, dir: d, master: m, slave: s, out: &safeBuf{}, errs: &safeBuf{}}
-	w, err := d.CreateOut()
+	w, err := d.CreateOut(77)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestAttachReplaysFromSeenAndPassesExitCode(t *testing.T) {
 	r := newRig(t)
 	r.say("hello world\n")
 	r.ended(3)
-	if err := r.dir.SaveSeen(6); err != nil {
+	if err := r.dir.SaveSeen(6, 77); err != nil {
 		t.Fatal(err)
 	}
 	rc := r.wait(r.start())
@@ -221,8 +221,22 @@ func TestAttachReplaysFromSeenAndPassesExitCode(t *testing.T) {
 	if got := r.out.String(); got != "world\n" {
 		t.Errorf("output %q, want %q", got, "world\n")
 	}
-	if got := r.dir.Seen(); got != 12 {
-		t.Errorf("seen = %d, want 12", got)
+	if got, id := r.dir.Seen(); got != 12 || id != 77 {
+		t.Errorf("seen = %d,%d, want 12,77", got, id)
+	}
+}
+
+// A "seen" left by an earlier turn must not skip the start of this one.
+func TestAttachSeenFromAnotherTurnReplaysFromStart(t *testing.T) {
+	r := newRig(t)
+	r.say("hello world\n")
+	r.ended(0)
+	if err := r.dir.SaveSeen(6, 5); err != nil { // id 5, the rig's turn is 77
+		t.Fatal(err)
+	}
+	r.wait(r.start())
+	if got := r.out.String(); got != "hello world\n" {
+		t.Errorf("output %q, want the whole reply", got)
 	}
 }
 
@@ -291,8 +305,8 @@ func TestAttachToggleDetachesAndExits10(t *testing.T) {
 	if !st.Detached {
 		t.Error("detached not set")
 	}
-	if got := r.dir.Seen(); got != 3 {
-		t.Errorf("seen = %d, want 3", got)
+	if got, id := r.dir.Seen(); got != 3 || id != 77 {
+		t.Errorf("seen = %d,%d, want 3,77", got, id)
 	}
 }
 
