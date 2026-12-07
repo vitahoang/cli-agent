@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build unix
 
 package cli
 
@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/vitahoang/cli-agent/internal/backend"
 	"github.com/vitahoang/cli-agent/internal/turnfile"
 )
 
@@ -24,7 +26,7 @@ func readOut(t *testing.T, dir string, color bool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := d.ReadOut(0, color)
+	c, err := d.ReadOut(0, 0, color)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,5 +320,168 @@ func TestTurnFlagsRefusedWhereUnsupported(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err == nil {
 		t.Error("the folder was created")
+	}
+}
+
+// recordStatus collects every status change the turn makes (state/step).
+func recordStatus(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	turnStatusHook = func(st turnfile.State, step string) {
+		mu.Lock()
+		got = append(got, string(st)+"/"+step)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { turnStatusHook = nil })
+	return func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), got...) }
+}
+
+// The previous turn's leftovers never show next to the new turn: the fresh
+// status (new pid and id, not detached, exit 0) is there before out is
+// replaced, and out's turn id is the status's.
+func TestTurnDirReplacesStaleTurn(t *testing.T) {
+	a := newAskEnv(t)
+	dir := filepath.Join(t.TempDir(), "turn")
+	d, _ := turnfile.Open(dir)
+	d.Update(func(s *turnfile.Status) {
+		s.PID, s.ID, s.State, s.Exit, s.Detached, s.Step = 1, 5, turnfile.Ended, 7, true, "old"
+	})
+	w, _ := d.CreateOut(5)
+	w.Write([]byte("old output"))
+	w.Close()
+	t.Setenv("FAKE_FIXTURES", "-")
+	waitReady, release := holdTurns(t)
+	rcc := make(chan int, 1)
+	go func() { rcc <- a.run(turnArgs(dir, "--", "hi")...) }()
+	waitReady()
+	s := statusOf(t, dir)
+	if s.State != turnfile.Running || s.PID != os.Getpid() || s.Detached || s.Exit != 0 || s.ID == 0 || s.ID == 5 {
+		t.Fatalf("stale status: %+v", s)
+	}
+	c, _ := d.ReadOut(0, 0, false)
+	if c.TurnID != s.ID || strings.Contains(string(c.Data), "old output") {
+		t.Fatalf("out: %+v (status id %d)", c, s.ID)
+	}
+	release()
+	<-rcc
+}
+
+// Whatever way the ask ends before the turn starts, the status ends with its
+// exit code and the message is in out.
+func TestTurnDirEarlyExitsEndTheStatus(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args   []string
+		inTurn bool
+		want   string
+	}{
+		"nested ask":  {args: []string{"--", "hi"}, inTurn: true, want: "inside a cli-agent turn"},
+		"empty":       {args: []string{"--", " "}, want: "empty message"},
+		"bad option":  {args: []string{"--nonsense", "--", "hi"}, want: "nonsense"},
+		"bad width":   {args: []string{"--width", "0", "--", "hi"}, want: "--width"},
+		"bad backend": {args: []string{"--backend", "nope", "--", "hi"}, want: "unknown backend"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAskEnv(t)
+			if tc.inTurn {
+				base := a.env.Getenv
+				a.env.Getenv = func(k string) string {
+					if k == backend.InTurnEnv {
+						return "1"
+					}
+					return base(k)
+				}
+			}
+			dir := filepath.Join(t.TempDir(), "turn")
+			args := append([]string{"ask", "--turn-dir", dir}, tc.args...)
+			rc := a.run(args...)
+			if rc != exitUsage && rc != exitBackendErr {
+				t.Fatalf("rc=%d", rc)
+			}
+			if s := statusOf(t, dir); s.State != turnfile.Ended || s.Exit != rc || s.PID != os.Getpid() {
+				t.Fatalf("status %+v, rc=%d", s, rc)
+			}
+			if got := readOut(t, dir, false); !strings.Contains(got, tc.want) {
+				t.Fatalf("out %q lacks %q", got, tc.want)
+			}
+			if a.err.Len() != 0 || a.out.Len() != 0 {
+				t.Fatalf("output outside out: %q %q", a.out.String(), a.err.String())
+			}
+		})
+	}
+}
+
+// Once the conversation lock is free the status is running again: with no
+// event to say so, only the end of the wait does.
+func TestTurnDirRunningAfterTheLockWait(t *testing.T) {
+	a := newAskEnv(t)
+	a.env.LockTimeout = 0
+	t.Setenv("FAKE_FIXTURES", "-") // the backend says nothing
+	waitReady, release := holdTurns(t)
+	unlock, err := a.store().Lock(context.Background(), a.key(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "turn")
+	rcc := make(chan int, 1)
+	go func() { rcc <- a.run(turnArgs(dir, "--", "hi")...) }()
+	waitStatus(t, dir, "state waiting", func(s turnfile.Status) bool { return s.State == turnfile.Waiting })
+	unlock()
+	waitReady()
+	if s := statusOf(t, dir); s.State != turnfile.Running || s.Step != "thinking" {
+		t.Fatalf("after the wait: %+v", s)
+	}
+	release()
+	<-rcc
+}
+
+// Accepted by the daemon after waiting in its queue: running again, before
+// the backend says anything.
+func TestTurnDirRunningAfterTheDaemonQueue(t *testing.T) {
+	w := newWarmEnv(t, "slow,hold")
+	rel := filepath.Join(t.TempDir(), "release")
+	t.Setenv("FAKE_RELEASE", rel)
+	cl, done := w.runningOutside(t)
+	dir := filepath.Join(t.TempDir(), "turn")
+	b := w.bg(turnArgs(dir, "--mode", "manual", "--", "second")...)
+	w.queuedN(t, cl, 1)
+	waitStatus(t, dir, "state waiting", func(s turnfile.Status) bool { return s.State == turnfile.Waiting })
+	cl.Interrupt(w.key())
+	done()
+	s := waitStatus(t, dir, "state running", func(s turnfile.Status) bool { return s.State == turnfile.Running })
+	if s.Step != "thinking" {
+		t.Fatalf("%+v", s)
+	}
+	os.WriteFile(rel, []byte("1"), 0o644)
+	if rc := b.wait(t, "the turn"); rc != 0 {
+		t.Fatalf("rc=%d err=%q", rc, b.err.String())
+	}
+}
+
+// Steps are recorded on the warm path too.
+func TestTurnDirWarmRecordsSteps(t *testing.T) {
+	steps := recordStatus(t)
+	w := newWarmEnv(t, "t1")
+	dir := filepath.Join(t.TempDir(), "turn")
+	if rc := w.run(turnArgs(dir, "--mode", "manual", "--", "hi")...); rc != 0 {
+		t.Fatalf("rc=%d", rc)
+	}
+	got := strings.Join(steps(), " ")
+	if !strings.Contains(got, "running/writing reply") || !strings.HasSuffix(got, "ended/") {
+		t.Fatalf("steps: %s", got)
+	}
+}
+
+// The step goes back to the status file after a wait even when it equals the
+// one the renderer last reported.
+func TestTurnStatusRunningResetsTheRenderersStep(t *testing.T) {
+	d, _ := turnfile.Open(filepath.Join(t.TempDir(), "t"))
+	ts := newTurnStatus(d, 1, 7, time.Now())
+	resets := 0
+	ts.onReset = func() { resets++ }
+	ts.waiting()
+	ts.running()
+	if resets != 2 {
+		t.Fatalf("resets = %d", resets)
 	}
 }

@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -65,17 +66,61 @@ type turnStatus struct {
 	state turnfile.State
 	cur   string
 	ended bool
+	// onReset, when set, is called when the state is set from outside the
+	// event stream (waiting, running): the renderer forgets its current step.
+	onReset func()
 }
 
-// newTurnStatus records the turn's start: running, thinking. Detached is left
-// as it is: attach may have set it already.
-func newTurnStatus(d *turnfile.Dir, pid int, now time.Time) *turnStatus {
+// newTurnStatus records the turn's start as a fresh status: this pid, the
+// turn id, running, thinking, exit 0 and not detached. Nothing of an earlier
+// turn in the folder survives in it. The caller writes it BEFORE replacing
+// out, so a poller never sees the old turn's status next to the new turn's
+// (empty) output.
+func newTurnStatus(d *turnfile.Dir, pid int, id int64, now time.Time) *turnStatus {
 	t := &turnStatus{d: d, state: turnfile.Running, cur: render.StepThinking}
 	_, _ = d.Update(func(s *turnfile.Status) {
-		s.PID, s.State, s.Started, s.Step, s.Exit = pid, t.state, now.Unix(), t.cur, 0
+		*s = turnfile.Status{PID: pid, ID: id, State: t.state, Started: now.Unix(), Step: t.cur}
 	})
 	return t
 }
+
+// turnColor is the colour of a turn: the flag, else on unless NO_COLOR is set.
+func turnColor(env Env, flag string) bool {
+	switch flag {
+	case "on":
+		return true
+	case "off":
+		return false
+	}
+	return render.ColorEnabled(true, env.Getenv)
+}
+
+// peekTurnDir is the value of the last --turn-dir in args (before "--"), or
+// "". It lets a turn's status end even when the command line is wrong.
+func peekTurnDir(args []string) string {
+	dir := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		name, val, hasVal := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if !strings.HasPrefix(a, "-") || name != "turn-dir" {
+			continue
+		}
+		if hasVal {
+			dir = val
+		} else if i+1 < len(args) {
+			dir = args[i+1]
+			i++
+		}
+	}
+	return dir
+}
+
+// turnStatusHook, when set (tests), sees every change of state or step that
+// is written.
+var turnStatusHook func(turnfile.State, string)
 
 func (t *turnStatus) set(state turnfile.State, step string) {
 	if t == nil {
@@ -88,14 +133,26 @@ func (t *turnStatus) set(state turnfile.State, step string) {
 	}
 	t.state, t.cur = state, step
 	_, _ = t.d.Update(func(s *turnfile.Status) { s.State, s.Step = state, step })
+	if turnStatusHook != nil {
+		turnStatusHook(state, step)
+	}
+}
+
+// setOutside sets the state from outside the event stream and makes the
+// renderer forget its current step, so the two never disagree about it.
+func (t *turnStatus) setOutside(state turnfile.State, step string) {
+	if t != nil && t.onReset != nil {
+		t.onReset()
+	}
+	t.set(state, step)
 }
 
 // waiting: the turn waits for another one (the conversation lock or the
 // daemon's queue).
-func (t *turnStatus) waiting() { t.set(turnfile.Waiting, render.StepWaiting) }
+func (t *turnStatus) waiting() { t.setOutside(turnfile.Waiting, render.StepWaiting) }
 
 // running: the turn has the conversation and starts working.
-func (t *turnStatus) running() { t.set(turnfile.Running, render.StepThinking) }
+func (t *turnStatus) running() { t.setOutside(turnfile.Running, render.StepThinking) }
 
 // step records the current step (render.Stepper's wording).
 func (t *turnStatus) step(step string) { t.set(turnfile.Running, step) }
@@ -112,4 +169,7 @@ func (t *turnStatus) end(exit int) {
 	}
 	t.ended, t.state, t.cur = true, turnfile.Ended, ""
 	_, _ = t.d.Update(func(s *turnfile.Status) { s.State, s.Step, s.Exit = turnfile.Ended, "", exit })
+	if turnStatusHook != nil {
+		turnStatusHook(turnfile.Ended, "")
+	}
 }

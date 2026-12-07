@@ -20,6 +20,12 @@ const (
 const (
 	maxToolName = maxStatusDetail // runes of a tool name
 	maxToolArg  = 80              // runes of the whole label without a width
+
+	// StatusPrefixWidth is the width of what the shell's status line shows
+	// before the step, "⠼ agent · mm:ss · ". It is the one place that number
+	// lives: a step is cut to the terminal width minus it.
+	StatusPrefixWidth = 18
+	minStepWidth      = 8
 )
 
 // Cut makes s one sanitised line (control sequences stripped, runs of
@@ -35,25 +41,35 @@ func Cut(s string, max int) string {
 
 // ToolStep is the step of a tool call: "<Tool>" or "<Tool>: <short arg>".
 // The tool name is cut like the in-stream status cuts it; the whole label is
-// cut to width runes (maxToolArg when width <= 0), never wrapped.
+// cut to what a terminal of width columns leaves after the status line's
+// prefix (StatusPrefixWidth), at least minStepWidth runes, never wrapped. A
+// width <= 0 means maxToolArg runes.
 func ToolStep(name, arg string, width int) string {
 	label := Cut(name, maxToolName)
 	if arg = oneLine(arg); arg != "" {
 		label += ": " + arg
 	}
-	if width <= 0 {
-		width = maxToolArg
+	limit := maxToolArg
+	if width > 0 {
+		limit = max(width-StatusPrefixWidth, minStepWidth)
 	}
-	return Cut(label, width)
+	return Cut(label, limit)
 }
 
 // Stepper turns the events of a turn into its current step. The zero value
 // is ready to use; it is not safe for concurrent use.
 type Stepper struct {
-	// Width, when positive, is the width in runes a step is cut to.
+	// Width, when positive, is the terminal width a step is cut to fit
+	// (after StatusPrefixWidth).
 	Width int
 	cur   string
 }
+
+// Reset forgets the current step, so the next one is reported even when it
+// equals it. A caller that overrides the step from outside (a turn that
+// starts waiting, or running again) calls it to keep its copy and this one in
+// step.
+func (s *Stepper) Reset() { s.cur = "" }
 
 // Observe takes one event and returns the new step and true when the step
 // changed.

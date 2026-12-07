@@ -53,7 +53,9 @@ func TestStepCutMatchesInStreamStatus(t *testing.T) {
 }
 
 func TestToolStepFitsWidth(t *testing.T) {
-	s := Stepper{Width: 20}
+	// the shell's line is "⠼ agent · m:ss · <step>": the step gets what the
+	// width leaves after that prefix
+	s := Stepper{Width: StatusPrefixWidth + 20}
 	s.Observe(event.Status{Phase: event.Running, Detail: "Edit"})
 	got, _ := s.Observe(event.Tool{Name: "Edit", Summary: "internal/cli/ask.go and more and more"})
 	if n := len([]rune(got)); n != 20 || !strings.HasSuffix(got, "…") || !strings.HasPrefix(got, "Edit: internal") {
@@ -82,5 +84,24 @@ func TestRendererOnStep(t *testing.T) {
 	want := "thinking|Bash|Bash: ls|writing reply"
 	if got := strings.Join(steps, "|"); got != want {
 		t.Errorf("got %q want %q", got, want)
+	}
+}
+
+func TestStatusPrefixWidth(t *testing.T) {
+	// "⠼ agent · mm:ss · "
+	if n := len([]rune("⠼ agent · 59:59 · ")); n != StatusPrefixWidth {
+		t.Fatalf("StatusPrefixWidth = %d, the prefix is %d runes", StatusPrefixWidth, n)
+	}
+}
+
+func TestStepperResetReportsTheSameStepAgain(t *testing.T) {
+	var s Stepper
+	s.Observe(event.Status{Phase: event.Thinking})
+	if _, ok := s.Observe(event.Status{Phase: event.Thinking}); ok {
+		t.Fatal("repeat reported")
+	}
+	s.Reset()
+	if got, ok := s.Observe(event.Status{Phase: event.Thinking}); !ok || got != "thinking" {
+		t.Fatalf("after Reset: %q %v", got, ok)
 	}
 }

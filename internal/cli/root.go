@@ -46,6 +46,9 @@ type Env struct {
 	// when empty. It is part of the build identity compared with the
 	// daemon's (an older build is replaced by draining it).
 	Version string
+
+	// turn is the background turn's folder, set by runAskGuarded for runAsk.
+	turn *turnRun
 }
 
 // Command is one subcommand. Run receives the arguments after the name.

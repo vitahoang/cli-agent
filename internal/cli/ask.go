@@ -257,6 +257,15 @@ func resolveTarget(env Env, backendFlag, modeFlag string) (*askTarget, int) {
 // runAsk runs one ask and tells herdr (when we run in one of its panes) that
 // the agent is working until it ends, whatever way it ends.
 func runAsk(env Env, args []string) int {
+	if dir := peekTurnDir(args); dir != "" && turnSupported {
+		return runAskGuarded(env, args, dir)
+	}
+	return runAskMain(env, args)
+}
+
+// runAskMain is runAsk's body. In a background turn (env.turn set by
+// runAskGuarded) its output and errors go into the turn folder.
+func runAskMain(env Env, args []string) int {
 	// A nested ask fails at once, and a bad command line is a usage error:
 	// neither may report the pane working (or idle, while the outer turn runs).
 	if inTurn(env, "ask") {
@@ -270,7 +279,12 @@ func runAsk(env Env, args []string) int {
 	h.Working()
 	defer h.Idle()
 	if o.turnDir != "" {
-		return runAskToFile(env, o)
+		if env.turn == nil { // runAsk and parseAsk disagree about the flag
+			fmt.Fprintln(env.Stderr, "cli-agent: internal error: turn folder not opened")
+			return exitUsage
+		}
+		o.turn = env.turn
+		o.turn.color, o.turn.width = turnColor(env, o.color), o.width
 	}
 	return runAskTurn(env, o)
 }
@@ -339,6 +353,9 @@ func runAskTurn(env Env, o askOpts) int {
 	status := color && env.Getenv("CLI_AGENT_NO_STATUS") == "" && o.turn == nil
 	ropts.Color, ropts.Status, ropts.TTY = color, status, tty
 	r := render.New(out, ropts)
+	if o.turn != nil {
+		o.turn.status.onReset = r.ResetStep
+	}
 	defer r.Close()
 	note := func(s string) {
 		if color {
@@ -415,6 +432,7 @@ func runAskTurn(env Env, o askOpts) int {
 		if rc, fallback := wa.run(); !fallback {
 			return rc
 		}
+		o.turn.statusOrNil().running() // it may have waited in the daemon's queue
 	}
 
 	// read again (the warm attempt may have changed it)

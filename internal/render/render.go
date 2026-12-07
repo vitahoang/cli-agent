@@ -51,7 +51,8 @@ type Options struct {
 	// each time it changes. It works without the live status line: a turn
 	// rendered to a file reports its step this way.
 	OnStep func(step string)
-	// Width, when positive, bounds a step's length in runes (see Stepper).
+	// Width, when positive, is the terminal width a step is cut to fit (see
+	// Stepper).
 	Width int
 }
 
@@ -255,6 +256,10 @@ func (r *Renderer) Handle(e event.Event) {
 		_, _ = r.w.Write(b.Bytes())
 	}
 }
+
+// ResetStep makes the next step event be reported through Options.OnStep even
+// if it repeats the last one (see Stepper.Reset).
+func (r *Renderer) ResetStep() { r.stepper.Reset() }
 
 // Close ensures the output ends with a newline. It is idempotent.
 func (r *Renderer) Close() {
