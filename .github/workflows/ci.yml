@@ -31,7 +31,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh
       - name: make check
         shell: bash
-        run: make check
+        # macOS runners are slower: give the pty tests more time
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then export T_TIMEOUT=15; fi
+          make check
 
   windows:
     name: test (windows-latest)

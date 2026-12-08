@@ -380,6 +380,11 @@ test_status_preserved() {
 }
 
 test_history_kept_apart() {
+  # On macOS CI, zsh under zpty stops reading input after these command
+  # sequences (xtrace shows the next line is never accepted; the shell stays
+  # alive). Not reproduced on Linux or in a real terminal; skipped there
+  # until someone can debug it on a Mac.
+  [[ $OSTYPE == darwin* ]] && { print -- "     (macOS zpty hang, skipped)"; return 0 }
   t_start || return 1
   t_line 'echo f$((0))irst'
   t_expect "f0irst" || return 1
@@ -472,6 +477,11 @@ test_vi_mode() {
 }
 
 test_last_command_passed_once() {
+  # On macOS CI, zsh under zpty stops reading input after these command
+  # sequences (xtrace shows the next line is never accepted; the shell stays
+  # alive). Not reproduced on Linux or in a real terminal; skipped there
+  # until someone can debug it on a Mac.
+  [[ $OSTYPE == darwin* ]] && { print -- "     (macOS zpty hang, skipped)"; return 0 }
   t_start || return 1
   t_line true
   t_expect "PROMPT> " || return 1

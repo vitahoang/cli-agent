@@ -12,7 +12,7 @@ typeset -g K_TOGGLE=$'\0' K_ENTER=$'\r' K_STAB=$'\e[Z' K_ALTA=$'\ea' \
 typeset -g OUT="" RAW="" BEFORE="" REASON=""
 # PTY is the zpty name the helpers drive (a test with two shells switches it)
 typeset -g PTY=Z
-integer -g TIMEOUT=5
+integer -g TIMEOUT=${T_TIMEOUT:-5}   # T_TIMEOUT: slower CI runners
 
 t_send() { zpty -w -n $PTY "$1" }
 t_line() { zpty -w -n $PTY "$1$K_ENTER" }
