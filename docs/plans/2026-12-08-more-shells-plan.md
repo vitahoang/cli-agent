@@ -38,6 +38,36 @@ Answer each of these with a working script, on bash 4.4, bash 5.2 and bash 5.2 +
 - **Output:** a findings note, appended to this plan as "A1 findings", naming the mechanism chosen for each item.
 - **Gate:** if item 1 has no in-place route that works on 4.4, 5.2 and ble.sh, **stop and ask the user** before A4 (§11 item 2).
 
+### A1 findings (2026-12-08)
+
+Tested in tmux on bash 4.4.18, 5.0, 5.1 and 5.2.21, and on 5.2 with ble.sh 0.4.0-devel3.
+
+**One mechanism for every action that changes the prompt or runs something: "stash, accept empty, act in the prompt hook".**
+
+- A key is bound to a readline macro: `"<key>": "\C-x<a>\C-x\C-m\C-x<b>"`.
+  - `\C-x<a>` is a `bind -x` function that records the intent (toggle, enter, mode, backend), saves `READLINE_LINE`/`READLINE_POINT` when the line must survive, and empties the line.
+  - `\C-x\C-m` is bound to plain `accept-line`. Bind it to a private sequence, because the user's `\C-m` gets rebound.
+  - `\C-x<b>` is a `bind -x` function that restores the saved line. It runs inside the *next* `readline()` call: macro text left over after `accept-line` is still read.
+- Accepting an empty line adds nothing to history, runs no `PS0` command, and leaves `$?` unchanged.
+- The hook, our function first in `PROMPT_COMMAND`, does the work, then sets `PS1` for the new prompt.
+- **Marker in place:** before the new prompt is drawn, the hook prints `\e[<rows>A\r\e[J` *straight to the tty, once*. `<rows>` is the screen rows of the prompt being left (`${PS1@P}`, with `\001…\002` stripped, counting newlines and wraps at `$COLUMNS`). This erases the old prompt, so the new one, with the marker, replaces it in place.
+  - Never put that escape inside `PS1`: readline repaints the whole prompt on some redisplays, and the escape would run again.
+  - The marker goes after the prompt's last line, right before the input (spec §11 item 22): `PS1="$theme_ps1$marker"`.
+- **Enter:** the stash function saves the message and empties the line. After the accept, the hook runs `cli-agent ask` as an ordinary foreground command, outside readline.
+  - The tty is in cooked mode, output streams, and Ctrl+C reaches `ask`, which exits 130. The prompt comes back, and `$?` is still the user's last status (restore it with `( exit $st )` before handing on).
+  - The hook must not rely on code after `ask` when `ask` dies of SIGINT. Set up the next prompt's state first.
+  - The sent line vanishes from the screen, because it was emptied before the accept. The hook must erase the empty marker line and reprint `<prompt last line><marker><message>` before running `ask`, so the question stays visible as in zsh.
+- **Type-ahead:** after `ask` returns, drain the tty: `while IFS= read -r -s -n 1 -t 0.01 _ </dev/tty; do :; done`. A command typed during the reply was discarded (canary test).
+- **`!cmd`:** the stash function replaces `READLINE_LINE` with the command minus `!`, and the macro's `accept-line` runs it for real. It enters history and sets `$?`.
+- **Shell metacharacters** in a message reach `ask`'s stdin verbatim and never run (canary test).
+- **ble.sh:** the readline macro route does **not** work under ble.sh, which replaces readline. Use ble.sh's API instead:
+  - widgets `function ble/widget/cli-agent-<x> { …; }` bound with `ble-bind -m <keymap> -f '<key>' cli-agent-<x>`;
+  - for the marker, set `PS1` and `_ble_edit_PS1`, then `ble/prompt/clear` (which invalidates the textarea). This repaints in place.
+  - Enter under ble.sh still needs a mechanism for running `ask` with the terminal. Spike it at the start of A9 (candidates: `ble/widget/accept-line` with a stashed message picked up in `PROMPT_COMMAND`, or ble's `ble/util/buffer.flush` + `ble/term/leave` around the call).
+- **Test environment gotcha:** a bash built without ncurses/tinfo headers falls back to bash's bundled GNU termcap. That library has no cursor-up capability, so every redisplay goes onto a new line, which looks like a bash 4.4/5.0/5.1 bug but isn't. CI's bash 4.4 must be linked against libtinfo: put a `libtinfo.so` symlink in `LDFLAGS=-L…` if there are no dev headers, and check with `ldd` that the binary uses libtinfo.
+- **Gate:** passed. The in-place marker works on 4.4, 5.2 and ble.sh, so no fallback and no user sign-off are needed.
+- Spike scripts: `<scratchpad>/spike/m2.bash` (toggle), `m4.bash`/`m5.bash` (Enter, drain, `!cmd`), `ble2.bash` (ble.sh). They are throwaway; the findings above are what counts.
+
 ### A2. Core: `CLI_AGENT_SHELL`, inherited exports, doctor hints
 - **Files:** `internal/doctor/doctor.go` (`checkPlugin`, `Inputs`), `internal/cli/doctor_cmd.go`, `internal/doctor/doctor_test.go`, `internal/cli/doctor_cmd_test.go`, `shell/cli-agent.zsh` (exports `CLI_AGENT_SHELL=zsh` and `CLI_AGENT_SHELL_PID=$$`), `shell/test/run.zsh` (export test).
 - **Behaviour** (§6.1–2, §11 items 7 and 9):
@@ -197,4 +227,4 @@ Every B task follows the same file, test and verify pattern as its A counterpart
 
 ## Build mode
 
-There are more than five tasks per phase, so each task (A2 onwards) goes to a fresh implementer subagent (sonnet) with that task's section, the spec, and the conventions above. A2 and A3 touch different files and may run in parallel. A4–A10 run in order. A0 and A1 are done in the main session, because A1 ends at a user gate. Risky tasks (A7, B6, C6) get a review as soon as they're built. The whole branch gets one review at the end of each phase.
+There are more than five tasks per phase, so each task (A2 onwards) goes to a fresh implementer subagent (sonnet) with that task's section, the spec, and the conventions above. A2 and A3 both touch `internal/cli/doctor_cmd.go`, so they run one after the other. A4–A10 run in order. A0 and A1 are done in the main session, because A1 ends at a user gate. Risky tasks (A7, B6, C6) get a review as soon as they're built. The whole branch gets one review at the end of each phase.
