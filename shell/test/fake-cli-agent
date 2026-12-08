@@ -65,9 +65,10 @@ finish() { set_status ended $1; exit $1 }
 nap() {
   zselect -t 5
   if [[ -n $parent ]] && ! kill -0 $parent 2>/dev/null; then
-    # as the real core: the tab is gone, nobody can read the output
-    print -r -- ask-stopped >> $FAKE_LOG
+    # as the real core: the tab is gone, nobody can read the output (deleted
+    # before the log line, which tests wait for)
     [[ -n $turndir ]] && command rm -f $turndir/out $turndir/seen
+    print -r -- ask-stopped >> $FAKE_LOG
     finish 143
   fi
 }
