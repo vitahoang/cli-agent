@@ -98,7 +98,6 @@ export CLI_AGENT_PLUGIN_VERSION=1
   (( ${+_cli_agent_sl_part} ))      || typeset -g  _cli_agent_sl_part=""
   (( ${+_cli_agent_sl_hl} ))        || typeset -g  _cli_agent_sl_hl=""
   (( ${+_cli_agent_feed_fd} ))      || typeset -gi _cli_agent_feed_fd=0
-  (( ${+_cli_agent_feed_pid} ))     || typeset -gi _cli_agent_feed_pid=0
   (( ${+_cli_agent_feed_buf} ))     || typeset -g  _cli_agent_feed_buf=""
   (( ${+_cli_agent_feed_got} ))     || typeset -gi _cli_agent_feed_got=0
   (( ${+_cli_agent_feed_failed} ))  || typeset -gi _cli_agent_feed_failed=0
@@ -943,16 +942,10 @@ _cli_agent_feed_start() {
   local bin REPLY
   _cli_agent_bin; bin=$REPLY
   [[ -n $bin ]] || return 0
-  zmodload -F zsh/system b:sysread p:sysparams 2>/dev/null || return 0
+  zmodload -F zsh/system b:sysread 2>/dev/null || return 0
   local -i fd
-  local pid
-  # The subshell prints its own pid, then becomes the feed (exec keeps the
-  # pid): $! is not set by a process substitution, and closing our end alone
-  # does not always stop the feed (macOS may keep another copy of the pipe).
-  exec {fd}< <(print -r -- $sysparams[pid]; exec "$bin" status-feed --turn-dir $_cli_agent_turn_dir --parent $$ </dev/null 2>/dev/null) || return 0
-  IFS= read -r -t 2 -u $fd pid
-  _cli_agent_feed_fd=$fd _cli_agent_feed_pid=${pid:-0}
-  [[ $pid == <-> ]] || _cli_agent_feed_pid=0
+  exec {fd}< <("$bin" status-feed --turn-dir $_cli_agent_turn_dir --parent $$ </dev/null 2>/dev/null) || return 0
+  _cli_agent_feed_fd=$fd
   _cli_agent_feed_buf="" _cli_agent_feed_got=0
   zle -F -w $fd _cli_agent_feed_handler
   return 0
@@ -965,8 +958,6 @@ _cli_agent_feed_stop() {
   _cli_agent_feed_fd=0 _cli_agent_feed_buf=""
   zle -F $fd 2>/dev/null
   exec {fd}<&-
-  (( _cli_agent_feed_pid > 0 )) && kill $_cli_agent_feed_pid 2>/dev/null
-  _cli_agent_feed_pid=0
   return 0
 }
 

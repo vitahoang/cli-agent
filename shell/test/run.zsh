@@ -296,7 +296,7 @@ test_slash_resume_n_rewarms() {
   t_line "/resume 2"
   t_expect "FAKE-RESUME --backend claude 2" || return 1
   local deadline=$(( EPOCHREALTIME + 2 ))
-  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; t_nap 5; done
   log_calls
   local -a seq=(${(M)reply:#(resume|warm)*})
   is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;resume | --backend | claude | 2;warm | --backend | claude | --mode | manual" "call order" || return 1
@@ -380,11 +380,6 @@ test_status_preserved() {
 }
 
 test_history_kept_apart() {
-  # On macOS CI, zsh under zpty stops reading input after these command
-  # sequences (xtrace shows the next line is never accepted; the shell stays
-  # alive). Not reproduced on Linux or in a real terminal; skipped there
-  # until someone can debug it on a Mac.
-  [[ $OSTYPE == darwin* ]] && { print -- "     (macOS zpty hang, skipped)"; return 0 }
   t_start || return 1
   t_line 'echo f$((0))irst'
   t_expect "f0irst" || return 1
@@ -403,7 +398,7 @@ test_history_kept_apart() {
   is "$(zstat -o +mode $hf)" "0100600" "history file mode" || return 1
   t_line 'exit'
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
-  while [[ ! -s $DIR/zhist ]] && (( EPOCHREALTIME < deadline )); do zselect -t 2; done
+  while [[ ! -s $DIR/zhist ]] && (( EPOCHREALTIME < deadline )); do t_nap 2; done
   [[ -s $DIR/zhist ]] || { REASON='$HISTFILE was not written on exit'; return 1 }
   contains "$(<$DIR/zhist)" 'fc -l' '$HISTFILE' || return 1
   lacks "$(<$DIR/zhist)" zqhello '$HISTFILE' || return 1
@@ -456,7 +451,7 @@ test_vi_mode() {
   t_expect "PROMPT> " || return 1
   log_has "$ASK | manual | msg=hello" || return 1
   # Enter from the command keymap
-  t_send vimsg; t_send $K_ESC; zselect -t 20
+  t_send vimsg; t_send $K_ESC; t_nap 20
   t_send $K_ENTER
   t_expect "REPLY:vimsg" || return 1
   t_expect "PROMPT> " || return 1
@@ -467,7 +462,7 @@ test_vi_mode() {
   # Shift+Tab in insert mode and in command mode
   t_send $K_STAB
   t_pd "✦ claude [acceptEdits] ❯" || return 1
-  t_send $K_ESC; zselect -t 20
+  t_send $K_ESC; t_nap 20
   t_send $K_STAB
   t_pd "✦ claude [plan] ❯" || return 1
   t_send $K_TOGGLE; t_show || return 1     # toggle from vicmd
@@ -477,11 +472,6 @@ test_vi_mode() {
 }
 
 test_last_command_passed_once() {
-  # On macOS CI, zsh under zpty stops reading input after these command
-  # sequences (xtrace shows the next line is never accepted; the shell stays
-  # alive). Not reproduced on Linux or in a real terminal; skipped there
-  # until someone can debug it on a Mac.
-  [[ $OSTYPE == darwin* ]] && { print -- "     (macOS zpty hang, skipped)"; return 0 }
   t_start || return 1
   t_line true
   t_expect "PROMPT> " || return 1
@@ -545,7 +535,7 @@ wait_log() { # wait_log <exact entry>: the fake's log gains it within 2 s (async
   local deadline=$(( EPOCHREALTIME + 2 ))
   while (( EPOCHREALTIME < deadline )); do
     log_calls; (( ${reply[(Ie)$1]} )) && return 0
-    zselect -t 5
+    t_nap 5
   done
   log_has "$1"
 }
@@ -561,7 +551,7 @@ test_toggle_prewarms_backend() {
   # toggling off and on again warms again (refreshes the idle timer)
   t_send $K_TOGGLE; t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   local deadline=$(( EPOCHREALTIME + 2 ))
-  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; t_nap 5; done
   log_count 'warm*'; (( REPLY == 2 )) || { REASON="warm calls: $REPLY"; return 1 }
   lacks "$OUT" "fake: unknown command" || return 1
 }
@@ -582,7 +572,7 @@ test_slash_new_rewarms() {
   t_expect "new conversation" || return 1
   # reset first, then a fresh warm process for the new conversation
   local deadline=$(( EPOCHREALTIME + 2 ))
-  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; t_nap 5; done
   log_calls
   local -a seq=(${(M)reply:#(reset|warm)*})
   is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;reset | --backend | claude;warm | --backend | claude | --mode | manual" "call order" || return 1
@@ -609,8 +599,8 @@ test_no_spawn_at_source() {
     print -r -- ": > $d/before; source ${(q)PLUGIN}; : > $d/after; exit" > $d/.zshrc
     ZDOTDIR=$d HOME=$d TERM=xterm-256color zpty S strace -f -o $d/trace -e trace=execve,fork,vfork,clone,clone3,openat zsh -d -i
     local deadline=$(( EPOCHREALTIME + 5 ))
-    while [[ ! -f $d/after ]] && (( EPOCHREALTIME < deadline )); do zselect -t 2; done
-    zselect -t 20; zpty -d S 2>/dev/null
+    while [[ ! -f $d/after ]] && (( EPOCHREALTIME < deadline )); do t_nap 2; done
+    t_nap 20; zpty -d S 2>/dev/null
     local trace="$(<$d/trace)"
     if [[ $trace == *"$d/before"*"$d/after"* ]]; then
       local mid=${${trace#*"$d/before"}%%"$d/after"*}
@@ -690,7 +680,7 @@ test_ctrl_z_during_reply() {
   t_line slow
   t_expect "WAITING" || return 1
   t_send $K_CTRLZ
-  zselect -t 50
+  t_nap 50
   t_send $K_CTRLC
   t_expect "INTERRUPTED" || return 1
   t_expect "PROMPT> $MARK_MANUAL" || return 1
@@ -804,7 +794,7 @@ test_line_init_clobbered_every_prompt() {
   t_send $'\x15'
   t_line '!print Y$((1+1))Y'
   t_expect "Y2Y" || return 1
-  t_send q; zselect -t 20; t_show || return 1
+  t_send q; t_nap 20; t_show || return 1
   is "$SHOW_PD" "$MARK_MANUAL " "marker after the first redraw" || return 1
 }
 
@@ -997,7 +987,7 @@ t_wait_out() {
   while (( EPOCHREALTIME < deadline )); do
     t_turn_dir
     [[ -n $REPLY && -r $REPLY/out && "$(<$REPLY/out)" == *"$1"* ]] && return 0
-    zselect -t 5
+    t_nap 5
   done
   REASON="the turn never wrote ${(qqqq)1}"; return 1
 }
@@ -1015,7 +1005,7 @@ t_alive() {
 }
 t_wait_dead() {
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
-  while (( EPOCHREALTIME < deadline )); do t_alive || return 0; zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )); do t_alive || return 0; t_nap 5; done
   REASON="the shell did not exit"; return 1
 }
 # t_bg: agent mode, start a streaming reply, then Ctrl+Space to the background.
@@ -1091,7 +1081,7 @@ test_bg_half_typed_input_kept() {
   t_bg || return 1
   t_send 'echo half'
   t_send $K_TOGGLE                 # watching again
-  zselect -t 20
+  t_nap 20
   t_send $K_TOGGLE                 # and back to the background
   t_expect "PROMPT> " || return 1
   t_show || return 1
@@ -1132,7 +1122,7 @@ test_bg_exit_warns_once() {
   t_line exit
   t_wait_dead || return 1
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
-  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do t_nap 5; done
   log_has ask-stopped || return 1
   # the turn stops by itself and deletes what nobody can read now; what is
   # left of the folder (status.json) is pruned by the next turn
@@ -1187,7 +1177,7 @@ test_bg_keys_discarded_while_watching() {
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   t_line stream; t_expect PART1 || return 1
   t_send "echo TYPED$K_ENTER"
-  zselect -t 20
+  t_nap 20
   t_release
   t_expect "PROMPT> $MARK_MANUAL" || return 1
   _t_clean $RAW
@@ -1257,7 +1247,7 @@ t_feeds() { local -a p=($(pgrep -f "status-feed --turn-dir $DIR/" 2>/dev/null));
 t_wait_feeds() { # <count>: wait until that many feeds run
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
   while (( EPOCHREALTIME < deadline )); do
-    t_feeds; (( REPLY == $1 )) && return 0; zselect -t 5
+    t_feeds; (( REPLY == $1 )) && return 0; t_nap 5
   done
   REASON="$REPLY status-feed process(es), want $1"; return 1
 }
@@ -1270,7 +1260,7 @@ t_po() {
   while (( EPOCHREALTIME < deadline )); do
     t_show || return 1
     [[ $SHOW_PO == *"$1"* ]] && return 0
-    zselect -t 5
+    t_nap 5
   done
   REASON="POSTDISPLAY never held ${(qqqq)1}; last: ${(qqqq)SHOW_PO}"; return 1
 }
@@ -1280,7 +1270,7 @@ t_drawn() {
     while zpty -rt $PTY chunk 2>/dev/null; do RAW+=$chunk; OUT+=$chunk; done
     _t_clean $RAW
     [[ $REPLY == *"$1"* ]] && return 0
-    zselect -t 5
+    t_nap 5
   done
   REASON="never drew ${(qqqq)1}"; return 1
 }
@@ -1317,7 +1307,7 @@ test_status_line_spinner_advances() {
     t_show || return 1
     local f=${${SHOW_PO#$'\n'}[1]}
     seen[$f]=1
-    zselect -t 10
+    t_nap 10
   done
   (( $#seen >= 3 )) || { REASON="spinner frames seen: ${(k)seen}"; return 1 }
 }
@@ -1412,7 +1402,7 @@ test_status_line_with_rprompt_and_vi_mode() {
   t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
   t_step "vi step"
   t_po "vi step" || return 1
-  t_send $K_ESC; zselect -t 15   # vicmd
+  t_send $K_ESC; t_nap 15   # vicmd
   t_step "vicmd step"
   t_po "vicmd step" || return 1
 }
@@ -1465,7 +1455,7 @@ test_status_line_other_message_survives_unchanged_text() {
   t_step "waiting for another tab"; t_po "waiting for another tab" || return 1
   t_send $'\x18n'; t_expect OTHERMSG || return 1
   RAW=""
-  zselect -t 40   # many feed lines go by
+  t_nap 40   # many feed lines go by
   t_alive
   [[ $RAW != *$~SPIN* && $RAW != *$'\e[J'* ]] || { REASON="the feed redrew over a message: ${(qqqq)RAW[1,200]}"; return 1 }
   # a change of the text does redraw (a message may be wiped then: accepted)
@@ -1483,7 +1473,7 @@ test_status_line_completion_list_wins() {
   t_expect "aa1" || return 1
   RAW=""
   t_step "after list"
-  zselect -t 40
+  t_nap 40
   t_alive
   [[ $RAW != *$~SPIN* && $RAW != *$'\e[J'* ]] || { REASON="the feed redrew over the list: ${(qqqq)RAW[1,200]}"; return 1 }
   t_send x
@@ -1502,7 +1492,7 @@ test_status_line_with_real_autosuggestions() {
   t_line 'echo suggested-text-$((1+1))'; t_expect "suggested-text-2" || return 1
   t_expect "PROMPT> " || return 1
   t_bg || return 1
-  t_send 'echo sugg'; zselect -t 20   # (it fetches when no key is queued)
+  t_send 'echo sugg'; t_nap 20   # (it fetches when no key is queued)
   t_step "next to the suggestion"
   t_po "next to the suggestion" || return 1
   t_show || return 1
@@ -1530,7 +1520,7 @@ test_status_line_feed_lifecycle() {
   t_bg || return 1
   t_wait_feeds 1 || return 1
   # watching again: no feed
-  t_send $K_TOGGLE; zselect -t 20
+  t_send $K_TOGGLE; t_nap 20
   t_wait_feeds 0 || return 1
   # and back to the background: one again, still just one
   t_send $K_TOGGLE; t_expect "PROMPT> " || return 1
@@ -1558,7 +1548,7 @@ test_status_line_feed_stops_on_exit() {
 t_exitst() {
   t_wait_dead || return 1
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
-  while (( EPOCHREALTIME < deadline )) && [[ ! -s $DIR/exitst ]]; do zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )) && [[ ! -s $DIR/exitst ]]; do t_nap 5; done
   REPLY=$(<$DIR/exitst) 2>/dev/null
 }
 
@@ -1722,7 +1712,7 @@ test_bg_exec_zsh_leaves_exactly_one_feed() {
   t_line "exec zsh -d -i"
   t_expect "PROMPT> " || return 1
   t_wait_feeds 1 || return 1
-  zselect -t 40
+  t_nap 40
   t_wait_feeds 1 || return 1
 }
 
@@ -1811,7 +1801,7 @@ test_status_line_other_plugins_handler_under_no_unset() {
   t_line 'exec {fd}< <(sleep 1; echo x); zle -F $fd _h'
   t_expect 'PROMPT> ' || return 1
   RAW=""
-  zselect -t 200
+  t_nap 200
   t_alive
   _t_clean $RAW
   REASON="raw: ${(qqqq)REPLY[1,300]}"
@@ -1825,9 +1815,9 @@ test_status_line_redraws_only_on_change() {
   t_bg || return 1
   t_step "waiting for another tab"
   t_po "waiting for another tab" || return 1
-  zselect -t 10; t_alive
+  t_nap 10; t_alive
   RAW=""
-  zselect -t 60   # 600 ms: three dozen feed lines
+  t_nap 60   # 600 ms: three dozen feed lines
   t_alive
   [[ $RAW != *$~SPIN* ]] || { REASON="redrawn without a change: ${(qqqq)RAW[1,200]}"; return 1 }
   t_step "waiting for another tab, still"
@@ -1913,7 +1903,7 @@ test_bg_exit_does_not_signal_the_turn() {
   t_line exit
   t_wait_dead || return 1
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
-  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )) && ! log_has ask-stopped 2>/dev/null; do t_nap 5; done
   log_has ask-stopped || return 1
   log_none ask-term || return 1
 }

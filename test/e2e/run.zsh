@@ -67,7 +67,7 @@ spawns() { lines $DIR/spawn.log }
 wait_until() {
   local secs=$1 what=$2; shift 2
   local deadline=$(( EPOCHREALTIME + secs ))
-  while (( EPOCHREALTIME < deadline )); do "$@" && return 0; zselect -t 5; done
+  while (( EPOCHREALTIME < deadline )); do "$@" && return 0; t_nap 5; done
   "$@" || { REASON="timed out after ${secs}s waiting for $what${REASON:+ ($REASON)}"; return 1 }
 }
 
@@ -165,7 +165,7 @@ test_daemon_status_shows_one_process() {
 test_toggle_repeatedly_is_quiet() {
   t_start || return 1
   local i
-  for i in {1..6}; do t_send $K_TOGGLE; zselect -t 20; done
+  for i in {1..6}; do t_send $K_TOGGLE; t_nap 20; done
   warm_ready || return 1     # six toggles: agent mode is off again
   t_sync || return 1
   _t_clean $RAW
@@ -191,7 +191,7 @@ test_daemon_survives_closed_tab() {
   local spid=${${BEFORE%%[^0-9]*}}
   [[ $spid == <-> ]] && kill -HUP $spid
   zpty -d Z
-  zselect -t 50
+  t_nap 50
   pid_alive $dpid || { REASON="daemon $dpid died with the tab"; return 1 }
   pid_alive $cpid || { REASON="claude $cpid died with the tab"; return 1 }
   # a new tab, same folder: the same process, the conversation continues
@@ -262,7 +262,7 @@ test_ctrl_c_interrupts_and_process_survives() {
   warm_ready || return 1
   t_line "slow please"
   wait_until 3 "the turn to reach claude" grep -qs 'slow please' $DIR/stdin.log || return 1
-  zselect -t 20
+  t_nap 20
   t_send $K_CTRLC
   t_expect "interrupted" || return 1
   t_expect "PROMPT> " || return 1
@@ -627,7 +627,7 @@ test_cross_tab_waiting() {
   second_shell || return 1
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "$MARK" || return 1
   on Z2 t_line "second"
-  zselect -t 30
+  t_nap 30
   on Z2 t_send $K_TOGGLE; on Z2 t_expect "PROMPT> " || return 1
   on Z2 t_expect "waiting for another tab" 6 || return 1
   ! grep -qsF '\nsecond"' $DIR/stdin.log || { REASON="the second question reached claude while the first held"; return 1 }

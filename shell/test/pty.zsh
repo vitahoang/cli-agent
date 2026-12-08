@@ -15,6 +15,18 @@ typeset -g PTY=Z
 integer -g TIMEOUT=${T_TIMEOUT:-5}   # T_TIMEOUT: slower CI runners
 
 t_send() { zpty -w -n $PTY "$1" }
+# t_nap <hundredths>: wait that long, reading the shell's output meanwhile.
+# Waits must read: on macOS the shell's tcsetattr(TCSADRAIN), which zsh calls
+# between commands, blocks until the terminal side has read all output, so a
+# harness that only sleeps or polls files freezes the shell.
+t_nap() {
+  local deadline=$(( EPOCHREALTIME + $1 / 100.0 )) c
+  while :; do
+    while zpty -rt $PTY c 2>/dev/null; do RAW+=$c; OUT+=$c; done
+    (( EPOCHREALTIME < deadline )) || return 0
+    zselect -t 1
+  done
+}
 t_line() { zpty -w -n $PTY "$1$K_ENTER" }
 
 _t_clean() {
