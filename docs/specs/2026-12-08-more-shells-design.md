@@ -1,6 +1,6 @@
 # More shells (milestone 2a): bash, fish, PowerShell — design
 
-Status: draft, awaiting approval. Date: 2026-12-08.
+Status: approved. Date: 2026-12-08.
 Tags: **[user]** = decided by the user; **[mine]** = my call, open to change; **[builder]** = left to whoever builds it.
 
 Related: [main design spec](2026-12-01-cli-agent-design.md) (§2 goals 8 and 10, §7a items 19–20, §8 file layout), [ADR 7](../adr/0007-shells-core-set-first.md), [glossary](../GLOSSARY.md) (*core set*, *shell integration*, *marker*).
@@ -180,3 +180,8 @@ A fresh reader's questions, answered here. Where an item below and an earlier se
     - Linux: bash 4.4 (built or containerised) and the current bash; fish 3.4 and the current 4.x; current pwsh; a pinned ble.sh release.
     - macOS: current Homebrew bash, fish and pwsh.
 21. **Done on macOS** means green macOS CI **[mine]**. On Linux, the user tries each shell by hand in Ghostty before the branch lands (main spec §7a item 21).
+
+**Decided by the user after the builder check** (2026-12-08, accepting the recommendations)
+22. **Marker position:** right before the input in every shell, after the theme's last prompt line, keeping the theme's prompt, as zsh does **[user]**. In bash this means splitting `PS1` at its last line (and handling themes that set it every prompt, item 1).
+23. **PowerShell toggle:** `Ctrl+Space`, the same as every shell, even though it hides PSReadLine's MenuComplete while the module is loaded. The README shows how to move it with `CLI_AGENT_KEY_TOGGLE` **[user]**.
+24. **Tools for the spikes:** ble.sh is installed user-level in `~/.local/share/blesh`. fish 4.x and bash 4.4 are tested in throwaway containers, not installed on the system **[user]**. This machine has no docker or podman, so they are built or unpacked into a throwaway user-level folder instead, never system-wide **[mine]**. CI covers them too (item 20).
