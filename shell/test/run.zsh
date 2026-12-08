@@ -471,6 +471,12 @@ test_vi_mode() {
   t_expect "v0i" || return 1
 }
 
+# t_ready: zle has the terminal again (it answered a key). Lines typed
+# before that can arrive while the tty still turns Enter into ^J, which agent
+# mode reads as "insert a newline" (seen on macOS, where zsh's switch to raw
+# mode waits until the harness has read all output).
+t_ready() { t_show }
+
 test_last_command_passed_once() {
   t_start || return 1
   t_line true
@@ -478,6 +484,8 @@ test_last_command_passed_once() {
   t_send $K_TOGGLE
   t_line m1
   t_expect "REPLY:m1" || return 1
+  t_expect "PROMPT> " || return 1
+  t_ready || return 1
   t_line m2
   t_expect "REPLY:m2" || return 1
   t_expect "PROMPT> " || return 1
@@ -489,10 +497,13 @@ test_last_command_passed_once() {
   t_send $K_TOGGLE
   t_line m3
   t_expect "REPLY:m3" || return 1
+  t_expect "PROMPT> " || return 1
   log_has "$ASK | manual | last=false:1 | msg=m3" || return 1
   # !cmd counts as a command
+  t_ready || return 1
   t_line '!true'
   t_expect "PROMPT> " || return 1
+  t_ready || return 1
   t_line m4
   t_expect "REPLY:m4" || return 1
   log_has "$ASK | manual | last=true:0 | msg=m4" || return 1

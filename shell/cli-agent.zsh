@@ -287,7 +287,13 @@ _cli_agent_marker() {
 _cli_agent_pre_redraw() {
   emulate -L zsh
   _cli_agent_fresh_line
-  [[ -n $_cli_agent_bgstate || -n $_cli_agent_sl_part ]] && _cli_agent_sl_apply
+  # zle may refresh after the feed's widget even when it drew nothing: while
+  # a completion listing is on screen the line stays as it is (it comes back
+  # with the next key), or the refresh would draw over the listing
+  if [[ -n $_cli_agent_bgstate || -n $_cli_agent_sl_part ]] &&
+     ! { [[ $LASTWIDGET == _cli_agent_feed_handler ]] && _cli_agent_sl_listing }; then
+    _cli_agent_sl_apply
+  fi
   (( _cli_agent_on )) || return 0
   if [[ $PREDISPLAY != "✦ $_cli_agent_backend [$_cli_agent_mode] ❯ " ]] ||
      { (( _cli_agent_memo )) && [[ -z ${(M)region_highlight:#*memo=cli-agent} ]] }; then
@@ -961,6 +967,11 @@ _cli_agent_feed_stop() {
   return 0
 }
 
+# The last widget other than the feed's left a completion listing on screen.
+_cli_agent_sl_listing() {
+  [[ $_cli_agent_last_w == *(complet|list|menu|expand|correct|approximate)* ]]
+}
+
 # The feed's zle widget (zle -F -w): read what the feed has printed, keep the
 # last line, redraw when the text shown would change.
 _cli_agent_feed_handler() {
@@ -968,6 +979,8 @@ _cli_agent_feed_handler() {
   local -i fd=${1:-$_cli_agent_feed_fd} rc eof=0 changed=0
   local chunk
   (( fd && fd == _cli_agent_feed_fd )) || { (( fd )) && zle -F $fd 2>/dev/null; return 0 }
+  # (a widget that ran in between would be this one: remember the last other)
+  [[ $LASTWIDGET != $WIDGET ]] && _cli_agent_last_w=$LASTWIDGET
   while :; do
     sysread -i $fd -t 0 chunk 2>/dev/null; rc=$?
     if (( rc == 0 )); then _cli_agent_feed_buf+=$chunk
@@ -1002,9 +1015,7 @@ _cli_agent_feed_handler() {
   # next key.
   _cli_agent_sl_text
   [[ $_cli_agent_sl_cur == $_cli_agent_sl_body ]] && return 0
-  # (a widget that ran in between would be this one: remember the last other)
-  [[ $LASTWIDGET != $WIDGET ]] && _cli_agent_last_w=$LASTWIDGET
-  [[ $_cli_agent_last_w == *(complet|list|menu|expand|correct|approximate)* ]] && return 0
+  _cli_agent_sl_listing && return 0
   (( _cli_agent_sl_frame++ ))
   _cli_agent_sl_apply
   zle -R
