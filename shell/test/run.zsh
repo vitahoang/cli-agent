@@ -1241,7 +1241,9 @@ typeset -g DOT=' · '
 # t_step <text>: what the fake turn is "doing" (its feed prints it).
 t_step() { print -rn -- $1 > $DIR/state/step }
 # t_feeds: the number of status-feed processes of this test's shell.
-t_feeds() { REPLY=$(pgrep -fc "status-feed --turn-dir $DIR/" 2>/dev/null); REPLY=${REPLY:-0} }
+# pgrep differs between Linux and macOS (no -c there, and -a means ancestors),
+# so count and list with options both have.
+t_feeds() { local -a p=($(pgrep -f "status-feed --turn-dir $DIR/" 2>/dev/null)); REPLY=$#p }
 t_wait_feeds() { # <count>: wait until that many feeds run
   local deadline=$(( EPOCHREALTIME + TIMEOUT ))
   while (( EPOCHREALTIME < deadline )); do
@@ -1718,7 +1720,8 @@ test_bg_feed_gets_parent_pid() {
   t_start || return 1
   t_bg || return 1
   t_wait_feeds 1 || return 1
-  local cl=$(pgrep -fa "status-feed --turn-dir $DIR/")
+  local -a p=($(pgrep -f "status-feed --turn-dir $DIR/" 2>/dev/null))
+  local cl=$(ps -o args= -p ${p[1]:-0} 2>/dev/null)
   [[ $cl == *" --parent "<-> ]] || { REASON="feed command line: $cl"; return 1 }
 }
 

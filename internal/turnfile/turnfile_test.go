@@ -319,6 +319,9 @@ func TestCapSingleHugeWrite(t *testing.T) {
 }
 
 func TestConcurrentUpdatesKeepEveryField(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file lock on Windows; background turns are unix only")
+	}
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
 	d.Update(func(s *Status) { s.State = Running })
 	done := make(chan struct{})
