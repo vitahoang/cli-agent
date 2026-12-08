@@ -162,9 +162,13 @@ func runFullTurn(env Env) (res doctor.FullResult) {
 
 func (r *Root) doctorInputs(env Env) doctor.Inputs {
 	in := doctor.Inputs{
-		Version:       r.version,
-		PluginVersion: env.Getenv("CLI_AGENT_PLUGIN_VERSION"),
-		DaemonVersion: daemon.Version,
+		Version:        r.version,
+		PluginVersion:  env.Getenv("CLI_AGENT_PLUGIN_VERSION"),
+		PluginShell:    env.Getenv("CLI_AGENT_SHELL"),
+		PluginShellPID: env.Getenv("CLI_AGENT_SHELL_PID"),
+		LoginShell:     env.Getenv("SHELL"),
+		ParentPID:      os.Getppid(),
+		DaemonVersion:  daemon.Version,
 	}
 	in.Exe, _ = os.Executable()
 	if path, err := config.Path(env.Getenv); err != nil {

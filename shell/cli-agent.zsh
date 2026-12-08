@@ -42,6 +42,12 @@ typeset -g _cli_agent_root=${${${(%):-%x}:-$0}:A:h:h}
 # to doctor.PluginProtocol (a Go test checks that). A plain export: no process.
 export CLI_AGENT_PLUGIN_VERSION=1
 
+# Which shell loaded the plugin, and its pid, also for doctor. Child shells
+# inherit both, so doctor trusts them only when the pid is its parent's.
+# Plain parameter expansion: no process.
+export CLI_AGENT_SHELL=zsh
+export CLI_AGENT_SHELL_PID=$$
+
 # ---- state --------------------------------------------------------------------
 
 # Every variable is created only if missing, so re-sourcing keeps the state.

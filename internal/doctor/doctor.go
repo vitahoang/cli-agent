@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -69,7 +70,14 @@ type Inputs struct {
 	ConfigPath    string
 	ConfigErr     error  // nil when the config parses
 	PluginVersion string // $CLI_AGENT_PLUGIN_VERSION, "" when unset
-	DaemonVersion int    // the protocol version this binary speaks
+	// The plugin also exports which shell loaded it and that shell's pid.
+	// Both are inherited by child shells, so they only count when the pid is
+	// ParentPID (the shell that ran doctor).
+	PluginShell    string // $CLI_AGENT_SHELL
+	PluginShellPID string // $CLI_AGENT_SHELL_PID, "" for an older plugin
+	LoginShell     string // $SHELL, the fallback for naming the shell
+	ParentPID      int    // doctor's parent process
+	DaemonVersion  int    // the protocol version this binary speaks
 	// Probe asks a running daemon about itself. It must never start one;
 	// ErrNotRunning means none answers.
 	Probe  func() (Daemon, error)
@@ -164,10 +172,53 @@ func checkConfig(in Inputs) Check {
 	return Check{Name: "config", Status: Pass, Detail: d}
 }
 
+// ResolveShell names the shell doctor was run from: zsh, bash, fish, pwsh or
+// unknown. The plugin's own export is trusted only when it was set by the
+// parent shell (an inherited one may name a different shell); otherwise the
+// basename of $SHELL decides, minus a login dash and a "-preview" suffix.
+func ResolveShell(in Inputs) string {
+	name := in.LoginShell
+	if pid, err := strconv.Atoi(in.PluginShellPID); err == nil && pid == in.ParentPID && in.PluginShell != "" {
+		name = in.PluginShell
+	}
+	name = strings.TrimSuffix(strings.TrimPrefix(path.Base(name), "-"), "-preview")
+	switch name {
+	case "zsh", "bash", "fish", "pwsh":
+		return name
+	}
+	return "unknown"
+}
+
+// pluginSetup is how to load the plugin, and restart is how to get a fresh
+// shell, for the named shell.
+func pluginSetup(shell string) (setup, restart string) {
+	const (
+		zsh  = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc"
+		bash = "add `source <path>/cli-agent.plugin.bash` to ~/.bashrc"
+		fish = "run `fisher install <repo>` (or copy conf.d/ and functions/ from the repo into ~/.config/fish)"
+		pwsh = "add `Import-Module <path>/shell/CliAgent.psd1` to $PROFILE"
+	)
+	switch shell {
+	case "zsh":
+		return zsh, "`exec zsh`"
+	case "bash":
+		return bash, "`exec bash`"
+	case "fish":
+		return fish, "`exec fish`"
+	case "pwsh":
+		return pwsh, "restart pwsh"
+	}
+	return "load the plugin for your shell: in zsh " + zsh + ", in bash " + bash + ", in fish " + fish + ", in pwsh " + pwsh, "restart the shell"
+}
+
 func checkPlugin(in Inputs) Check {
-	const hint = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc and restart the shell"
+	setup, restart := pluginSetup(ResolveShell(in))
+	hint := setup + ", then " + restart
 	if in.PluginVersion == "" {
 		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint + " (fine when running doctor from another shell or a script)"}
+	}
+	if pid, err := strconv.Atoi(in.PluginShellPID); in.PluginShellPID != "" && (err != nil || pid != in.ParentPID) {
+		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (inherited from another shell)", Hint: hint}
 	}
 	n, err := strconv.Atoi(in.PluginVersion)
 	if err != nil {
@@ -176,7 +227,7 @@ func checkPlugin(in Inputs) Check {
 	if n != PluginProtocol {
 		return Check{Name: "shell plugin", Status: Fail,
 			Detail: fmt.Sprintf("plugin protocol %d, this binary expects %d", n, PluginProtocol),
-			Hint:   "update the plugin and the binary together, then restart the shell (`exec zsh`)"}
+			Hint:   "update the plugin and the binary together, then restart the shell (" + restart + ")"}
 	}
 	return Check{Name: "shell plugin", Status: Pass, Detail: fmt.Sprintf("loaded, protocol %d", n)}
 }

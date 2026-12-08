@@ -240,3 +240,91 @@ func TestKeyConflictsScanError(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+func TestResolveShell(t *testing.T) {
+	cases := []struct {
+		name              string
+		shell, pid, login string
+		ppid              int
+		want              string
+	}{
+		{"set, pid matches", "bash", "42", "/bin/zsh", 42, "bash"},
+		{"set, other pid falls back", "bash", "41", "/bin/zsh", 42, "zsh"},
+		{"set, pid unset falls back", "bash", "", "/bin/fish", 42, "fish"},
+		{"pid not a number falls back", "bash", "x", "/bin/zsh", 42, "zsh"},
+		{"unset", "", "", "/bin/zsh", 42, "zsh"},
+		{"login shell -bash", "", "", "-bash", 42, "bash"},
+		{"pwsh-preview", "", "", "/opt/microsoft/powershell/7-preview/pwsh-preview", 42, "pwsh"},
+		{"full path fish", "", "", "/usr/bin/fish", 42, "fish"},
+		{"unknown", "", "", "/bin/tcsh", 42, "unknown"},
+		{"empty", "", "", "", 42, "unknown"},
+		{"set but unknown name", "nu", "42", "/bin/zsh", 42, "unknown"},
+	}
+	for _, c := range cases {
+		in := base()
+		in.PluginShell, in.PluginShellPID, in.LoginShell, in.ParentPID = c.shell, c.pid, c.login, c.ppid
+		if got := ResolveShell(in); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPluginHintPerShell(t *testing.T) {
+	cases := []struct {
+		shell    string
+		contains []string
+	}{
+		{"zsh", []string{"cli-agent.plugin.zsh", "~/.zshrc", "exec zsh"}},
+		{"bash", []string{"cli-agent.plugin.bash", "~/.bashrc", "exec bash"}},
+		{"fish", []string{"fisher install", "conf.d/", "functions/", "~/.config/fish", "exec fish"}},
+		{"pwsh", []string{"Import-Module", "CliAgent.psd1", "$PROFILE", "restart pwsh"}},
+		{"unknown", []string{"cli-agent.plugin.zsh", "cli-agent.plugin.bash", "fisher", "CliAgent.psd1"}},
+	}
+	for _, c := range cases {
+		in := base()
+		in.PluginVersion = ""
+		in.LoginShell = "/bin/" + c.shell
+		if c.shell == "unknown" {
+			in.LoginShell = "/bin/tcsh"
+		}
+		got := byName(Run(in), "shell plugin")
+		if got.Status != Warn {
+			t.Errorf("%s: %+v", c.shell, got)
+		}
+		for _, w := range c.contains {
+			if !strings.Contains(got.Hint, w) {
+				t.Errorf("%s: hint %q lacks %q", c.shell, got.Hint, w)
+			}
+		}
+	}
+}
+
+func TestProtocolMismatchNamesRestart(t *testing.T) {
+	in := base()
+	in.PluginVersion = "99"
+	in.LoginShell = "/usr/bin/fish"
+	c := byName(Run(in), "shell plugin")
+	if c.Status != Fail || !strings.Contains(c.Hint, "together") || !strings.Contains(c.Hint, "exec fish") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestPluginInheritedFromAnotherShell(t *testing.T) {
+	in := base() // version "1" is set
+	in.PluginShell, in.PluginShellPID, in.ParentPID = "zsh", "41", 42
+	in.LoginShell = "/bin/bash"
+	c := byName(Run(in), "shell plugin")
+	if c.Status != Warn || !strings.Contains(c.Detail, "inherited from another shell") ||
+		!strings.Contains(c.Hint, "cli-agent.plugin.bash") {
+		t.Fatalf("%+v", c)
+	}
+	in.ParentPID = 41 // same shell: loaded
+	if c := byName(Run(in), "shell plugin"); c.Status != Pass {
+		t.Fatalf("%+v", c)
+	}
+	in.PluginShellPID = "" // an older plugin: today's behaviour
+	in.ParentPID = 42
+	if c := byName(Run(in), "shell plugin"); c.Status != Pass {
+		t.Fatalf("%+v", c)
+	}
+}

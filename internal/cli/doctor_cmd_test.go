@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -166,5 +167,36 @@ func withVars(get func(string) string, extra map[string]string) func(string) str
 			return v
 		}
 		return get(k)
+	}
+}
+
+// The plugin's exports are only trusted when they come from doctor's own
+// parent shell; the pid is read from the real process, so the test uses it.
+func TestDoctorPluginInheritedFromAnotherShell(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	base := env.Getenv
+	pid := "1" // never doctor's parent in a test run
+	env.Getenv = func(k string) string {
+		switch k {
+		case "CLI_AGENT_SHELL":
+			return "zsh"
+		case "CLI_AGENT_SHELL_PID":
+			return pid
+		case "SHELL":
+			return "/bin/bash"
+		}
+		return base(k)
+	}
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if s := out.String(); !strings.Contains(s, "inherited from another shell") || !strings.Contains(s, "cli-agent.plugin.bash") {
+		t.Fatalf("%s", s)
+	}
+	out.Reset()
+	pid = strconv.Itoa(os.Getppid())
+	NewRoot("dev").Run([]string{"doctor"}, env)
+	if s := out.String(); !strings.Contains(s, "PASS  shell plugin") {
+		t.Fatalf("%s", s)
 	}
 }

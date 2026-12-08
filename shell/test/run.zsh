@@ -201,6 +201,14 @@ test_plugin_exports_protocol_version() {
   t_expect "PV=1" || return 1
 }
 
+# It also exports which shell it is and its pid, so doctor can tell a shell
+# that loaded it from one that merely inherited the variables.
+test_plugin_exports_shell_and_pid() {
+  t_start || return 1
+  t_line 'echo SH=$(printenv CLI_AGENT_SHELL) $( [[ $(printenv CLI_AGENT_SHELL_PID) == $$ ]] && echo PIDOK )'
+  t_expect "SH=zsh PIDOK" || return 1
+}
+
 test_empty_line_does_nothing() {
   t_start || return 1
   t_send $K_TOGGLE
