@@ -1692,11 +1692,15 @@ test_bg_feed_stopped_during_commands() {
 test_bg_feed_not_inherited_by_children() {
   [[ -d /proc/self/fd ]] || { print -- "     (no /proc, skipped)"; return 0 }
   t_start || return 1
+  # pipes a child has anyway (CI runners hand some to every process)
+  t_line "ls -l /proc/self/fd > ${(q)DIR}/fds0"; t_expect "PROMPT> " || return 1
   t_bg || return 1
   t_wait_feeds 1 || return 1
   t_line "ls -l /proc/self/fd > ${(q)DIR}/fds"; t_expect "PROMPT> " || return 1
-  local -a pipes=(${(M)${(f)"$(<$DIR/fds)"}:#*pipe:*})
-  (( $#pipes == 0 )) || { REASON="a child has pipe fds: ${(j:; :)pipes}"; return 1 }
+  local -a before=(${${(M)${(f)"$(<$DIR/fds0)"}:#*pipe:*}##*-> })
+  local -a pipes=(${${(M)${(f)"$(<$DIR/fds)"}:#*pipe:*}##*-> })
+  pipes=(${pipes:|before})
+  (( $#pipes == 0 )) || { REASON="a child has new pipe fds: ${(j:; :)pipes}"; return 1 }
 }
 
 test_bg_exec_zsh_leaves_exactly_one_feed() {

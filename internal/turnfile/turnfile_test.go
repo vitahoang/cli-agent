@@ -378,8 +378,14 @@ func TestStaleSeenReplaysFromStart(t *testing.T) {
 	if string(c.Data) != "0123456789" || c.Dropped {
 		t.Fatalf("seen > end: %+v", c)
 	}
-	// a new turn replaces out: its id is in the header
-	w2, _ := d.CreateOut(8)
+	// a new turn replaces out: its id is in the header. The old writer is
+	// closed first, as it is when a turn ends (Windows refuses the rename
+	// while it is open).
+	w.Close()
+	w2, err := d.CreateOut(8)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer w2.Close()
 	w2.Write([]byte("xy"))
 	c, _ = d.ReadOut(2, 7, false)
