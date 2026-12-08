@@ -4,8 +4,10 @@ package cli
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAttachIsHiddenFromUsage(t *testing.T) {
@@ -22,5 +24,31 @@ func TestAttachUsageErrors(t *testing.T) {
 		if rc := NewRoot("v").Run(args, Env{Stdout: &out, Stderr: &errs}); rc != 2 {
 			t.Errorf("%v: rc = %d, want 2", args, rc)
 		}
+	}
+}
+
+// ttyReadable times out without input and reports input when there is some
+// (it backs attach's key loop; select, since macOS poll() ignores ttys).
+func TestTTYReadable(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	start := time.Now()
+	ok, err := ttyReadable(int(r.Fd()), 30*time.Millisecond)
+	if err != nil || ok {
+		t.Fatalf("no input: got %v, %v", ok, err)
+	}
+	if time.Since(start) < 20*time.Millisecond {
+		t.Fatalf("returned before the timeout")
+	}
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = ttyReadable(int(r.Fd()), time.Second)
+	if err != nil || !ok {
+		t.Fatalf("with input: got %v, %v", ok, err)
 	}
 }

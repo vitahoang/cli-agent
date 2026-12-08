@@ -398,7 +398,7 @@ func attach(o attachOpts) (rc int) {
 
 	start := time.Now()
 	var pending []byte
-	fds := []unix.PollFd{{Fd: int32(o.tty.Fd()), Events: unix.POLLIN}}
+	ttyFd := int(o.tty.Fd())
 	for {
 		// The status is read before the output, so a turn seen as ended has
 		// all its output on disk when we read it.
@@ -437,17 +437,17 @@ func attach(o attachOpts) (rc int) {
 		default:
 		}
 
-		n, perr := unix.Poll(fds, int(o.poll/time.Millisecond))
+		ready, perr := ttyReadable(ttyFd, o.poll)
 		if perr != nil && !errors.Is(perr, syscall.EINTR) {
 			fmt.Fprintf(o.errOut, "cli-agent: terminal: %v\n", perr)
 			return attachExitFailed
 		}
-		if n <= 0 {
+		if !ready {
 			continue
 		}
 		var buf [256]byte
-		m, rerr := o.tty.Read(buf[:])
-		if m == 0 && (rerr != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0) {
+		m, _ := o.tty.Read(buf[:])
+		if m == 0 { // end of file or an error on a readable tty: hung up
 			return hangup() // as SIGHUP: the turn's own parent logic takes over
 		}
 		pending = append(pending, buf[:m]...)
@@ -481,4 +481,22 @@ func attach(o attachOpts) (rc int) {
 			pending = pending[1:]
 		}
 	}
+}
+
+// ttyReadable waits up to d for fd to have input. It uses select, not poll:
+// macOS poll() does not support devices (man 2 poll, BUGS) and reports a
+// terminal as ready at once, so the read after it would block until a key
+// and freeze the reply.
+func ttyReadable(fd int, d time.Duration) (bool, error) {
+	if fd < 0 || fd >= 1024 { // FD_SETSIZE
+		return false, fmt.Errorf("fd %d out of range for select", fd)
+	}
+	var r unix.FdSet
+	r.Set(fd)
+	tv := unix.NsecToTimeval(d.Nanoseconds())
+	n, err := unix.Select(fd+1, &r, nil, nil, &tv)
+	if err != nil {
+		return false, err
+	}
+	return n > 0 && r.IsSet(fd), nil
 }

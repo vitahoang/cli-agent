@@ -13,8 +13,10 @@ emulate -R zsh
 typeset -g ROOT=${0:A:h:h:h}
 source $ROOT/shell/test/pty.zsh
 
-# A short base path: a unix socket path must fit in ~104 bytes.
-typeset -g TMP=$(mktemp -d /tmp/cae.XXXXXX)
+# A short base path: a unix socket path must fit in ~104 bytes. Resolved
+# (:A), since on macOS /tmp is a link to /private/tmp and the binary reports
+# real paths.
+typeset -g TMP=$(mktemp -d /tmp/cae.XXXXXX); TMP=${TMP:A}
 trap 't_teardown 2>/dev/null; zpty -d Z 2>/dev/null; zpty -d Z2 2>/dev/null; [[ -n ${E2E_KEEP-} ]] && print -u2 "e2e: kept $TMP" || rm -rf -- $TMP' EXIT
 mkdir -p $TMP/bin
 ( cd $ROOT && go build -o $TMP/bin/cli-agent ./cmd/cli-agent && go build -o $TMP/bin/claude ./test/e2e/fakeclaude ) ||
