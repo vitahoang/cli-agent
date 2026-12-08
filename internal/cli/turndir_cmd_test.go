@@ -4,13 +4,14 @@ package cli
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestTurnDirPrintsTabFolder(t *testing.T) {
-	rt := t.TempDir()
+	rt := shortRuntimeDir(t)
 	env := func(k string) string {
 		if k == "XDG_RUNTIME_DIR" {
 			return rt
@@ -43,4 +44,17 @@ func TestTurnDirRefusesBadTabAndIsHidden(t *testing.T) {
 	if strings.Contains(out.String(), "turn-dir") {
 		t.Errorf("usage lists the hidden command")
 	}
+}
+
+// shortRuntimeDir is a runtime dir short enough that the socket stays under
+// it (macOS temp dirs are long enough to push everything to the /tmp
+// fallback).
+func shortRuntimeDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "ca")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	return d
 }

@@ -397,6 +397,9 @@ func TestStaleSeenReplaysFromStart(t *testing.T) {
 // A reader polling while the writer compacts sees a consistent stream: the
 // bytes it gets are the stream's bytes at the logical offsets it is told.
 func TestReaderDuringCompaction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses to replace a file a reader holds open; background turns are unix only")
+	}
 	d, _ := Open(filepath.Join(t.TempDir(), "t"))
 	w, _ := d.createOut(200, 1)
 	defer w.Close()

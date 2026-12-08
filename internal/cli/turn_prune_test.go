@@ -65,7 +65,7 @@ func TestAskTurnDirOutsideTurnsPrunesNothing(t *testing.T) {
 }
 
 func TestTurnDirPrunesDeadSiblings(t *testing.T) {
-	rt := t.TempDir()
+	rt := shortRuntimeDir(t)
 	stale := staleFolder(t, filepath.Join(rt, "cli-agent", "turns"))
 	var out, errs bytes.Buffer
 	env := Env{Stdout: &out, Stderr: &errs, Getenv: func(k string) string {
