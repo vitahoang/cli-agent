@@ -1,0 +1,246 @@
+#!/usr/bin/env zsh
+# zpty-driven tests for shell/cli-agent.bash.
+#
+#   zsh shell/test/run-bash.zsh            run every test
+#   zsh shell/test/run-bash.zsh PATTERN    run tests whose name matches *PATTERN*
+#
+# Each test starts a fresh interactive bash in a pseudo-terminal with a
+# throw-away HOME, a fake `cli-agent` (shell/test/fake-cli-agent) that logs its
+# calls, and the plugin sourced from the repo root. Keys are written to the pty
+# and the output is read back with timeouts.
+#
+# T_BASH picks the bash under test (default: bash on PATH). T_BASH_OLD is a
+# bash older than 4.4 for the version-refusal test; without one the test is
+# skipped with a note (BASH_VERSINFO is readonly, so it cannot be faked).
+emulate -R zsh
+typeset -g ROOT=${0:A:h:h:h}
+source $ROOT/shell/test/pty.zsh
+typeset -g PLUGIN=$ROOT/cli-agent.plugin.bash
+typeset -g BASH=${T_BASH:-bash}
+# A bash < 4.4: $T_BASH_OLD, else the first old bash found, else none.
+typeset -g BASH_OLD=${T_BASH_OLD:-}
+if [[ -z $BASH_OLD ]]; then
+  typeset -g c
+  for c in bash4.3 bash-4.3 /usr/local/bin/bash4.3 /opt/homebrew/bin/bash4.3 \
+           /tmp/claude-1002/s/258259162019/scratchpad/bash43/bin/bash; do
+    if [[ -x $c ]] && ! $c -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))'; then
+      BASH_OLD=$c; break
+    fi
+  done
+fi
+typeset -g REAL_HOME=$HOME
+typeset -g TMP=$(mktemp -d ${TMPDIR:-/tmp}/cli-agent-bash-test.XXXXXX)
+trap 'zpty -d Z 2>/dev/null; rm -rf -- $TMP' EXIT
+mkdir -p $TMP/fakebin
+typeset -g DIR="" FAKE_LOG=""
+integer -g NSTART=0
+cp $ROOT/shell/test/fake-cli-agent $TMP/fakebin/cli-agent
+chmod +x $TMP/fakebin/cli-agent
+
+
+# ---- pty driver ---------------------------------------------------------------
+
+# t_start [rc-lines-before-source] [rc-lines-after-source] [extra env assignments...]
+t_start() {
+  local before=${1-} after=${2-}; shift $(( $# < 2 ? $# : 2 ))
+  zpty -d Z 2>/dev/null
+  DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/state
+  FAKE_LOG=$DIR/fake.log
+  OUT="" RAW=""
+  cat > $DIR/.bashrc <<EOF
+PS1='PROMPT> '
+HISTFILE=$DIR/bhist HISTSIZE=100
+$before
+source ${(q)PLUGIN}
+$after
+EOF
+  local -x HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
+    FAKE_LOG=$FAKE_LOG CLI_AGENT_BIN=$TMP/fakebin/cli-agent \
+    PATH=$TMP/fakebin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8
+  local -x FAKE_BACKENDS CLI_AGENT_KEY_TOGGLE CLI_AGENT_KEY_MODE CLI_AGENT_KEY_BACKEND CLI_AGENT_COLOR
+  unset FAKE_BACKENDS CLI_AGENT_KEY_TOGGLE CLI_AGENT_KEY_MODE CLI_AGENT_KEY_BACKEND CLI_AGENT_COLOR
+  local a; for a in "$@"; do local -x "$a"; done
+  zpty Z $BASH --rcfile $DIR/.bashrc -i
+  t_expect 'PROMPT> ' || { REASON="shell did not start: $REASON"; return 1 }
+}
+
+# Round trip to the shell (bash's echo, not zsh's print).
+integer -g NSYNC=0
+t_sync() {
+  (( NSYNC++ ))
+  t_line "echo SYNC\$(( $NSYNC * 1000 ))"
+  t_expect "SYNC$(( NSYNC * 1000 ))"
+}
+
+# ---- fake log -------------------------------------------------------------------
+
+# Calls as lines with the unit separator shown as " | ".
+log_calls() {
+  reply=()
+  [[ -f $FAKE_LOG ]] || return 0
+  reply=("${(@f)$(<$FAKE_LOG)}")
+  reply=("${(@)reply//$'\x1f'/ | }")
+}
+log_has() { log_calls; (( ${reply[(Ie)$1]} )) || { REASON="fake log lacks ${(qqqq)1}; log: ${(j:; :)${(qqqq)reply}}"; return 1 } }
+log_none() { # log_none <pattern>
+  log_calls
+  local -a m=(${(M)reply:#$~1})
+  (( $#m == 0 )) || { REASON="unexpected fake call(s) ${(j:; :)${(qqqq)m}}"; return 1 }
+}
+
+# =================================================================================
+# Tests
+# =================================================================================
+
+# The plugin exports its protocol number for `cli-agent doctor`; children of
+# the shell (the binary) see it.
+test_plugin_exports_protocol_version() {
+  t_start || return 1
+  t_line 'echo PV=$(printenv CLI_AGENT_PLUGIN_VERSION)'
+  t_expect "PV=1" || return 1
+}
+
+# It also exports which shell it is and its pid, so doctor can tell a shell
+# that loaded it from one that merely inherited the variables.
+test_plugin_exports_shell_and_pid() {
+  t_start || return 1
+  t_line 'echo SH=$(printenv CLI_AGENT_SHELL) $( [[ $(printenv CLI_AGENT_SHELL_PID) == $$ ]] && echo PIDOK )'
+  t_expect "SH=bash PIDOK" || return 1
+}
+
+# The effective keys, in readline notation, exactly the bash defaults in
+# internal/keymap/chord.go (DefaultKeysFor("bash")): anything else makes the
+# daemon's key-scan cache look stale.
+test_exports_effective_keys() {
+  t_start || return 1
+  t_line 'echo KEYS=$(printenv CLI_AGENT_KEYS)E'
+  t_expect 'KEYS=toggle=\C-@ mode=\e[Z backend=\ea newline=\e\C-mE' || return 1
+}
+
+test_exports_overridden_keys() {
+  t_start "CLI_AGENT_KEY_TOGGLE='\\C-g' CLI_AGENT_KEY_MODE='\\em' CLI_AGENT_KEY_BACKEND='\\eb'" || return 1
+  t_line 'echo KEYS=$(printenv CLI_AGENT_KEYS)E'
+  t_expect 'KEYS=toggle=\C-g mode=\em backend=\eb newline=\e\C-mE' || return 1
+}
+
+# Re-sourcing keeps the state (agent mode included) and never doubles the
+# prompt hook.
+test_resource_keeps_state_and_hooks() {
+  t_start || return 1
+  t_line '_cli_agent_on=1; echo ON=$_cli_agent_on'
+  t_expect 'ON=1' || return 1
+  t_line "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on PC=\$PROMPT_COMMAND"
+  t_expect 'ON=1 PC=_cli_agent_precmd' || return 1
+  t_line 'echo PC=$PROMPT_COMMAND'
+  t_expect 'PC=_cli_agent_precmd' || return 1
+  # A user's own PROMPT_COMMAND entry is kept, after ours, once.
+  zpty -d Z 2>/dev/null
+  t_start 'PROMPT_COMMAND="echo user-pc"' || return 1
+  t_line 'echo PC=$PROMPT_COMMAND'
+  t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
+  t_line "source ${(q)PLUGIN}; echo PC=\$PROMPT_COMMAND"
+  t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
+}
+
+# PROMPT_COMMAND as an array (bash 5.1+) gets our function first, once.
+test_resource_keeps_array_prompt_command() {
+  t_start 'PROMPT_COMMAND=(echo user-pc)' || return 1
+  t_line 'echo PC=${PROMPT_COMMAND[*]}'
+  t_expect 'PC=_cli_agent_precmd echo user-pc' || return 1
+  t_line "source ${(q)PLUGIN}; echo PC=\${PROMPT_COMMAND[*]}"
+  t_expect 'PC=_cli_agent_precmd echo user-pc' || return 1
+}
+
+# Our hook inside a user's own string is recognised, so it is not added twice;
+# a user function whose name merely starts the same way is left alone.
+test_resource_recognises_hook_in_user_string() {
+  t_start 'PROMPT_COMMAND="echo hi; _cli_agent_precmd"' || return 1
+  t_line 'echo PC=$PROMPT_COMMAND'
+  t_expect 'PC=echo hi; _cli_agent_precmd' || return 1
+  zpty -d Z 2>/dev/null
+  t_start 'PROMPT_COMMAND="echo _cli_agent_precmd_other"' || return 1
+  t_line 'echo PC=$PROMPT_COMMAND'
+  t_expect 'PC=_cli_agent_precmd; echo _cli_agent_precmd_other' || return 1
+}
+
+# bash < 4.4: one line on stderr, nothing defined, and the rc file keeps going.
+test_version_refusal() {
+  if [[ ! -x $BASH_OLD ]]; then
+    print -- "     (no bash older than 4.4 at $BASH_OLD, skipped)"
+    return 0
+  fi
+  local out
+  out=$($BASH_OLD --norc -i -c "source ${(q)PLUGIN}; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}" 2>&1)
+  contains "$out" 'cli-agent: needs bash >= 4.4' || return 1
+  contains "$out" 'AFTER' || return 1
+  contains "$out" 'PV=unset' || return 1
+  # The same refusal in a pty, where the rc file goes on to the prompt.
+  zpty -d Z 2>/dev/null
+  DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/state
+  print -r -- "source ${(q)PLUGIN}" > $DIR/.bashrc
+  print -r -- 'PS1=PROMPT\>\ ' >> $DIR/.bashrc
+  OUT="" RAW=""
+  local -x HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8
+  zpty Z $BASH_OLD --rcfile $DIR/.bashrc -i
+  t_expect 'PROMPT> ' || { REASON="rc file did not keep going: $REASON"; return 1 }
+  contains "$RAW" 'cli-agent: needs bash >= 4.4' || return 1
+}
+
+# `bash --noediting`: one line on stderr, nothing loaded.
+test_noediting_refusal() {
+  local out
+  out=$($BASH --norc --noediting -i -c "source ${(q)PLUGIN}; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}" 2>&1)
+  contains "$out" 'cli-agent: needs a line editor' || return 1
+  contains "$out" 'AFTER' || return 1
+  contains "$out" 'PV=unset' || return 1
+}
+
+# Non-interactive (scp, rsync, `bash -c`): nothing exported, nothing printed.
+test_noninteractive_inert() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH -c "source ${(q)PLUGIN}; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}" 2>&1)
+  is "$out" $'AFTER\nPV=unset' "non-interactive source" || return 1
+}
+
+# Sourcing spawns no process, and works with no cli-agent anywhere.
+test_no_spawn_at_source() {
+  t_start || return 1
+  t_sync || return 1
+  log_none '*' || return 1
+  local out
+  out=$(cd $TMP && env -i HOME=$TMP PATH=/usr/bin:/bin $BASH -c "source ${(q)PLUGIN} && echo sourced-ok" 2>&1)
+  is "$out" sourced-ok "plain bash -c source" || return 1
+  # Interactively, no fork/exec happens while the plugin is sourced. The
+  # markers are openat() calls, so they show up in the trace.
+  if (( $+commands[strace] )); then
+    local d=$TMP/strace; mkdir -p $d
+    print -r -- ": > $d/before; source ${(q)PLUGIN}; : > $d/after; exit" > $d/.bashrc
+    HOME=$d TERM=xterm-256color zpty S strace -f -o $d/trace -e trace=execve,fork,vfork,clone,clone3,openat $BASH --rcfile $d/.bashrc -i
+    local deadline=$(( EPOCHREALTIME + 5 ))
+    while [[ ! -f $d/after ]] && (( EPOCHREALTIME < deadline )); do t_nap 2; done
+    t_nap 20; zpty -d S 2>/dev/null
+    local trace="$(<$d/trace)"
+    if [[ $trace == *"$d/before"*"$d/after"* ]]; then
+      local mid=${${trace#*"$d/before"}%%"$d/after"*}
+      local -a spawns=(${(M)${(f)mid}:#*(execve|fork|clone)*})
+      (( $#spawns == 0 )) || { REASON="process spawned while sourcing: ${(j:; :)spawns}"; return 1 }
+    elif [[ $trace == *"Operation not permitted"* || -z $trace ]]; then
+      print -- "     (strace unavailable here, skipped the fork check)"
+    else
+      REASON="strace trace lacks markers"; return 1
+    fi
+  fi
+}
+
+# The binary: $CLI_AGENT_BIN, else the repo's bin/cli-agent (dev), else
+# cli-agent on PATH, as in zsh. Resolving it forks nothing.
+test_binary_resolution() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH --norc -i -c "source ${(q)PLUGIN}; CLI_AGENT_BIN=/x/y _cli_agent_bin; echo \$REPLY" 2>/dev/null)
+  is "$out" /x/y "CLI_AGENT_BIN" || return 1
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH --norc -i -c "source ${(q)PLUGIN}; _cli_agent_bin; echo \$REPLY" 2>/dev/null)
+  if [[ -x $ROOT/bin/cli-agent ]]; then is "$out" $ROOT/bin/cli-agent "dev binary" || return 1
+  else is "$out" cli-agent "PATH lookup" || return 1; fi
+}
+
+t_run_tests "bash" "${1-}"
