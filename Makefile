@@ -9,6 +9,7 @@ check:
 	go vet ./...
 	go test ./...
 	@if [ -f shell/test/run.zsh ]; then zsh shell/test/run.zsh; fi
+	@if command -v bash >/dev/null 2>&1 && bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))'; then zsh shell/test/run-bash.zsh; fi
 	zsh shell/test/startup.zsh
 	zsh test/e2e/run.zsh
 
