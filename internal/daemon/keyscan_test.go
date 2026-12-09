@@ -13,14 +13,14 @@ import (
 func TestKeyScannerKickPassesKeysAndNeverOverlaps(t *testing.T) {
 	got := make(chan string, 4)
 	release := make(chan struct{})
-	ks := &keyScanner{refresh: func(keys string) {
-		got <- keys
+	ks := &keyScanner{refresh: func(shell, keys string) {
+		got <- shell + "|" + keys
 		<-release
 	}}
-	env := []string{"A=1", "CLI_AGENT_KEYS=toggle=^@ mode=^[[Z", "B=2"}
+	env := []string{"A=1", "CLI_AGENT_KEYS=toggle=^@ mode=^[[Z", "CLI_AGENT_SHELL=bash", "B=2"}
 	ks.kick(env)
-	if k := <-got; k != "toggle=^@ mode=^[[Z" {
-		t.Fatalf("keys %q", k)
+	if k := <-got; k != "bash|toggle=^@ mode=^[[Z" {
+		t.Fatalf("shell and keys %q", k)
 	}
 	ks.kick(env) // one is still running: no second scan
 	select {
@@ -31,8 +31,8 @@ func TestKeyScannerKickPassesKeysAndNeverOverlaps(t *testing.T) {
 	close(release)
 	eventually(t, "scan to finish", func() bool { return !ks.running.Load() })
 	ks.kick([]string{"X=1"}) // the shell did not export keys: defaults (empty string)
-	if k := <-got; k != "" {
-		t.Fatalf("keys %q", k)
+	if k := <-got; k != "|" {
+		t.Fatalf("shell and keys %q", k)
 	}
 }
 

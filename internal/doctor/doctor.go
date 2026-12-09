@@ -332,7 +332,7 @@ func checkKeys(in Inputs) Check {
 		for i, c := range r.Conflicts {
 			lines[i] = c.Line()
 		}
-		return Check{Name: name, Status: Warn, Detail: strings.Join(lines, "\n"), Hint: keysHint}
+		return Check{Name: name, Status: Warn, Detail: strings.Join(append(lines, skippedNote(r)...), "\n"), Hint: keysHint}
 	}
 	d := "nothing to check (no Ghostty found, not macOS)"
 	if len(r.Sources) > 0 {
@@ -341,7 +341,19 @@ func checkKeys(in Inputs) Check {
 	if len(r.Errors) > 0 {
 		d += "; could not read: " + strings.Join(r.Errors, "; ")
 	}
+	if n := skippedNote(r); len(n) > 0 {
+		d += "; " + n[0]
+	}
 	return Check{Name: name, Status: Pass, Detail: d}
+}
+
+// skippedNote is the note about keys the scan could not read (none when it
+// read them all). It is a note on the check: those keys are simply not checked.
+func skippedNote(r keymap.Result) []string {
+	if len(r.Skipped) == 0 {
+		return nil
+	}
+	return []string{"skipped a key it cannot read: " + strings.Join(r.Skipped, "; ")}
 }
 
 func firstLine(s string) string {

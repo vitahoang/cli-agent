@@ -197,25 +197,27 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		}
 		return d, err
 	}
-	in.Keys = func() (keymap.Result, error) { return keyScan(env) }
+	shell := doctor.ResolveShell(in) // the notation CLI_AGENT_KEYS is written in
+	in.Keys = func() (keymap.Result, error) { return keyScan(env, shell) }
 	in.TabEnv = tabEnvInput(env)
 	return in
 }
 
-// keyScan is the key-conflict result for doctor: the daemon's cache when it
-// is fresh for the shell's current keys, otherwise a scan right now (doctor is
-// run by hand, so it may), which it also stores for the shell warning.
-func keyScan(env Env) (keymap.Result, error) {
+// keyScan is the key-conflict result for doctor: the daemon's cache for this
+// shell when it is fresh for the shell's current keys, otherwise a scan right
+// now (doctor is run by hand, so it may), which it also stores for the shell
+// warning.
+func keyScan(env Env, shell string) (keymap.Result, error) {
 	dir := keymap.StateDir(env.Getenv, runtime.GOOS, homeDir(env))
 	keys := env.Getenv("CLI_AGENT_KEYS")
 	e := keymap.RealEnv()
 	if env.LookPath != nil {
 		e.LookPath = env.LookPath
 	}
-	if r, err := keymap.ReadCache(dir); err == nil && keymap.Fresh(r, keys, e.Now()) {
+	if r, err := keymap.ReadCache(dir, shell); err == nil && keymap.Fresh(r, shell, keys, e.Now()) {
 		return r, nil
 	}
-	r := keymap.Scan(context.Background(), keys, e)
-	_ = keymap.WriteCache(dir, r) // best effort: the report does not depend on it
+	r := keymap.Scan(context.Background(), shell, keys, e)
+	_ = keymap.WriteCache(dir, shell, r) // best effort: the report does not depend on it
 	return r, nil
 }

@@ -161,6 +161,38 @@ func TestDoctorReportsKeyConflictsAndCaches(t *testing.T) {
 	}
 }
 
+// Doctor scans for the shell it runs in, with that shell's key notation and
+// its own cache, and a key it cannot read is a note, not a failure.
+func TestDoctorKeysPerShellAndSkippedNote(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	gh := fakeGhostty(t)
+	env.LookPath = func(n string) (string, error) {
+		if n == "ghostty" {
+			return gh, nil
+		}
+		return "", errors.New("not found")
+	}
+	env.Getenv = withVars(env.Getenv, map[string]string{
+		"SHELL":          "/bin/bash",
+		"CLI_AGENT_KEYS": `toggle=\C-@ mode=\e[1;5C`,
+	})
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("a skipped key is a note, not a failure: %d\n%s", code, out)
+	}
+	for _, w := range []string{"toggle ctrl+space is taken by Ghostty", "skipped a key it cannot read: mode:"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("missing %q in:\n%s", w, out)
+		}
+	}
+	state := filepath.Join(env.Getenv("XDG_STATE_HOME"), "cli-agent")
+	if _, err := os.Stat(filepath.Join(state, "keymap-bash.json")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "keymap.json")); err == nil {
+		t.Error("bash scan wrote zsh's cache")
+	}
+}
+
 func withVars(get func(string) string, extra map[string]string) func(string) string {
 	return func(k string) string {
 		if v, ok := extra[k]; ok {

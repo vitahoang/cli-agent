@@ -233,6 +233,28 @@ func TestKeyConflictsWarnOneLineEach(t *testing.T) {
 	}
 }
 
+// A key the scan could not read is a note on the check, never a failure, and
+// it shows with or without conflicts.
+func TestKeyConflictsSkippedKeysAreANote(t *testing.T) {
+	in := base()
+	in.Keys = func() (keymap.Result, error) {
+		return keymap.Result{Sources: []string{"Ghostty"}, Skipped: []string{`mode: unsupported key "^[[1;5C"`}}, nil
+	}
+	r := Run(in)
+	c := byName(r, "key conflicts")
+	if c.Status != Pass || r.Failed() || !strings.Contains(c.Detail, `skipped a key it cannot read: mode: unsupported key "^[[1;5C"`) {
+		t.Fatalf("%+v", c)
+	}
+	in.Keys = func() (keymap.Result, error) {
+		return keymap.Result{Skipped: []string{"mode: x"}, Conflicts: []keymap.Conflict{
+			{Action: "toggle", Chord: "ctrl+space", Source: "macOS", Owner: "o"}}}, nil
+	}
+	c = byName(Run(in), "key conflicts")
+	if c.Status != Warn || !strings.Contains(c.Detail, "toggle ctrl+space") || !strings.Contains(c.Detail, "skipped a key it cannot read: mode: x") {
+		t.Fatalf("%+v", c)
+	}
+}
+
 func TestKeyConflictsScanError(t *testing.T) {
 	in := base()
 	in.Keys = func() (keymap.Result, error) { return keymap.Result{}, errors.New("disk full") }

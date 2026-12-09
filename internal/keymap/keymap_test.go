@@ -38,9 +38,9 @@ func TestParseZsh(t *testing.T) {
 }
 
 func TestParseKeys(t *testing.T) {
-	as, err := ParseKeys("toggle=^@ mode=^[[Z backend=^[a newline=^[^M extra=^X")
-	if err != nil || len(as) != 4 {
-		t.Fatalf("%v %v", as, err)
+	as, skipped := ParseKeys("zsh", "toggle=^@ mode=^[[Z backend=^[a newline=^[^M extra=^X")
+	if len(skipped) != 0 || len(as) != 4 {
+		t.Fatalf("%v %v", as, skipped)
 	}
 	if as[0].Name != "toggle" || as[0].Chord.String() != "ctrl+space" || as[0].EnvVar != "CLI_AGENT_KEY_TOGGLE" {
 		t.Errorf("%+v", as[0])
@@ -49,12 +49,52 @@ func TestParseKeys(t *testing.T) {
 		t.Errorf("%+v", as[3])
 	}
 	// empty means the defaults
-	d, err := ParseKeys("")
-	if err != nil || len(d) != 4 || d[1].Chord.String() != "shift+tab" {
-		t.Fatalf("%v %v", d, err)
+	d, skipped := ParseKeys("zsh", "")
+	if len(skipped) != 0 || len(d) != 4 || d[1].Chord.String() != "shift+tab" {
+		t.Fatalf("%v %v", d, skipped)
 	}
-	if _, err := ParseKeys("toggle=^[[1;5C"); err == nil {
-		t.Error("unparsable chord accepted")
+}
+
+// One key we cannot read is skipped and named; the others still count. This
+// holds for zsh too: it used to drop the whole list for the defaults.
+func TestParseKeysSkipsWhatItCannotRead(t *testing.T) {
+	for _, shell := range []string{"zsh", "bash"} {
+		bad := map[string]string{"zsh": "^[[1;5C", "bash": `\e[1;5C`}[shell]
+		good := map[string]string{"zsh": "^@", "bash": `\C-@`}[shell]
+		as, skipped := ParseKeys(shell, "toggle="+good+" mode="+bad+" newline=^X^Y")
+		if len(as) != 1 || as[0].Name != "toggle" {
+			t.Errorf("%s: actions %+v", shell, as)
+		}
+		if len(skipped) != 2 || !strings.HasPrefix(skipped[0], "mode: ") || !strings.HasPrefix(skipped[1], "newline: ") {
+			t.Errorf("%s: skipped %q", shell, skipped)
+		}
+	}
+}
+
+func TestParseKeysPerShellNotation(t *testing.T) {
+	bash := `toggle=\C-@ mode=\e[Z backend=\ea newline=\e\C-m`
+	as, skipped := ParseKeys("bash", bash)
+	if len(skipped) != 0 || len(as) != 4 {
+		t.Fatalf("%v %v", as, skipped)
+	}
+	for i, w := range []string{"ctrl+space", "shift+tab", "alt+a", "alt+enter"} {
+		if as[i].Chord.String() != w {
+			t.Errorf("%s = %s, want %s", as[i].Name, as[i].Chord, w)
+		}
+	}
+	// the zsh spelling is not bash's: skipped, not guessed
+	if as, skipped := ParseKeys("bash", "toggle=^@"); len(as) != 0 || len(skipped) != 1 {
+		t.Errorf("%v %v", as, skipped)
+	}
+	// empty means that shell's defaults, in its own notation
+	if as, skipped := ParseKeys("bash", ""); len(skipped) != 0 || len(as) != 4 || as[1].Chord.String() != "shift+tab" {
+		t.Errorf("%v %v", as, skipped)
+	}
+	// an unknown or empty shell reads zsh notation
+	for _, sh := range []string{"", "tcsh", "unknown"} {
+		if as, skipped := ParseKeys(sh, "toggle=^@"); len(skipped) != 0 || len(as) != 1 || as[0].Chord.String() != "ctrl+space" {
+			t.Errorf("%q: %v %v", sh, as, skipped)
+		}
 	}
 }
 
@@ -156,9 +196,9 @@ func TestParseSymbolicHotkeysGarbage(t *testing.T) {
 
 func ours(t *testing.T) []Action {
 	t.Helper()
-	as, err := ParseKeys("")
-	if err != nil {
-		t.Fatal(err)
+	as, skipped := ParseKeys("zsh", "")
+	if len(skipped) != 0 {
+		t.Fatal(skipped)
 	}
 	return as
 }
