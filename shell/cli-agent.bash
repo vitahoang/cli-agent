@@ -99,7 +99,8 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_last_cmd+x} ]]    || declare -g  _cli_agent_last_cmd=""
 [[ -n ${_cli_agent_last_exit+x} ]]   || declare -g  _cli_agent_last_exit=0
 [[ -n ${_cli_agent_ran+x} ]]         || declare -g  _cli_agent_ran=0
-[[ -n ${_cli_agent_histcmd+x} ]]     || declare -g  _cli_agent_histcmd=$HISTCMD
+# the `history 1` line last seen: a new one means a command ran
+[[ -n ${_cli_agent_histline+x} ]]    || declare -g  _cli_agent_histline=""
 # the theme's PS1 (without our marker) and the PS1 we last set
 [[ -n ${_cli_agent_base_ps1+x} ]]    || declare -g  _cli_agent_base_ps1=$PS1
 [[ -n ${_cli_agent_marker_str+x} ]]  || declare -g  _cli_agent_marker_str=""
@@ -381,12 +382,14 @@ _cli_agent_precmd() {
   local st=$?   # must be first: the status of the user's command
   local intent=$_cli_agent_intent
   _cli_agent_intent=""
-  # A command ran since the last prompt (HISTCMD moved): the first ask after it
-  # carries its line and status, as in zsh (_cli_agent_ran).
-  if [[ $HISTCMD != "$_cli_agent_histcmd" ]]; then
-    _cli_agent_histcmd=$HISTCMD
-    local h
-    h=$(history 1)
+  # A command ran since the last prompt: the first ask after it carries its
+  # line and status, as in zsh (_cli_agent_ran). `history 1` is compared whole,
+  # not by its number: bash 4.4 leaves HISTCMD at 1 inside PROMPT_COMMAND, and
+  # its first prompt has no history at all.
+  local h
+  h=$(history 1)
+  if [[ $h != "$_cli_agent_histline" ]]; then
+    _cli_agent_histline=$h
     # "  501  echo hi": the number, then the line as typed
     [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
     _cli_agent_last_exit=$st
