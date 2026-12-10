@@ -82,6 +82,7 @@ log_calls() {
   reply=("${(@)reply//$'\x1f'/ | }")
 }
 log_has() { log_calls; (( ${reply[(Ie)$1]} )) || { REASON="fake log lacks ${(qqqq)1}; log: ${(j:; :)${(qqqq)reply}}"; return 1 } }
+log_count() { log_calls; REPLY=${#${(M)reply:#$~1}} }
 log_none() { # log_none <pattern>
   log_calls
   local -a m=(${(M)reply:#$~1})
@@ -241,6 +242,157 @@ test_binary_resolution() {
   out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH --norc -i -c "source ${(q)PLUGIN}; _cli_agent_bin; echo \$REPLY" 2>/dev/null)
   if [[ -x $ROOT/bin/cli-agent ]]; then is "$out" $ROOT/bin/cli-agent "dev binary" || return 1
   else is "$out" cli-agent "PATH lookup" || return 1; fi
+}
+
+typeset -g MARK_MANUAL='✦ claude [manual] ❯'
+
+# The toggle turns agent mode on: the marker appears before the input, and the
+# first toggle-on loads the backends and the backend's modes.
+test_toggle_changes_marker() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  log_has "backends" || return 1
+  log_has "modes | claude" || return 1
+  # off restores the prompt exactly: no marker on the next prompt line
+  t_send $K_TOGGLE
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off" || return 1
+  # ... and PS1 is the theme's own again, byte for byte
+  t_line 'echo "PS1=[$PS1]"'
+  t_expect 'PS1=[PROMPT> ]' || return 1
+}
+
+# The marker goes right before the input after the prompt's last line, in
+# place: the prompt being left is erased (cursor up its rows, clear to the end
+# of the screen) and the new one is drawn on its row (A1 findings).
+test_marker_in_place() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  # one row erased: the prompt being left, then the new prompt drawn there
+  contains "$RAW" $'\e[1A\r\e[J' "erase of the prompt being left" || return 1
+  # the colour is the default 208, bold, and does not leak onto typed text
+  contains "$RAW" $'\e[1;38;5;208m' "marker colour" || return 1
+  # the colour is reset right after the marker, so typed text is not coloured
+  contains "$RAW" $'\e[1;38;5;208m'"$MARK_MANUAL "$'\e[0m' "marker colour reset" || return 1
+  # a second toggle-on reuses the cached backends and modes
+  t_send $K_TOGGLE; t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  log_count 'backends'; is "$REPLY" 1 "backends calls" || return 1
+  log_count 'modes*'; is "$REPLY" 1 "modes calls" || return 1
+}
+
+test_marker_color_override() {
+  t_start "CLI_AGENT_COLOR=33" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  contains "$RAW" $'\e[1;38;5;33m' "marker colour" || return 1
+}
+
+# A coloured theme prompt: the \[...\] regions are not printed, so they must
+# not count as rows, or the erase would go too far up.
+test_marker_in_place_coloured_prompt() {
+  t_start "PS1='\\[\\e[1;32m\\]PROMPT> \\[\\e[0m\\]'" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  contains "$RAW" $'\e[1A\r\e[J' "erase of the prompt being left" || return 1
+  lacks "$RAW" $'\e[2A' "erase of two rows for a one-row prompt" || return 1
+}
+
+# The half-typed line is kept across the toggle (the macro stashes it and
+# restores it in the next readline call). Off, Enter runs it as usual.
+test_toggle_keeps_the_typed_line() {
+  t_start || return 1
+  t_send 'echo KEPT'
+  t_send $K_TOGGLE; t_send $K_TOGGLE
+  t_line ''
+  t_expect 'KEPT' || return 1
+}
+
+test_toggle_key_override() {
+  t_start "CLI_AGENT_KEY_TOGGLE='\\C-g'" || return 1
+  t_send $'\a'
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $'\a'
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off" || return 1
+}
+
+# The toggle works in vi insert and command maps.
+test_toggle_vi_maps() {
+  t_start 'set -o vi' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $'\e'          # command mode
+  t_send $K_TOGGLE
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off in command mode" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+}
+
+# A theme that re-sets PS1 at each prompt (starship and the like) keeps the
+# marker: its PS1 becomes the base, and the marker is appended to it. Like
+# starship, the theme prepends its own PROMPT_COMMAND entry.
+test_theme_resets_ps1() {
+  t_start "" "PROMPT_COMMAND=\"PS1='PROMPT> THEME> '; \$PROMPT_COMMAND\"" || return 1
+  t_send $K_TOGGLE
+  t_expect "PROMPT> THEME> $MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off" || return 1
+  contains "$BEFORE" "PROMPT> THEME> " "the theme's prompt after toggle off" || return 1
+}
+
+# A missing binary: one line, and agent mode stays off.
+test_missing_binary_shows_one_line() {
+  t_start "" "" CLI_AGENT_BIN=/nonexistent/cli-agent || return 1
+  t_send $K_TOGGLE
+  t_expect "cli-agent: cannot run '/nonexistent/cli-agent backends'" || return 1
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker without a binary" || return 1
+}
+
+# Prepares a cached signature (the daemon writes keymap-bash.sig) before the
+# plugin loads.
+typeset -g SIG_ARG='mkdir -p $XDG_STATE_HOME/cli-agent; printf "%s\n" abc123def456 > $XDG_STATE_HOME/cli-agent/keymap-bash.sig'
+typeset -g KEYNOTE='cli-agent doctor'
+
+test_key_conflict_notice_once_per_signature() {
+  t_start "$SIG_ARG" || return 1
+  t_send $K_TOGGLE
+  # the notice comes above the prompt, so before the marker
+  t_expect "$KEYNOTE" || { REASON="no notice on first toggle-on: $REASON"; return 1 }
+  t_expect "$MARK_MANUAL" || return 1
+  local warned=$DIR/state/cli-agent/keymap-bash.warned
+  [[ $(<$warned) == abc123def456 ]] || { REASON="warned file: $(<$warned)"; return 1 }
+  # the same signature never warns again, on or off
+  t_send $K_TOGGLE; t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  lacks "$BEFORE" "$KEYNOTE" "second toggle-on, same signature" || return 1
+  # a new signature warns once more
+  printf '%s\n' 0123456789ab > $DIR/state/cli-agent/keymap-bash.sig
+  t_send $K_TOGGLE; t_send $K_TOGGLE
+  t_expect "$KEYNOTE" || { REASON="no notice for a new signature: $REASON"; return 1 }
+  t_expect "$MARK_MANUAL" || return 1
+  [[ $(<$warned) == 0123456789ab ]] || { REASON="warned file: $(<$warned)"; return 1 }
+}
+
+test_key_conflict_silent_when_none_or_missing() {
+  t_start 'mkdir -p $XDG_STATE_HOME/cli-agent; printf "%s\n" none > $XDG_STATE_HOME/cli-agent/keymap-bash.sig' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_sync || return 1
+  lacks "$BEFORE" "$KEYNOTE" "signature none" || return 1
+  # "none" is recorded, so a conflict that comes back warns again
+  [[ $(<$DIR/state/cli-agent/keymap-bash.warned) == none ]] || { REASON="none not recorded"; return 1 }
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_sync || return 1
+  lacks "$BEFORE" "$KEYNOTE" "no cache at all" || return 1
+  [[ ! -e $DIR/state/cli-agent/keymap-bash.warned ]] || { REASON="warned written without a cache"; return 1 }
 }
 
 t_run_tests "bash" "${1-}"

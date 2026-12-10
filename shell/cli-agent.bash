@@ -87,6 +87,17 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_key_toggle+x} ]]  || declare -g  _cli_agent_key_toggle=${CLI_AGENT_KEY_TOGGLE:-'\C-@'}
 [[ -n ${_cli_agent_key_mode+x} ]]    || declare -g  _cli_agent_key_mode=${CLI_AGENT_KEY_MODE:-'\e[Z'}
 [[ -n ${_cli_agent_key_backend+x} ]] || declare -g  _cli_agent_key_backend=${CLI_AGENT_KEY_BACKEND:-'\ea'}
+# a key press, recorded by the readline macro and done in the prompt hook
+[[ -n ${_cli_agent_intent+x} ]]      || declare -g  _cli_agent_intent=""
+[[ -n ${_cli_agent_saved_line+x} ]]  || declare -g  _cli_agent_saved_line=""
+[[ -n ${_cli_agent_saved_point+x} ]] || declare -g  _cli_agent_saved_point=0
+[[ -n ${_cli_agent_redraw+x} ]]      || declare -g  _cli_agent_redraw=0
+# the theme's PS1 (without our marker) and the PS1 we last set
+[[ -n ${_cli_agent_base_ps1+x} ]]    || declare -g  _cli_agent_base_ps1=$PS1
+[[ -n ${_cli_agent_marker_str+x} ]]  || declare -g  _cli_agent_marker_str=""
+[[ -n ${_cli_agent_ps1_set+x} ]]     || declare -g  _cli_agent_ps1_set=$PS1
+# messages for the user, printed above the prompt at the end of the hook
+[[ -n ${_cli_agent_msgs+x} ]]        || declare -ga _cli_agent_msgs=()
 
 # The effective keys, for `cli-agent doctor` and the daemon's key scan. Built
 # from the variables above: no process.
@@ -104,35 +115,242 @@ _cli_agent_bin() {
   fi
 }
 
-# ---- the prompt hook ------------------------------------------------------------
+# A message for the user, above the prompt (zsh shows these under the line).
+# Queued: the hook prints it after the in-place erase, which would otherwise
+# wipe it.
+_cli_agent_message() {
+  _cli_agent_msgs+=("$1")
+}
 
-# Our function runs first in PROMPT_COMMAND, before the user's own entries. It
-# does the work of a key press (toggle, enter, ...) and sets PS1 for the new
-# prompt. Installed once: re-sourcing must not double it.
-_cli_agent_precmd() {
+_cli_agent_flush_msgs() {
+  (( ${#_cli_agent_msgs[@]} )) || return 0
+  printf '%s\n' "${_cli_agent_msgs[@]}" >&2
+  _cli_agent_msgs=()
+}
+
+# ---- backends and modes (spawned lazily) ----------------------------------------
+
+_cli_agent_load_backends() {
+  (( _cli_agent_loaded )) && return 0
+  local bin out line REPLY
+  _cli_agent_bin; bin=$REPLY
+  if ! out=$("$bin" backends 2>/dev/null) || [[ -z $out ]]; then
+    _cli_agent_message "cli-agent: cannot run '$bin backends' (is cli-agent installed? set CLI_AGENT_BIN)"
+    return 1
+  fi
+  _cli_agent_backends=() _cli_agent_known=()
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    _cli_agent_known+=("${line%%$'\t'*}")
+    [[ ${line#*$'\t'} == installed ]] && _cli_agent_backends+=("${line%%$'\t'*}")
+  done <<< "$out"
+  _cli_agent_default=${_cli_agent_known[0]-}
+  _cli_agent_loaded=1
   return 0
+}
+
+_cli_agent_load_modes() { # backend
+  [[ -n ${_cli_agent_modes[$1]-} ]] && return 0
+  local bin out REPLY
+  _cli_agent_bin; bin=$REPLY
+  if ! out=$("$bin" modes "$1" 2>/dev/null) || [[ -z $out ]]; then
+    _cli_agent_message "cli-agent: cannot list the modes of $1"
+    return 1
+  fi
+  _cli_agent_modes[$1]=${out//$'\n'/ }
+  _cli_agent_modes[$1]=${_cli_agent_modes[$1]% }
+  return 0
+}
+
+# Switch backend; its mode starts at the backend's default (first listed).
+_cli_agent_set_backend() { # backend
+  _cli_agent_load_modes "$1" || return 1
+  _cli_agent_backend=$1
+  _cli_agent_mode=${_cli_agent_modes[$1]%% *}
+  return 0
+}
+
+# ---- display --------------------------------------------------------------------
+
+# The marker before the input: "✦ <backend> [<mode>] ❯ ", coloured. Sets REPLY
+# to the PS1 fragment ("" when agent mode is off).
+_cli_agent_marker() {
+  if (( _cli_agent_on )); then
+    REPLY="\[\e[1;38;5;${CLI_AGENT_COLOR:-208}m\]✦ $_cli_agent_backend [$_cli_agent_mode] ❯ \[\e[0m\]"
+  else
+    REPLY=""
+  fi
+}
+
+# Rows the expanded prompt takes on screen: newlines plus wraps at $COLUMNS,
+# with what readline does not count stripped: the \[...\] regions (they become
+# \001...\002 when expanded) and any other escape sequence. Sets REPLY.
+_cli_agent_prompt_rows() { # ps1
+  local e=${1@P} cols=${COLUMNS:-80} n=0 line rest pre post
+  while [[ $e == *$'\001'*$'\002'* ]]; do
+    pre=${e%%$'\001'*} post=${e#*$'\001'}
+    e=$pre${post#*$'\002'}
+  done
+  e=${e//$'\001'/} e=${e//$'\002'/}
+  while [[ $e == *$'\e'* ]]; do
+    pre=${e%%$'\e'*} post=${e#*$'\e'}
+    if [[ $post == \[* ]]; then post=${post#*[a-zA-Z]}
+    else post=${post#?}; fi
+    e=$pre$post
+  done
+  rest=$e$'\n'
+  while [[ -n $rest ]]; do
+    line=${rest%%$'\n'*}
+    rest=${rest#*$'\n'}
+    if [[ -z $line ]]; then n=$(( n + 1 ))
+    else n=$(( n + (${#line} - 1) / cols + 1 )); fi
+  done
+  REPLY=$n
+}
+
+# ---- the toggle key -------------------------------------------------------------
+
+# The key is a readline macro: stash (record the intent, empty the line),
+# accept the empty line, then restore the line in the next readline() call.
+# The work happens in _cli_agent_precmd (A1 findings).
+_cli_agent_stash() {
+  _cli_agent_saved_line=$READLINE_LINE
+  _cli_agent_saved_point=$READLINE_POINT
+  READLINE_LINE=""
+  READLINE_POINT=0
+  _cli_agent_intent=toggle
+}
+
+_cli_agent_unstash() {
+  READLINE_LINE=$_cli_agent_saved_line
+  READLINE_POINT=$_cli_agent_saved_point
+  _cli_agent_saved_line=""
+}
+
+# Bind the toggle in every map the user may be in: emacs, vi insert, vi
+# command. The \C-x sequences are private; \C-x\C-m is accept-line.
+_cli_agent_bind_toggle() {
+  local m
+  for m in emacs vi-insert vi-command; do
+    bind -m $m -x '"\C-x\C-a": _cli_agent_stash' 2>/dev/null
+    bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
+    bind -m $m -x '"\C-x\C-b": _cli_agent_unstash' 2>/dev/null
+    bind -m $m "\"$_cli_agent_key_toggle\": \"\\C-x\\C-a\\C-x\\C-m\\C-x\\C-b\"" 2>/dev/null
+  done
+}
+
+# ---- agent mode -----------------------------------------------------------------
+
+_cli_agent_toggle() {
+  if (( _cli_agent_on )); then
+    _cli_agent_on=0
+  else
+    _cli_agent_turn_on || return 0
+  fi
+  _cli_agent_redraw=1
+  return 0
+}
+
+_cli_agent_turn_on() {
+  _cli_agent_load_backends || return 1
+  if [[ -z $_cli_agent_backend ]]; then
+    _cli_agent_set_backend "$_cli_agent_default" || return 1
+  fi
+  _cli_agent_on=1
+  _cli_agent_keys_notice
+  return 0
+}
+
+# Key conflicts (the daemon's daily scan writes keymap-bash.sig, a signature of
+# the conflict set; "none" when there are none). On toggle-on, if it differs
+# from the last one we mentioned (keymap-bash.warned), say so once and remember
+# it. Only bash builtins: no process, and no scan here.
+_cli_agent_keys_notice() {
+  local dir sig warned
+  if [[ ${XDG_STATE_HOME-} == /* ]]; then dir=$XDG_STATE_HOME; else dir=$HOME/.local/state; fi
+  dir=$dir/cli-agent
+  [[ -r $dir/keymap-bash.sig ]] || return 0
+  read -r sig < "$dir/keymap-bash.sig" 2>/dev/null
+  [[ -n $sig ]] || return 0
+  [[ -r $dir/keymap-bash.warned ]] && read -r warned < "$dir/keymap-bash.warned" 2>/dev/null
+  [[ $sig == "$warned" ]] && return 0
+  printf '%s\n' "$sig" > "$dir/keymap-bash.warned" 2>/dev/null
+  [[ $sig == none ]] && return 0
+  _cli_agent_message "cli-agent: a key is taken by your terminal or the system. Run: cli-agent doctor"
+}
+
+# ---- the prompt hooks -----------------------------------------------------------
+
+# _cli_agent_precmd runs first in PROMPT_COMMAND, before the user's own entries:
+# it does the work of a key press and erases the prompt being left.
+_cli_agent_precmd() {
+  local st=$?   # must be first: the status of the user's command
+  local intent=$_cli_agent_intent
+  _cli_agent_intent=""
+  case $intent in
+    toggle) _cli_agent_toggle ;;
+  esac
+  # A key press changed the prompt: erase the prompt being left, straight to
+  # the tty and once, so the new one replaces it in place (A1 findings).
+  if (( _cli_agent_redraw )); then
+    _cli_agent_redraw=0
+    _cli_agent_prompt_rows "$_cli_agent_ps1_set"
+    (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+  fi
+  _cli_agent_flush_msgs
+  return $st
+}
+
+# _cli_agent_prompt runs last, after the user's entries: PS1 for the prompt
+# about to be drawn, with the marker when agent mode is on. A theme that sets
+# PS1 at each prompt (starship and the like) keeps its PS1 as the base.
+_cli_agent_prompt() {
+  local st=$?
+  local base=$PS1
+  if [[ $base == "$_cli_agent_ps1_set" ]]; then
+    base=$_cli_agent_base_ps1
+  elif [[ -n $_cli_agent_marker_str && $base == *"$_cli_agent_marker_str" ]]; then
+    base=${base%"$_cli_agent_marker_str"}
+  fi
+  _cli_agent_base_ps1=$base
+  _cli_agent_marker
+  _cli_agent_marker_str=$REPLY
+  _cli_agent_ps1_set=$base$REPLY
+  PS1=$_cli_agent_ps1_set
+  return $st
 }
 
 _cli_agent_install_precmd() {
   local -a pc=()
-  local e re='(^|;)[[:space:]]*_cli_agent_precmd([[:space:]]*;|$)'
+  local e s
+  local re_first='(^|;)[[:space:]]*_cli_agent_precmd([[:space:]]*;|$)'
+  local re_last='(^|;)[[:space:]]*_cli_agent_prompt([[:space:]]*;|$)'
+  local is_array=0 have_first=0 have_last=0
   # ${PROMPT_COMMAND@a} is "a" for an array and "" for a string (or unset):
-  # a builtin test, so installing the hook forks nothing.
-  if [[ ${PROMPT_COMMAND@a} == *a* ]]; then
+  # a builtin test, so installing the hooks forks nothing.
+  [[ ${PROMPT_COMMAND@a} == *a* ]] && is_array=1
+  if (( is_array )); then
     pc=("${PROMPT_COMMAND[@]}")
   elif [[ -n ${PROMPT_COMMAND-} ]]; then
     pc=("$PROMPT_COMMAND")
   fi
   # Already installed, as its own entry or inside a user's string: leave it.
   for e in "${pc[@]}"; do
-    [[ $e =~ $re ]] && return 0
+    [[ $e =~ $re_first ]] && have_first=1
+    [[ $e =~ $re_last ]] && have_last=1
   done
-  if [[ ${PROMPT_COMMAND@a} == *a* ]]; then
-    PROMPT_COMMAND=(_cli_agent_precmd "${pc[@]}")
+  if (( is_array )); then
+    (( have_first )) || pc=(_cli_agent_precmd "${pc[@]}")
+    (( have_last )) || pc+=(_cli_agent_prompt)
+    PROMPT_COMMAND=("${pc[@]}")
   else
-    PROMPT_COMMAND="_cli_agent_precmd${pc[0]:+; ${pc[0]}}"
+    s=${pc[0]-}
+    (( have_first )) || s="_cli_agent_precmd${s:+; $s}"
+    (( have_last )) || s="${s:+$s; }_cli_agent_prompt"
+    PROMPT_COMMAND=$s
   fi
   return 0
 }
 
+_cli_agent_bind_toggle
 _cli_agent_install_precmd
