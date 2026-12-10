@@ -477,6 +477,19 @@ test_enter_passes_the_last_command_once() {
   log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m3' || return 1
 }
 
+# A HISTFILE from a previous session is not a command the user just ran: the
+# first ask after startup carries no last command.
+test_enter_ignores_previous_session_history() {
+  # seed the history file before the plugin is sourced; bash reads it after
+  # .bashrc finishes, so the first prompt sees it
+  t_start 'echo "echo from-previous-session" > $HISTFILE' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=hello' || return 1
+}
+
 # A blank line does nothing: no ask, no shell command, the prompt comes back.
 test_enter_blank_line_does_nothing() {
   t_start || return 1

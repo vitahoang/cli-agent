@@ -99,8 +99,11 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_last_cmd+x} ]]    || declare -g  _cli_agent_last_cmd=""
 [[ -n ${_cli_agent_last_exit+x} ]]   || declare -g  _cli_agent_last_exit=0
 [[ -n ${_cli_agent_ran+x} ]]         || declare -g  _cli_agent_ran=0
-# the `history 1` line last seen: a new one means a command ran
+# the `history 1` line last seen: a new one means a command ran. The first
+# prompt only records it: a HISTFILE from a previous session is not a command
+# the user just ran.
 [[ -n ${_cli_agent_histline+x} ]]    || declare -g  _cli_agent_histline=""
+[[ -n ${_cli_agent_histline_ready+x} ]] || declare -g _cli_agent_histline_ready=0
 # the theme's PS1 (without our marker) and the PS1 we last set
 [[ -n ${_cli_agent_base_ps1+x} ]]    || declare -g  _cli_agent_base_ps1=$PS1
 [[ -n ${_cli_agent_marker_str+x} ]]  || declare -g  _cli_agent_marker_str=""
@@ -390,11 +393,16 @@ _cli_agent_precmd() {
   h=$(history 1)
   if [[ $h != "$_cli_agent_histline" ]]; then
     _cli_agent_histline=$h
-    # "  501  echo hi": the number, then the line as typed
-    [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
-    _cli_agent_last_exit=$st
-    _cli_agent_ran=1
+    if (( _cli_agent_histline_ready )); then
+      # "  501  echo hi": the number, then the line as typed
+      [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
+      _cli_agent_last_exit=$st
+      _cli_agent_ran=1
+    fi
   fi
+  # the first prompt only records the line: whatever is in history then came
+  # from a previous session, not from a command the user just ran
+  _cli_agent_histline_ready=1
   case $intent in
     toggle) _cli_agent_toggle ;;
     enter) _cli_agent_send ;;
