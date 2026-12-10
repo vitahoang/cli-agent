@@ -60,14 +60,18 @@ t_teardown() {
   return 0
 }
 
-# t_start_bash [extra env assignments...]: the same, with the real bash plugin
-# (bash >= 4.4, else the test is skipped).
+# t_have_bash: the bash the bash tests use, in REPLY. T_BASH picks it, as in
+# the bash suite (macOS ships 3.2, which the plugin refuses).
+t_have_bash() {
+  local bash=${T_BASH:-bash}
+  command -v $bash >/dev/null 2>&1 &&
+    $bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))' || return 1
+  REPLY=$bash
+}
+
+# t_start_bash [extra env assignments...]: the same, with the real bash plugin.
 t_start_bash() {
-  if ! command -v bash >/dev/null 2>&1 ||
-     ! bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))'; then
-    print -- "     (no bash >= 4.4, skipped)"
-    return 2
-  fi
+  local bash=$REPLY
   zpty -d Z 2>/dev/null
   DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/proj $DIR/run
   OUT="" RAW=""
@@ -86,7 +90,7 @@ EOF
   local -x CLI_AGENT_NO_DAEMON CLI_AGENT_NO_WARM TMUX TMUX_PANE
   unset CLI_AGENT_NO_DAEMON CLI_AGENT_NO_WARM TMUX TMUX_PANE
   for a in "$@"; do local -x "$a"; done
-  zpty Z bash --rcfile $DIR/.bashrc -i
+  zpty Z $bash --rcfile $DIR/.bashrc -i
   t_expect 'PROMPT> ' || { REASON="shell did not start: $REASON"; return 1 }
 }
 
@@ -182,7 +186,11 @@ test_last_command_reaches_claude() {
 # The bash plugin, end to end: Enter sends the line to claude, the reply
 # streams, and $? is still the last command's status afterwards.
 test_bash_enter_sends_and_keeps_the_status() {
-  t_start_bash || { local st=$?; (( st == 2 )) && return 0; return 1; }
+  if ! t_have_bash; then
+    print -- "     (no bash >= 4.4 at ${T_BASH:-bash}, skipped)"
+    return 0
+  fi
+  t_start_bash || return 1
   t_line '(exit 3)'; t_expect "PROMPT> " || return 1
   t_send $K_TOGGLE; t_expect "$MARK" || return 1
   ask hello "ECHO 1: hello" 8 || return 1
