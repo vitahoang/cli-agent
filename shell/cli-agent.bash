@@ -92,6 +92,14 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_saved_line+x} ]]  || declare -g  _cli_agent_saved_line=""
 [[ -n ${_cli_agent_saved_point+x} ]] || declare -g  _cli_agent_saved_point=0
 [[ -n ${_cli_agent_redraw+x} ]]      || declare -g  _cli_agent_redraw=0
+# the line Enter stashed, and this tab's id for the main session
+[[ -n ${_cli_agent_msg+x} ]]         || declare -g  _cli_agent_msg=""
+[[ -n ${_cli_agent_tab+x} ]]         || declare -g  _cli_agent_tab=""
+# the last command line and its status, for the first ask after a command
+[[ -n ${_cli_agent_last_cmd+x} ]]    || declare -g  _cli_agent_last_cmd=""
+[[ -n ${_cli_agent_last_exit+x} ]]   || declare -g  _cli_agent_last_exit=0
+[[ -n ${_cli_agent_ran+x} ]]         || declare -g  _cli_agent_ran=0
+[[ -n ${_cli_agent_histcmd+x} ]]     || declare -g  _cli_agent_histcmd=$HISTCMD
 # the theme's PS1 (without our marker) and the PS1 we last set
 [[ -n ${_cli_agent_base_ps1+x} ]]    || declare -g  _cli_agent_base_ps1=$PS1
 [[ -n ${_cli_agent_marker_str+x} ]]  || declare -g  _cli_agent_marker_str=""
@@ -227,6 +235,19 @@ _cli_agent_unstash() {
   _cli_agent_saved_line=""
 }
 
+# Enter while on: the same stash (record the line, empty it), so the hook sends
+# it and the line never runs as a shell command. Off: leave the line alone, so
+# the accept-line that follows runs it as usual.
+_cli_agent_stash_enter() {
+  local st=$?
+  (( _cli_agent_on )) || return $st
+  _cli_agent_msg=$READLINE_LINE
+  READLINE_LINE=""
+  READLINE_POINT=0
+  _cli_agent_intent=enter
+  return $st
+}
+
 # Bind the toggle in every map the user may be in: emacs, vi insert, vi
 # command. The \C-x sequences are private; \C-x\C-m is accept-line.
 _cli_agent_bind_toggle() {
@@ -236,6 +257,17 @@ _cli_agent_bind_toggle() {
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
     bind -m $m -x '"\C-x\C-b": _cli_agent_unstash' 2>/dev/null
     bind -m $m "\"$_cli_agent_key_toggle\": \"\\C-x\\C-a\\C-x\\C-m\\C-x\\C-b\"" 2>/dev/null
+  done
+}
+
+# Enter: stash, accept the empty line, then send from the hook. Bound in every
+# map, so vi insert and command mode send too.
+_cli_agent_bind_enter() {
+  local m
+  for m in emacs vi-insert vi-command; do
+    bind -m $m -x '"\C-x\C-e": _cli_agent_stash_enter' 2>/dev/null
+    bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
+    bind -m $m '"\C-m": "\C-x\C-e\C-x\C-m"' 2>/dev/null
   done
 }
 
@@ -281,14 +313,87 @@ _cli_agent_keys_notice() {
 
 # ---- the prompt hooks -----------------------------------------------------------
 
+# This tab's id for the main session: <shell pid>:<tty path>, the form
+# internal/cli/tabenv.go accepts. Looked up once and cached: `tty` is a process.
+_cli_agent_tab_id() {
+  if [[ -z $_cli_agent_tab ]]; then
+    local t
+    t=$(tty </dev/tty 2>/dev/null)
+    _cli_agent_tab=$$:$t
+  fi
+  REPLY=$_cli_agent_tab
+}
+
+# The last line of an expanded prompt, escapes kept: what to reprint before the
+# message. Sets REPLY.
+_cli_agent_prompt_last_line() { # ps1
+  local e=${1@P}
+  e=${e//$'\001'/} e=${e//$'\002'/}
+  REPLY=${e##*$'\n'}
+}
+
+# Send the stashed line to the agent, below it, then give back a fresh agent
+# line. The line is never run as a shell command (spec §4).
+_cli_agent_send() {
+  local msg=$_cli_agent_msg REPLY
+  _cli_agent_msg=""
+  local line=${msg#"${msg%%[![:space:]]*}"}
+  line=${line%"${line##*[![:space:]]}"}
+  [[ -n $line ]] || return 0   # a blank line does nothing
+  local bin
+  _cli_agent_bin; bin=$REPLY
+  _cli_agent_tab_id
+  local -x CLI_AGENT_TAB=$REPLY
+  if (( _cli_agent_ran )); then
+    local -x CLI_AGENT_LAST_CMD=$_cli_agent_last_cmd CLI_AGENT_LAST_EXIT=$_cli_agent_last_exit
+    _cli_agent_ran=0
+  fi
+  # The line was emptied before the accept, so the prompt line on screen is
+  # bare: erase it and reprint it with the message, so the question stays
+  # visible and the reply starts below it (plan A6).
+  _cli_agent_prompt_rows "$_cli_agent_ps1_set"
+  (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+  _cli_agent_prompt_last_line "$_cli_agent_ps1_set"
+  printf '%s%s\n' "$REPLY" "$msg" >&2
+  # Ctrl+C reaches cli-agent (it stops the backend and exits 130). The trap
+  # keeps bash from aborting the hook on SIGINT; the previous one comes back.
+  local saved_int
+  saved_int=$(trap -p INT)
+  trap ':' INT
+  # Keys typed during the reply are thrown away, and not echoed.
+  local saved_tty
+  saved_tty=$(stty -g 2>/dev/null)
+  [[ -n $saved_tty ]] && stty -echo 2>/dev/null
+  printf '%s' "$msg" | "$bin" ask --stdin --backend "$_cli_agent_backend" --mode "$_cli_agent_mode"
+  local st=$?
+  if [[ -n $saved_tty ]]; then
+    while IFS= read -r -s -n 1 -t 0.01 _ </dev/tty; do :; done
+    stty "$saved_tty" 2>/dev/null
+  fi
+  if [[ -n $saved_int ]]; then eval "$saved_int"; else trap - INT; fi
+  return $st
+}
+
 # _cli_agent_precmd runs first in PROMPT_COMMAND, before the user's own entries:
 # it does the work of a key press and erases the prompt being left.
 _cli_agent_precmd() {
   local st=$?   # must be first: the status of the user's command
   local intent=$_cli_agent_intent
   _cli_agent_intent=""
+  # A command ran since the last prompt (HISTCMD moved): the first ask after it
+  # carries its line and status, as in zsh (_cli_agent_ran).
+  if [[ $HISTCMD != "$_cli_agent_histcmd" ]]; then
+    _cli_agent_histcmd=$HISTCMD
+    local h
+    h=$(history 1)
+    # "  501  echo hi": the number, then the line as typed
+    [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
+    _cli_agent_last_exit=$st
+    _cli_agent_ran=1
+  fi
   case $intent in
     toggle) _cli_agent_toggle ;;
+    enter) _cli_agent_send ;;
   esac
   # A key press changed the prompt: erase the prompt being left, straight to
   # the tty and once, so the new one replaces it in place (A1 findings).
@@ -353,4 +458,5 @@ _cli_agent_install_precmd() {
 }
 
 _cli_agent_bind_toggle
+_cli_agent_bind_enter
 _cli_agent_install_precmd
