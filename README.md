@@ -141,6 +141,8 @@ On macOS, `Alt+A` only reaches bash if your terminal sends Option as Meta: in Gh
 
 Keys only change while agent mode is on. Turning it off restores your original bindings exactly.
 
+One edge: an `Enter` typed while the shell is not reading the line (for example while a `!cmd` runs) arrives as a newline, so it inserts a newline in the message instead of sending it. Nothing runs as a shell command; press `Enter` again once the prompt is back.
+
 ### Commands inside agent mode
 
 | Type | Does |

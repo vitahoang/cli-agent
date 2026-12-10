@@ -16,6 +16,7 @@ emulate -R zsh
 typeset -g ROOT=${0:A:h:h:h}
 source $ROOT/shell/test/pty.zsh
 typeset -g PLUGIN=$ROOT/cli-agent.plugin.bash
+typeset -g PLUGIN_ZSH=$ROOT/shell/cli-agent.zsh
 typeset -g BASH=${T_BASH:-bash}
 # A bash < 4.4: $T_BASH_OLD, else the first old bash found, else none.
 typeset -g BASH_OLD=${T_BASH_OLD:-}
@@ -59,6 +60,13 @@ source ${(q)PLUGIN}
 # to the agent). Like t_show in the zsh suite.
 _np=0
 bind -x '"\C-x\C-p": _np=\$((_np+1)); echo PING\$((_np*1000)); eval "\$(cat \$HOME/.testcmd 2>/dev/null)"'
+# A test widget: writes the line buffer to $HOME/.showbuf, so a test can read
+# what a key left there (newlines kept). Needs no Enter either. Bound in every
+# map, so it works from vi insert and command mode too.
+for _m in emacs vi-insert vi-command; do
+  bind -m \$_m -x '"\C-xs": printf "%s" "\$READLINE_LINE" > \$HOME/.showbuf; echo SHOWN'
+  bind -m \$_m -x '"\C-xl": printf "%s" "\${#READLINE_LINE}" > \$HOME/.showlen; echo SHOWNLEN'
+done
 $after
 EOF
   local -x HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
@@ -87,6 +95,23 @@ t_ping() {
   [[ -n ${1-} ]] && print -r -- "$1" > $DIR/.testcmd
   t_send $'\x18\x10'
   t_expect "PING$(( NPING * 1000 ))"
+}
+
+# t_show: ask the test widget for the line buffer (newlines kept), in SHOW_BUF.
+typeset -g SHOW_BUF
+t_show() {
+  t_send $'\x18s'
+  t_expect SHOWN || return 1
+  SHOW_BUF=$(<$DIR/.showbuf)
+}
+
+# t_showlen: the length of the line buffer, in SHOW_LEN. A trailing newline
+# survives this, where a command substitution would strip it.
+typeset -g SHOW_LEN
+t_showlen() {
+  t_send $'\x18l'
+  t_expect SHOWNLEN || return 1
+  SHOW_LEN=$(<$DIR/.showlen)
 }
 
 # ---- fake log -------------------------------------------------------------------
@@ -170,6 +195,226 @@ test_resource_keeps_state_and_hooks() {
   t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
   t_ping "source ${(q)PLUGIN}; echo PC=\$PROMPT_COMMAND" || return 1
   t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
+}
+
+# Re-sourcing while agent mode is on keeps the agent-mode keys: Ctrl+J still
+# inserts a newline, it does not go back to sending the line.
+test_resource_while_on_keeps_keys() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_ping "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on" || return 1
+  t_expect 'ON=1' || return 1
+  t_send one
+  t_send $K_CTRLJ
+  t_send two
+  t_show || return 1
+  is "$SHOW_BUF" $'one\ntwo' "line buffer after a re-source" || return 1
+  log_none 'ask*' || return 1
+}
+
+# The agent-mode keys work in the vi maps too: Shift+Tab, Alt+A, Up/Down,
+# Ctrl+J and Alt+Enter, from insert mode and from command mode.
+test_agent_keys_vi_maps() {
+  t_start 'set -o vi' "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\n' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  # insert mode: Shift+Tab cycles the mode, Alt+A the backend
+  t_send $K_STAB
+  t_expect '✦ claude [acceptEdits] ❯' || return 1
+  t_send $K_ALTA
+  t_expect '✦ codex [suggest] ❯' || return 1
+  # insert mode: Ctrl+J and Alt+Enter insert a newline
+  t_send one
+  t_send $K_CTRLJ
+  t_send two
+  t_show || return 1
+  is "$SHOW_BUF" $'one\ntwo' "Ctrl+J in vi insert" || return 1
+  t_send $'\x15'
+  t_send one
+  t_send $'\e\r'
+  t_send two
+  t_show || return 1
+  is "$SHOW_BUF" $'one\ntwo' "Alt+Enter in vi insert" || return 1
+  t_send $'\x15'
+  # command mode: Ctrl+J inserts a newline (x would delete it, so check the
+  # length)
+  t_send $'\e'
+  t_send $K_CTRLJ
+  t_showlen || return 1
+  is "$SHOW_LEN" 1 "Ctrl+J in vi command" || return 1
+  # back to insert mode: clear the line, send a message, so the history has one
+  t_send 'i'
+  t_send $'\x15'
+  t_send 'vimsg'
+  t_send $K_ENTER
+  t_expect 'REPLY:vimsg' || return 1
+  t_expect '✦ codex [suggest] ❯' || return 1
+  # command mode: Up/Down walk the agent history; Down from the newest entry
+  # gives back the draft line, which is what was in the buffer
+  t_send $'\e'
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" vimsg "Up in vi command" || return 1
+  t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" vimsg "Down in vi command gives the draft back" || return 1
+  # off: the keys are the shell's again, Ctrl+J accepts the line
+  t_send 'i'
+  t_send $'\x15'
+  t_send $K_TOGGLE
+  t_send 'echo V$((0))I'
+  t_send $K_CTRLJ
+  t_expect 'V0I' || return 1
+}
+
+# In vi command mode k and j walk the agent history, as in zsh (spec row 18:
+# the keys work in vi maps). Off, they are the shell's again: k and j are
+# previous-history and next-history there.
+test_vi_command_kj_walk_history() {
+  t_start 'set -o vi' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send 'kmsg'
+  t_send $K_ENTER
+  t_expect 'REPLY:kmsg' || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  # command mode: k goes up to the entry just sent, j comes back to the draft
+  t_send 'draft'
+  t_send $'\e'
+  t_send 'k'; t_show || return 1
+  is "$SHOW_BUF" kmsg "k in vi command walks up" || return 1
+  t_send 'j'; t_show || return 1
+  is "$SHOW_BUF" draft "j in vi command gives the draft back" || return 1
+  # off: k is previous-history again, so it does not touch the agent history
+  t_send 'i'
+  t_send $'\x15'
+  t_send $K_TOGGLE
+  t_send 'echo K$((0))J'
+  t_send $K_ENTER
+  t_expect 'K0J' || return 1
+}
+
+# Two on/off cycles put every map back exactly: the whole bind -p, -s and -X
+# listings are the same before and after, in emacs, vi-insert and vi-command.
+# This also covers keys that were unbound (Alt+Enter) and the second cycle.
+# bash 4.4 cannot delete a shell-function table entry, so after off `bind -X`
+# still lists the key with an empty command. That entry is inert (a later
+# macro, readline function or -x binding all work), so empty entries are
+# ignored; a leftover function name is still a failure.
+test_off_restores_every_map() {
+  t_start 'set -o vi' || return 1
+  local m f
+  for m in emacs vi-insert vi-command; do
+    t_line "bind -p -m $m > \$HOME/p.$m.before; bind -s -m $m > \$HOME/s.$m.before; bind -X -m $m > \$HOME/x.$m.before"
+    t_expect 'PROMPT> ' || return 1
+  done
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_sync || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_sync || return 1
+  for m in emacs vi-insert vi-command; do
+    t_line "bind -p -m $m > \$HOME/p.$m.after; bind -s -m $m > \$HOME/s.$m.after; bind -X -m $m > \$HOME/x.$m.after"
+    t_expect 'PROMPT> ' || return 1
+  done
+  # bash 4.4 cannot delete a shell-function table entry, so after off `bind -X`
+  # still lists the key with an empty command. That entry is inert (a later
+  # macro, readline function or -x binding all work), so empty entries are
+  # ignored there; a leftover function name is still a failure. 5.x clears the
+  # entry by itself, so on 5.x the filter is not applied and a real leak (a
+  # missed bind -r leaving an empty -x command) would show up.
+  local old=0
+  $BASH -c '(( BASH_VERSINFO[0] < 5 ))' && old=1
+  for m in emacs vi-insert vi-command; do
+    for f in p s x; do
+      local before=$DIR/$f.$m.before after=$DIR/$f.$m.after
+      if [[ $f == x ]] && (( old )); then
+        awk '!/": ""$/' $before > $before.kept
+        awk '!/": ""$/' $after > $after.kept
+        before=$before.kept after=$after.kept
+      fi
+      if ! diff -q $before $after >/dev/null; then
+        REASON="$f.$m changed: $(diff $before $after | head -4 | tr '\n' ' ')"
+        return 1
+      fi
+    done
+  done
+}
+
+# The default path never normalises a listing: the byte form of a key is only
+# needed when the user gave a CLI_AGENT_KEY_* override, and that path forks. A
+# stub counts the calls, so a regression that normalises on every literal miss
+# (the round-1 latency) fails here.
+test_default_path_does_not_normalise() {
+  t_start || return 1
+  t_line '_cli_agent_key_bytes() { (( KBN++ )); REPLY=""; return 1; }; KBN=0'
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  t_line 'echo KBN=$KBN'
+  t_expect 'KBN=0' || return 1
+}
+
+# A C/POSIX locale turns convert-meta on, and readline then prints an ESC prefix
+# as \M-: the default Up is "\M-[A", not "\e[A". The save must still find it,
+# or off runs bind -r on Up and the key is dead after one cycle.
+test_off_restores_keys_in_c_locale() {
+  t_start 'history -s "echo shellhist"' '' 'LC_ALL=C' 'LANG=' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_expect 'PROMPT> ' || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" "echo shellhist" "Up after a cycle in a C locale" || return 1
+}
+
+# A "jk" macro in vi-insert makes plain j a prefix there, so j is not listed
+# as self-insert; the plugin must not save it as unbound in that map, or off
+# runs bind -m vi-insert -r j and typing j then another key loses the j.
+test_off_keeps_vi_insert_j_with_jk_macro() {
+  t_start 'set -o vi; bind -m vi-insert "\"jk\": vi-movement-mode"' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_expect 'PROMPT> ' || return 1
+  t_send 'jx'; t_show || return 1
+  is "$SHOW_BUF" 'jx' "typing j then x in vi-insert after a cycle" || return 1
+}
+
+# A key given in a spelling readline does not print (\C-T for \C-t, \M-a for
+# \ea) is still saved and restored: the lookup uses readline's own spelling, so
+# off puts the user's binding back instead of removing it.
+test_off_restores_key_given_in_another_spelling() {
+  t_start "CLI_AGENT_KEY_MODE='\\C-T'" || return 1
+  # the user's own binding on the key we are about to take
+  t_line "bind -m emacs '\"\\C-t\": beginning-of-line'"
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  t_line "bind -p -m emacs | grep -F '\"\\C-t\":'"
+  t_expect '"\C-t": beginning-of-line' || return 1
+}
+
+# A user's -x binding whose command string holds a control character is put
+# back with the character, not with readline's spelling of it: a literal tab
+# prints as \C-i, and restoring the two letters C and i would change the
+# command. The key is one the plugin takes, so the save/restore path runs.
+# The tab is built with printf so no literal tab is typed at the pty (readline
+# would take it as completion); the listing is compared before and after.
+test_off_restores_x_command_with_control_char() {
+  t_start "CLI_AGENT_KEY_MODE='\\C-T'" || return 1
+  # the user's own -x binding on the key we are about to take, with a tab in it
+  t_line 'tab=$(printf "\t"); bind -m emacs -x "\"\C-t\": echo a${tab}b"'
+  t_expect 'PROMPT> ' || return 1
+  t_line "bind -X -m emacs | grep -F '\"\\C-t\"' > \$HOME/x.before"
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  t_line "bind -X -m emacs | grep -F '\"\\C-t\"' > \$HOME/x.after"
+  t_expect 'PROMPT> ' || return 1
+  # the restored command is the same text, tab and all
+  t_line 'cmp -s $HOME/x.before $HOME/x.after && echo XSAME || echo XDIFF'
+  t_expect 'XSAME' || return 1
 }
 
 # PROMPT_COMMAND as an array (bash 5.1+) gets our function first, once.
@@ -290,6 +535,71 @@ test_toggle_changes_marker() {
   # ... and PS1 is the theme's own again, byte for byte
   t_line 'echo "PS1=[$PS1]"'
   t_expect 'PS1=[PROMPT> ]' || return 1
+}
+
+# Shift+Tab cycles the backend's modes while agent mode is on (`cli-agent modes
+# B`, loaded once and cached for the shell's life). The marker shows the mode.
+test_shift_tab_cycles_modes() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  local m
+  for m in acceptEdits plan auto manual; do
+    t_send $K_STAB
+    t_expect "✦ claude [$m] ❯" || return 1
+  done
+  log_count 'modes*'; is "$REPLY" 1 "modes calls" || return 1
+}
+
+# Off, Shift+Tab keeps its previous binding exactly: a canary bound before the
+# plugin loads fires again, also after an on/off round trip.
+test_shift_tab_off_keeps_original() {
+  t_start '_t_orig() { printf "ORIG-STAB-%s\n" $((6*7)); }; bind -x "\"\e[Z\": _t_orig"' || return 1
+  t_send $K_STAB
+  t_expect "ORIG-STAB-42" || return 1
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_sync || return 1
+  t_send $K_STAB
+  t_expect "ORIG-STAB-42" || return 1
+}
+
+# A macro binding is restored byte for byte too (bind -s shows it again).
+test_shift_tab_off_restores_macro() {
+  t_start 'bind "\"\e[Z\": \"STABMACRO\""' || return 1
+  t_send $K_TOGGLE; t_send $K_TOGGLE; t_sync || return 1
+  t_line 'bind -s | grep -F "\"\e[Z\":"'
+  t_expect '"\e[Z": "STABMACRO"' || return 1
+}
+
+# Off, Shift+Tab calls nothing: no backends, no modes.
+test_shift_tab_off_does_not_call_fake() {
+  t_start || return 1
+  t_send $K_STAB
+  t_sync || return 1
+  log_none '*' || return 1
+}
+
+# One installed backend: Alt+A says so and the marker stays.
+test_alt_a_single_backend() {
+  t_start '_t_orig() { printf "ORIG-ALTA-%s\n" $((6*7)); }; bind -x "\"\ea\": _t_orig"' || return 1
+  t_send $K_ALTA
+  t_expect "ORIG-ALTA-42" || return 1
+  t_send $K_TOGGLE
+  t_send $K_ALTA
+  t_expect "only claude installed" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+}
+
+# Alt+A cycles the installed backends, skipping the missing ones, and switching
+# backend resets the mode to the backend's default.
+test_alt_a_cycles_installed_backends() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\ngemini\tmissing\n' || return 1
+  t_send $K_TOGGLE
+  t_send $K_STAB   # claude: acceptEdits
+  t_send $K_ALTA
+  t_expect "✦ codex [suggest] ❯" || return 1
+  t_send $K_ALTA
+  t_expect "$MARK_MANUAL" || return 1   # switching backend resets to its default mode
+  log_none 'modes | gemini' || return 1
 }
 
 # The marker goes right before the input after the prompt's last line, in
@@ -435,6 +745,23 @@ test_enter_sends_to_the_agent() {
   t_line hello
   t_expect "REPLY:hello" || return 1
   log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=hello' || return 1
+}
+
+# A multi-line line arrives whole: the newline inserted by Ctrl+J is part of
+# the message on stdin, not a second turn.
+test_multiline_arrives_whole() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send one
+  t_send $K_CTRLJ
+  t_send two
+  t_line ''
+  t_expect "REPLY:one" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=one\ntwo' || return 1
+  log_count 'ask*' || return 1
+  is "$REPLY" 1 "asks" || return 1
 }
 
 # Every ask names this tab: CLI_AGENT_TAB=<shell pid>:<tty path>, the form
@@ -653,6 +980,36 @@ test_slash_exit_leaves() {
   t_line 'echo h$((0))i'
   t_expect "h0i" || return 1
   log_none 'ask*' || return 1
+  # the agent-mode keys are restored too: Ctrl+J is accept-line again
+  t_send 'echo N$((0))L3'
+  t_send $K_CTRLJ
+  t_expect 'N0L3' || return 1
+}
+
+# /exit leaves the output above it alone: it turns agent mode off and lets the
+# shell draw the next prompt, as zsh does. A redraw here would move up the
+# prompt's rows and clear to the end of the screen, taking the user's earlier
+# output with it (review major 2). The send's own erase of the bare prompt row
+# is the only clear-to-end on this path.
+test_slash_exit_keeps_output() {
+  t_start "PS1='TOP\\nPROMPT> '" || return 1
+  t_line 'echo KEEPME'
+  t_expect KEEPME || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  local n=${#RAW}
+  t_line /exit
+  t_sync || return 1
+  local after=${RAW:$n} rest clears=0
+  rest=$after
+  while [[ $rest == *$'\e[J'* ]]; do rest=${rest#*$'\e[J'}; (( clears++ )); done
+  is $clears 1 "clear-to-end after /exit" || return 1
+  # the prompt drawn after /exit carries no marker. The echoed /exit line does
+  # (it is the agent prompt line reprinted with the message), so the count is
+  # exactly one: a second one would be a redrawn agent prompt.
+  local rest2=$after nm=0
+  while [[ $rest2 == *"$MARK_MANUAL"* ]]; do rest2=${rest2#*"$MARK_MANUAL"}; (( nm++ )); done
+  is $nm 1 "markers after /exit (the echoed line only)" || return 1
 }
 
 # /agent and /mode list, switch and report errors with zsh's wording.
@@ -664,6 +1021,7 @@ test_slash_agent_and_mode() {
   t_expect "✦ codex [suggest] ❯" || return 1
   t_line '/agent gemini'
   t_expect "gemini is not installed" || return 1
+  t_expect "✦ codex [suggest] ❯" || return 1
   t_line '/agent bogus'
   t_expect "unknown backend: bogus" || return 1
   t_expect "✦ codex [suggest] ❯" || return 1
@@ -671,23 +1029,32 @@ test_slash_agent_and_mode() {
   t_expect "✦ codex [full-auto] ❯" || return 1
   t_line '/mode plan'
   t_expect "unknown mode for codex: plan" || return 1
+  t_expect "✦ codex [full-auto] ❯" || return 1
   t_line '/mode'
   t_expect "modes: suggest auto-edit full-auto" || return 1
+  t_expect "✦ codex [full-auto] ❯" || return 1
   t_line '/agent'
   t_expect "backends: claude codex" || return 1
+  t_expect "✦ codex [full-auto] ❯" || return 1
   t_line '/agent claude'
   t_expect "$MARK_MANUAL" || return 1
   log_none 'ask*' || return 1
 }
 
-# Enter can reach the shell as Ctrl+J: a \r typed while the shell is not yet
-# reading keys is translated to a newline by the terminal. It sends the line
-# too, and never runs it as a shell command.
-test_slash_enter_ctrl_j_sends() {
+# Ctrl+J is not Enter: in agent mode it inserts a newline (spec row 6), so the
+# line stays in the buffer and nothing is sent. Enter still sends it.
+test_slash_ctrl_j_inserts_newline() {
   t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\n' || return 1
   t_send $K_TOGGLE
   t_expect "$MARK_MANUAL" || return 1
   t_send "/agent$K_CTRLJ"
+  t_send x
+  t_show || return 1
+  is "$SHOW_BUF" $'/agent\nx' "line buffer" || return 1
+  log_none 'ask*' || return 1
+  # Enter sends the line: the trailing newline is trimmed, so /agent runs.
+  t_send $'\x15'
+  t_line /agent
   t_expect "backends: claude codex" || return 1
   log_none 'ask*' || return 1
 }
@@ -768,6 +1135,273 @@ test_no_warm_opt_out() {
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   t_line hello; t_expect "REPLY:hello" || return 1
   log_count 'warm*'; is "$REPLY" 0 "warm calls with CLI_AGENT_NO_WARM=1" || return 1
+}
+# ---- agent-mode history ---------------------------------------------------------
+
+# Up/Down walk the agent's own history while on, never the shell's; the file is
+# the shared one (0600 in a 0700 dir), and the draft line comes back after the
+# newest entry.
+test_history_kept_apart() {
+  t_start || return 1
+  t_line 'echo f$((0))irst'
+  t_expect "f0irst" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line zqhello
+  t_expect "REPLY:zqhello" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_expect 'PROMPT> ' || return 1
+  t_line 'history; echo D$((0))ONE'
+  t_expect "D0ONE" || return 1
+  contains "$BEFORE" 'echo f$((0))irst' "history output" || return 1
+  lacks "$BEFORE" zqhello "history output" || return 1
+  local hf=$DIR/state/cli-agent/history
+  [[ -f $hf ]] || { REASON="no agent history file $hf"; return 1 }
+  is "$(<$hf)" zqhello "history file" || return 1
+  is "$(zstat -o +mode $hf)" "0100600" "history file mode" || return 1
+  is "$(zstat -o +mode $DIR/state/cli-agent)" "040700" "history dir mode" || return 1
+}
+
+# The file keeps the last 1000 entries.
+test_history_capped_at_1000() {
+  t_start || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -l old{1..1005} > $DIR/state/cli-agent/history
+  chmod 600 $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line newest
+  t_expect "REPLY:newest" || return 1
+  local -a lines=("${(@f)$(<$DIR/state/cli-agent/history)}")
+  is "$#lines" 1000 "history lines" || return 1
+  is "$lines[1]" old7 "oldest kept" || return 1
+  is "$lines[-1]" newest "newest" || return 1
+  # the trim keeps the mode and leaves no temp file behind
+  is "$(zstat -o +mode $DIR/state/cli-agent/history)" "0100600" "history file mode after a trim" || return 1
+  local -a leftovers=($DIR/state/cli-agent/history.*(N))
+  is "$#leftovers" 0 "temp files after a trim" || return 1
+}
+
+# Up/Down recall the agent history, escapes unescaped; off, Up is the shell's
+# own history again.
+test_up_down_recall_agent_history() {
+  t_start 'history -s "echo shellhist"' || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -rl old1 'old2\nsecond line' > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send draft
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" $'old2\nsecond line' "newest entry" || return 1
+  t_send $K_UP; t_show || return 1   # cursor is at the end: moves up a line first
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old1 "older entry" || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old1 "at the oldest entry" || return 1
+  t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" $'old2\nsecond line' "down again" || return 1
+  t_send $K_DOWN; t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" draft "the draft line" || return 1
+  # Off: Up is the shell's own history again.
+  t_send $'\x15'   # Ctrl+U clears the line
+  t_send $K_TOGGLE
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" "echo shellhist" "shell history when off" || return 1
+}
+
+# The history position goes back to the newest entry at the start of every
+# line, as in zsh: an abandoned walk (Ctrl+C) must not leave the index behind.
+test_history_position_resets_on_new_line() {
+  t_start || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -rl old1 old2 old3 > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_UP; t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old2 "two entries up" || return 1
+  t_send $K_CTRLC
+  t_expect "$MARK_MANUAL" || return 1
+  t_send mydraft
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old3 "newest entry after a new line" || return 1
+  t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" mydraft "the draft line comes back" || return 1
+}
+
+# Cycling the mode or the backend mid-walk keeps the draft: those keys accept an
+# empty line and restore the buffer, so the line has not ended (zsh keeps it).
+test_mode_cycle_keeps_history_draft() {
+  t_start || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -rl old1 old2 old3 > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send mydraft
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" old3 "newest entry" || return 1
+  t_send $K_STAB
+  t_send $K_DOWN; t_show || return 1
+  is "$SHOW_BUF" mydraft "the draft survives a mode cycle" || return 1
+}
+
+# The file format is shared: a zsh-written entry is readable here, and a
+# bash-written one is readable by zsh.
+test_history_cross_shell() {
+  t_start || return 1
+  mkdir -p $DIR/state/cli-agent
+  print -r -- "source ${(q)PLUGIN_ZSH}; _cli_agent_hist_add 'zq a\\b'; _cli_agent_hist_add \$'zq two\nlines'" > $DIR/zwrite.zsh
+  XDG_STATE_HOME=$DIR/state zsh -f $DIR/zwrite.zsh || { REASON="zsh could not write"; return 1 }
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_UP; t_show || return 1
+  is "$SHOW_BUF" $'zq two\nlines' "zsh-written entry read by bash" || return 1
+  t_send $K_UP; t_send $K_UP; t_show || return 1   # the first moves up a line
+  is "$SHOW_BUF" 'zq a\b' "zsh-written escaped entry read by bash" || return 1
+  # bash writes; zsh reads it back. The entry has a backslash, a newline and a
+  # literal backslash-n, so the write-side escaping is pinned too.
+  t_send $'\x15'
+  t_send 'zq a\b'
+  t_send $K_CTRLJ
+  t_send 'zq c\nd'
+  t_line ''
+  t_expect "REPLY:zq a" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  # the raw file: one line, backslash doubled, newline as \n, literal \n kept
+  local raw
+  raw=$(<$DIR/state/cli-agent/history)
+  contains "$raw" 'zq a\\b\nzq c\\nd' "raw history file" || return 1
+  print -r -- "source ${(q)PLUGIN_ZSH}; _cli_agent_hist_load; print -rl -- \${_cli_agent_hist[@]}" > $DIR/zread.zsh
+  local out
+  out=$(XDG_STATE_HOME=$DIR/state zsh -f $DIR/zread.zsh) || { REASON="zsh could not read"; return 1 }
+  contains "$out" 'zq a\b' "bash-written entry read by zsh" || return 1
+  contains "$out" $'zq a\\b\nzq c\\nd' "bash-written escaped entry read by zsh" || return 1
+  contains "$out" $'zq two\nlines' "zsh-written entry read by zsh" || return 1
+}
+
+# Two shells appending at once: no entry is corrupted (losing one under the
+# race is allowed, plan §11 item 17).
+test_history_two_shells_append() {
+  t_start || return 1
+  # both shells are already at the cap, so both appends trim
+  mkdir -p $DIR/state/cli-agent
+  print -l seed{1..1000} > $DIR/state/cli-agent/history
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  zpty Z2 env HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
+    FAKE_LOG=$FAKE_LOG CLI_AGENT_BIN=$TMP/fakebin/cli-agent \
+    PATH=$TMP/fakebin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 \
+    $BASH --rcfile $DIR/.bashrc -i
+  PTY=Z2
+  t_expect 'PROMPT> ' || { PTY=Z; REASON="second shell did not start: $REASON"; return 1 }
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || { PTY=Z; return 1 }
+  # both send at once, before either is read
+  zpty -w -n Z  'race-one'$'\r'
+  zpty -w -n Z2 'race-two'$'\r'
+  PTY=Z
+  t_expect "REPLY:race-one" || return 1
+  PTY=Z2
+  t_expect "REPLY:race-two" || { PTY=Z; return 1 }
+  PTY=Z
+  zpty -d Z2 2>/dev/null
+  local -a lines=("${(@f)$(<$DIR/state/cli-agent/history)}")
+  local l
+  for l in "${lines[@]}"; do
+    [[ $l == race-one || $l == race-two || $l == seed<-> ]] || { REASON="corrupted entry ${(qqqq)l}"; return 1 }
+  done
+  (( $#lines <= 1000 )) || { REASON="$#lines lines, over the cap" ; return 1 }
+  # Both appends must be there: the seed lines make a bare count useless, so
+  # look for each race entry and for no leftover temp file.
+  local -a have=(${(M)lines:#race-*})
+  (( ${#have} == 2 )) || { REASON="race entries kept: ${(j:, :)have}"; return 1 }
+  local -a tmp=(${(f)$(ls -a $DIR/state/cli-agent 2>/dev/null | grep '^history\.tmp\.')})
+  (( ${#tmp} == 0 )) || { REASON="leftover temp file: ${(j:, :)tmp}"; return 1 }
+}
+
+# ---- newline --------------------------------------------------------------------
+
+# Ctrl+J inserts a newline while on.
+test_ctrl_j_inserts_newline() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send one
+  t_send $K_CTRLJ
+  t_send two
+  t_show || return 1
+  is "$SHOW_BUF" $'one\ntwo' "line buffer" || return 1
+}
+
+# Alt+Enter inserts a newline while on.
+test_alt_enter_inserts_newline() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send one
+  t_send $'\e\r'
+  t_send two
+  t_show || return 1
+  is "$SHOW_BUF" $'one\ntwo' "line buffer" || return 1
+}
+
+# Ctrl+J inserts a newline at the point, and the point is a character offset:
+# non-ASCII text before it must not shift the newline (bash 4.4 counts bytes in
+# READLINE_POINT, bash 5.2 counts characters).
+test_ctrl_j_newline_after_multibyte() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send 'ééab'
+  t_send $'\e[D\e[D'   # two left arrows: the point sits after the two é
+  t_send $K_CTRLJ
+  t_send X
+  t_show || return 1
+  is "$SHOW_BUF" $'éé\nXab' "line buffer" || return 1
+}
+
+# Up inside a multi-line buffer moves the point a line, keeping the column;
+# with non-ASCII text on the line the column must still be a character count.
+test_up_moves_within_multiline_multibyte() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send 'ééab'
+  t_send $K_CTRLJ
+  t_send X
+  t_send $K_UP
+  t_send Y
+  t_show || return 1
+  is "$SHOW_BUF" $'éYéab\nX' "line buffer" || return 1
+}
+
+# Down inside a multi-line buffer moves the cursor down a line, as Up moves it
+# up, keeping the column (zsh's .up-line/.down-line do the same). The multibyte
+# text before the cursor is what makes the offset arithmetic matter. The cursor
+# starts on the first line, so this is the only test that runs
+# _cli_agent_hist_line_down.
+test_down_moves_within_multiline_multibyte() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send 'ééab'
+  t_send $K_CTRLJ
+  t_send 'XY'
+  t_send $K_UP
+  t_send $K_UP
+  t_send Z
+  t_send $K_DOWN
+  t_send W
+  t_show || return 1
+  is "$SHOW_BUF" $'ééZab\nXYW' "line buffer" || return 1
+}
+
+# Off, Ctrl+J is accept-line again: the line runs as a shell command.
+test_newline_off_unchanged() {
+  t_start || return 1
+  t_send 'echo N$((0))L2'
+  t_send $K_CTRLJ
+  t_expect 'N0L2' || return 1
 }
 
 t_run_tests "bash" "${1-}"
