@@ -44,6 +44,8 @@ done
 local cmd=$1
 if [[ $cmd == ask ]]; then
   (( ${+CLI_AGENT_LAST_CMD} )) && fields+=("last=$CLI_AGENT_LAST_CMD:${CLI_AGENT_LAST_EXIT-}")
+  # the tab id, only when a suite asks for it (the zsh suite matches whole lines)
+  (( ${+CLI_AGENT_TAB} && ${+FAKE_LOG_TAB} )) && fields+=("tab=$CLI_AGENT_TAB")
   if (( ${@[(Ie)--stdin]} )); then
     msg=$(cat; print x); msg=${msg%x}
     fields+=("msg=${msg//$'\n'/\\n}")

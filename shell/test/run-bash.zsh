@@ -47,11 +47,18 @@ t_start() {
   DIR=$TMP/t$(( ++NSTART )); mkdir -p $DIR/state
   FAKE_LOG=$DIR/fake.log
   OUT="" RAW=""
+  NPING=0   # the test widget's counter starts over with the shell
   cat > $DIR/.bashrc <<EOF
 PS1='PROMPT> '
 HISTFILE=$DIR/bhist HISTSIZE=100
 $before
 source ${(q)PLUGIN}
+# A test widget: answers with PING<n>, then runs the command in $HOME/.testcmd
+# (so the caller can wait for PING and then read the command's output). It
+# needs no Enter, so it works while agent mode is on (Enter would send the line
+# to the agent). Like t_show in the zsh suite.
+_np=0
+bind -x '"\C-x\C-p": _np=\$((_np+1)); echo PING\$((_np*1000)); eval "\$(cat \$HOME/.testcmd 2>/dev/null)"'
 $after
 EOF
   local -x HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
@@ -70,6 +77,16 @@ t_sync() {
   (( NSYNC++ ))
   t_line "echo SYNC\$(( $NSYNC * 1000 ))"
   t_expect "SYNC$(( NSYNC * 1000 ))"
+}
+
+# t_ping [cmd]: run <cmd> in the shell through the test widget (no Enter, so it
+# works while agent mode is on), then wait for the round trip.
+integer -g NPING=0
+t_ping() {
+  (( NPING++ ))
+  [[ -n ${1-} ]] && print -r -- "$1" > $DIR/.testcmd
+  t_send $'\x18\x10'
+  t_expect "PING$(( NPING * 1000 ))"
 }
 
 # ---- fake log -------------------------------------------------------------------
@@ -130,16 +147,17 @@ test_resource_keeps_state_and_hooks() {
   t_start || return 1
   t_line '_cli_agent_on=1; echo ON=$_cli_agent_on'
   t_expect 'ON=1' || return 1
-  t_line "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on PC=\$PROMPT_COMMAND"
+  # agent mode is on, so a shell command must go through the test widget
+  t_ping "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on PC=\$PROMPT_COMMAND" || return 1
   t_expect 'ON=1 PC=_cli_agent_precmd' || return 1
-  t_line 'echo PC=$PROMPT_COMMAND'
+  t_ping 'echo PC=$PROMPT_COMMAND' || return 1
   t_expect 'PC=_cli_agent_precmd' || return 1
   # A user's own PROMPT_COMMAND entry is kept, after ours, once.
   zpty -d Z 2>/dev/null
   t_start 'PROMPT_COMMAND="echo user-pc"' || return 1
   t_line 'echo PC=$PROMPT_COMMAND'
   t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
-  t_line "source ${(q)PLUGIN}; echo PC=\$PROMPT_COMMAND"
+  t_ping "source ${(q)PLUGIN}; echo PC=\$PROMPT_COMMAND" || return 1
   t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
 }
 
@@ -383,16 +401,175 @@ test_key_conflict_silent_when_none_or_missing() {
   t_start 'mkdir -p $XDG_STATE_HOME/cli-agent; printf "%s\n" none > $XDG_STATE_HOME/cli-agent/keymap-bash.sig' || return 1
   t_send $K_TOGGLE
   t_expect "$MARK_MANUAL" || return 1
-  t_sync || return 1
+  t_ping || return 1
   lacks "$BEFORE" "$KEYNOTE" "signature none" || return 1
   # "none" is recorded, so a conflict that comes back warns again
   [[ $(<$DIR/state/cli-agent/keymap-bash.warned) == none ]] || { REASON="none not recorded"; return 1 }
   t_start || return 1
   t_send $K_TOGGLE
   t_expect "$MARK_MANUAL" || return 1
-  t_sync || return 1
+  t_ping || return 1
   lacks "$BEFORE" "$KEYNOTE" "no cache at all" || return 1
   [[ ! -e $DIR/state/cli-agent/keymap-bash.warned ]] || { REASON="warned written without a cache"; return 1 }
+}
+
+# ---- Enter sends to the agent ---------------------------------------------------
+
+# Enter while on sends the line to `ask --stdin --backend B --mode M`, with the
+# message on stdin and never as a shell command.
+test_enter_sends_to_the_agent() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=hello' || return 1
+}
+
+# Every ask names this tab: CLI_AGENT_TAB=<shell pid>:<tty path>, the form
+# internal/cli/tabenv.go accepts (plainTabID).
+test_enter_sets_the_tab() {
+  t_start "" "" FAKE_LOG_TAB=1 || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  log_calls
+  local call=${(M)reply:#ask*msg=hello}
+  [[ -n $call ]] || { REASON="no ask call: ${(j:; :)${(qqqq)reply}}"; return 1 }
+  local tab=${${(M)${(s: | :)call}:#tab=*}#tab=}
+  [[ $tab == <->:* ]] || { REASON="CLI_AGENT_TAB=${(qqqq)tab}, want <pid>:<tty>"; return 1 }
+  # the tty is looked up once and cached
+  t_expect "$MARK_MANUAL" || return 1
+  t_line again
+  t_expect "REPLY:again" || return 1
+  log_calls
+  local call2=${(M)reply:#ask*msg=again}
+  [[ ${${(M)${(s: | :)call2}:#tab=*}#tab=} == $tab ]] || { REASON="tab changed between asks"; return 1 }
+}
+
+# The last command line and its status go with the first ask after a command
+# ran, as in zsh (_cli_agent_ran); later asks carry neither.
+test_enter_passes_the_last_command_once() {
+  t_start || return 1
+  t_line true
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m2
+  t_expect "REPLY:m2" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=true:0 | msg=m1' || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=m2' || return 1
+  # a failing command is reported with its status
+  t_send $K_TOGGLE
+  t_sync || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off" || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m3
+  t_expect "REPLY:m3" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m3' || return 1
+}
+
+# A blank line does nothing: no ask, no shell command, the prompt comes back.
+test_enter_blank_line_does_nothing() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line ''
+  t_expect "$MARK_MANUAL" || return 1
+  log_none 'ask*' || return 1
+}
+
+# The keys Enter uses are private and free: bash's own \C-x\C-e
+# (edit-and-execute-command) still works, on and off.
+test_enter_keeps_bash_default_keys() {
+  t_start || return 1
+  t_ping 'bind -p | grep -c "\\\\C-x\\\\C-e.: edit-and-execute-command"' || return 1
+  t_expect '1' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_ping 'bind -p | grep -c "\\\\C-x\\\\C-e.: edit-and-execute-command"' || return 1
+  t_expect '1' || return 1
+}
+
+# The line goes to the agent, not to bash's history.
+test_enter_line_not_in_history() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_expect 'PROMPT> ' || return 1
+  t_line 'echo H=$(history 1)'
+  t_expect 'H=' || return 1
+  lacks "$BEFORE" 'hello' "the sent line in history" || return 1
+}
+
+# $? after a turn is the status before it: the turn is not a command.
+test_enter_keeps_the_status() {
+  t_start || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_expect 'PROMPT> ' || return 1
+  t_line 'echo ST=$?'
+  t_expect 'ST=1' || return 1
+}
+
+# Ctrl+C during a reply stops it (ask exits 130) and gives a fresh agent line.
+test_enter_ctrl_c_stops_the_reply() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line slow
+  t_expect 'WAITING' || return 1
+  t_send $K_CTRLC
+  t_expect 'INTERRUPTED' || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  # the shell survived and still sends
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+}
+
+# Keys typed during a reply are thrown away: they run nothing and reach no AI.
+test_enter_discards_type_ahead() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line stream
+  t_expect 'PART1' || return 1
+  t_line 'touch $HOME/canary'
+  t_line 'echo TYPED$((0))'
+  : > $DIR/state/release
+  t_expect 'DONE' || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  [[ ! -e $DIR/canary ]] || { REASON="a key typed during the reply ran"; return 1 }
+  lacks "$BEFORE" 'TYPED0' "a key typed during the reply" || return 1
+  log_none 'ask*TYPED*' || return 1
+}
+
+# Shell metacharacters in the message arrive verbatim and never run.
+test_enter_metacharacters_verbatim() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line 'echo hi; touch $HOME/canary $(touch $HOME/canary2) | cat'
+  t_expect 'REPLY:echo hi; touch $HOME/canary $(touch $HOME/canary2) | cat' || return 1
+  [[ ! -e $DIR/canary && ! -e $DIR/canary2 ]] || { REASON="the message ran as a shell command"; return 1 }
 }
 
 t_run_tests "bash" "${1-}"
