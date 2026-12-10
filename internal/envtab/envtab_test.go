@@ -81,6 +81,38 @@ func TestVolatileAndInvalidNamesLeftOut(t *testing.T) {
 	}
 }
 
+// bash's own variables are never recorded and never unset: they change on
+// their own between invocations, and assigning them acts on the shell (an
+// exported BASH_ALIASES or DIRSTACK turns into an array with junk in it, and
+// BASH_VERSINFO, BASHOPTS, SHELLOPTS, UID, EUID and PPID are read-only).
+func TestBashSpecialVariablesLeftOut(t *testing.T) {
+	names := []string{
+		// BASH_* bookkeeping
+		"BASH", "BASH_VERSION", "BASH_SUBSHELL", "BASH_COMMAND", "BASH_EXECUTION_STRING",
+		"BASH_REMATCH", "BASH_LINENO", "BASH_SOURCE", "BASH_ARGV", "BASH_ARGC",
+		"BASH_ALIASES", "BASH_CMDS", "BASH_LOADABLES_PATH", "BASH_MONOSECONDS",
+		"FUNCNAME", "PIPESTATUS", "DIRSTACK",
+		// completion and line-editor state
+		"COMP_LINE", "COMP_POINT", "COMP_KEY", "COMP_TYPE", "COMP_WORDS", "COMP_CWORD",
+		"COMP_WORDBREAKS", "COMPREPLY",
+		"READLINE_LINE", "READLINE_POINT", "READLINE_MARK",
+	}
+	for _, n := range names {
+		if got := string(Render([]string{n + "=x", "KEEP=1"})); got != "# names: KEEP\nexport KEEP='1'\n" {
+			t.Errorf("%s recorded: %q", n, got)
+		}
+		if got := Unsets([]string{n + "=x", "OTHER=1"}, Render([]string{"OTHER=1"})); got != nil {
+			t.Errorf("%s unset: %v", n, got)
+		}
+	}
+	// A user's own bash settings are not bookkeeping: they stay recorded.
+	for _, n := range []string{"BASH_ENV", "BASH_COMPAT", "BASH_XTRACEFD"} {
+		if got := string(Render([]string{n + "=x"})); got != "# names: "+n+"\nexport "+n+"='x'\n" {
+			t.Errorf("%s dropped: %q", n, got)
+		}
+	}
+}
+
 func TestRenderIsSorted(t *testing.T) {
 	if got := string(Render([]string{"B=2", "A=1"})); got != "# names: A B\nexport A='1'\nexport B='2'\n" {
 		t.Fatalf("%q", got)
