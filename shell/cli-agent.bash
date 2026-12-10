@@ -22,7 +22,7 @@
 #
 # Sourcing spawns no process: the binary is called only when agent mode is
 # first turned on (backends, modes), to pre-warm the backend in the background
-# (`cli-agent warm` on toggle, on backend switch and after /new;
+# (`cli-agent warm` on toggle, on backend switch, after /new and /resume N;
 # CLI_AGENT_NO_WARM=1 disables it), and when a line is sent. Sourcing it again
 # (`source ~/.bashrc`) keeps the current state, agent mode included.
 #
@@ -137,6 +137,14 @@ _cli_agent_flush_msgs() {
   _cli_agent_msgs=()
 }
 
+# A string without its leading and trailing blanks. Sets REPLY.
+_cli_agent_trim() { # string
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  REPLY=$s
+}
+
 # ---- backends and modes (spawned lazily) ----------------------------------------
 
 _cli_agent_load_backends() {
@@ -176,7 +184,20 @@ _cli_agent_set_backend() { # backend
   _cli_agent_load_modes "$1" || return 1
   _cli_agent_backend=$1
   _cli_agent_mode=${_cli_agent_modes[$1]%% *}
+  (( _cli_agent_on )) && _cli_agent_warm
   return 0
+}
+
+# Start (or refresh) the conversation's warm backend process in the background,
+# so the first message doesn't pay the backend's start-up. Never blocks the
+# prompt and never prints. Opt out with CLI_AGENT_NO_WARM=1.
+_cli_agent_warm() {
+  [[ -n ${CLI_AGENT_NO_WARM-} ]] && return 0
+  local bin REPLY
+  _cli_agent_bin; bin=$REPLY
+  # A subshell has no job control, so no "[1] ..." notice is printed; it exits
+  # at once, leaving the process detached.
+  ( "$bin" warm --backend "$_cli_agent_backend" --mode "$_cli_agent_mode" </dev/null >/dev/null 2>&1 & )
 }
 
 # ---- display --------------------------------------------------------------------
@@ -242,6 +263,14 @@ _cli_agent_unstash() {
 _cli_agent_stash_enter() {
   local st=$?
   (( _cli_agent_on )) || return $st
+  # An explicit escape: run the rest as a shell command, stay in agent mode.
+  # The line is left for accept-line to run (so it enters history and sets $?).
+  local line=${READLINE_LINE#"${READLINE_LINE%%[![:space:]]*}"}
+  if [[ $line == '!'* ]]; then
+    READLINE_LINE=${line#!}
+    READLINE_POINT=${#READLINE_LINE}
+    return $st
+  fi
   _cli_agent_msg=$READLINE_LINE
   READLINE_LINE=""
   READLINE_POINT=0
@@ -270,6 +299,9 @@ _cli_agent_bind_enter() {
     bind -m $m -x '"\C-x\C-n": _cli_agent_stash_enter' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
     bind -m $m '"\C-m": "\C-x\C-n\C-x\C-m"' 2>/dev/null
+    # A \r typed while the shell is not yet reading keys is translated to a
+    # newline by the terminal (ICRNL), so Enter can arrive as Ctrl+J.
+    bind -m $m '"\C-j": "\C-x\C-n\C-x\C-m"' 2>/dev/null
   done
 }
 
@@ -291,6 +323,7 @@ _cli_agent_turn_on() {
     _cli_agent_set_backend "$_cli_agent_default" || return 1
   fi
   _cli_agent_on=1
+  _cli_agent_warm
   _cli_agent_keys_notice
   return 0
 }
@@ -315,6 +348,52 @@ _cli_agent_keys_notice() {
 
 # ---- the prompt hooks -----------------------------------------------------------
 
+# ---- slash commands -------------------------------------------------------------
+
+# Run `cli-agent <args>` below the typed line. These commands ask nothing, so
+# their input is /dev/null.
+_cli_agent_run() {
+  local bin REPLY
+  _cli_agent_bin; bin=$REPLY
+  "$bin" "$@" </dev/null
+}
+
+# The help text, as in zsh (_cli_agent_help).
+_cli_agent_help() {
+  _cli_agent_message "cli-agent: agent mode — Enter sends the line to $_cli_agent_backend
+  Ctrl+Space  leave agent mode        Shift+Tab  next mode
+  Alt+A       next backend            Up/Down    agent history
+  /new         new conversation       /exit      leave agent mode
+  /resume      list conversations     /resume N  switch to number N
+  /agent NAME  switch backend         /mode NAME switch mode
+  !cmd         run cmd in the shell   /help      this help"
+}
+
+# /agent [name]: list, switch, or say why not, with zsh's wording.
+_cli_agent_slash_agent() { # name
+  if [[ -z $1 ]]; then
+    _cli_agent_message "backends: ${_cli_agent_backends[*]} (current: $_cli_agent_backend)"
+  elif [[ " ${_cli_agent_backends[*]} " == *" $1 "* ]]; then
+    _cli_agent_set_backend "$1"
+  elif [[ " ${_cli_agent_known[*]} " == *" $1 "* ]]; then
+    _cli_agent_message "cli-agent: $1 is not installed (see: cli-agent backends)"
+  else
+    _cli_agent_message "cli-agent: unknown backend: $1"
+  fi
+}
+
+# /mode [name]: list, switch, or say why not, with zsh's wording.
+_cli_agent_slash_mode() { # name
+  local -a m=(${_cli_agent_modes[$_cli_agent_backend]})
+  if [[ -z $1 ]]; then
+    _cli_agent_message "modes: ${m[*]} (current: $_cli_agent_mode)"
+  elif [[ " ${m[*]} " == *" $1 "* ]]; then
+    _cli_agent_mode=$1
+  else
+    _cli_agent_message "cli-agent: unknown mode for $_cli_agent_backend: $1 (modes: ${m[*]})"
+  fi
+}
+
 # This tab's id for the main session: <shell pid>:<tty path>, the form
 # internal/cli/tabenv.go accepts. Looked up once and cached: `tty` is a process.
 _cli_agent_tab_id() {
@@ -335,13 +414,49 @@ _cli_agent_prompt_last_line() { # ps1
 }
 
 # Send the stashed line to the agent, below it, then give back a fresh agent
-# line. The line is never run as a shell command (spec §4).
+# line. The line is never run as a shell command (spec §4). Slash commands run
+# locally, as in zsh (_cli_agent_accept); any other /x goes to the AI.
 _cli_agent_send() {
   local msg=$_cli_agent_msg REPLY
   _cli_agent_msg=""
-  local line=${msg#"${msg%%[![:space:]]*}"}
-  line=${line%"${line##*[![:space:]]}"}
+  local line
+  _cli_agent_trim "$msg"; line=$REPLY
   [[ -n $line ]] || return 0   # a blank line does nothing
+  # The line was emptied before the accept, so the prompt line on screen is
+  # bare: erase it and reprint it with the message, so the question stays
+  # visible and the reply starts below it (plan A6).
+  _cli_agent_prompt_rows "$_cli_agent_ps1_set"
+  (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+  _cli_agent_prompt_last_line "$_cli_agent_ps1_set"
+  printf '%s%s\n' "$REPLY" "$msg" >&2
+  # The argument of a slash command: what follows its /word.
+  local arg=""
+  [[ $line =~ ^/[a-z]+[[:space:]]*(.*)$ ]] && arg=${BASH_REMATCH[1]}
+  case $line in
+    /new)
+      _cli_agent_run reset --backend "$_cli_agent_backend"
+      _cli_agent_warm
+      return 0 ;;
+    /resume)
+      _cli_agent_run resume --backend "$_cli_agent_backend"
+      return 0 ;;
+    /resume[[:space:]]*)
+      _cli_agent_run resume --backend "$_cli_agent_backend" "$arg"
+      _cli_agent_warm
+      return 0 ;;
+    /exit)
+      _cli_agent_on=0
+      return 0 ;;
+    /help)
+      _cli_agent_help
+      return 0 ;;
+    /agent|/agent[[:space:]]*)
+      _cli_agent_slash_agent "$arg"
+      return 0 ;;
+    /mode|/mode[[:space:]]*)
+      _cli_agent_slash_mode "$arg"
+      return 0 ;;
+  esac
   local bin
   _cli_agent_bin; bin=$REPLY
   _cli_agent_tab_id
@@ -350,13 +465,6 @@ _cli_agent_send() {
     local -x CLI_AGENT_LAST_CMD=$_cli_agent_last_cmd CLI_AGENT_LAST_EXIT=$_cli_agent_last_exit
     _cli_agent_ran=0
   fi
-  # The line was emptied before the accept, so the prompt line on screen is
-  # bare: erase it and reprint it with the message, so the question stays
-  # visible and the reply starts below it (plan A6).
-  _cli_agent_prompt_rows "$_cli_agent_ps1_set"
-  (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
-  _cli_agent_prompt_last_line "$_cli_agent_ps1_set"
-  printf '%s%s\n' "$REPLY" "$msg" >&2
   # Ctrl+C reaches cli-agent (it stops the backend and exits 130). The trap
   # keeps bash from aborting the hook on SIGINT; the previous one comes back.
   local saved_int

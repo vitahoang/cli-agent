@@ -106,6 +106,17 @@ log_none() { # log_none <pattern>
   (( $#m == 0 )) || { REASON="unexpected fake call(s) ${(j:; :)${(qqqq)m}}"; return 1 }
 }
 
+# wait_log <exact entry>: the fake's log gains it within 2 s (async calls).
+wait_log() {
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do
+    log_calls; (( ${reply[(Ie)$1]} )) && return 0
+    t_nap 5
+  done
+  REASON="fake log lacks ${(qqqq)1} after 2 s; log: ${(j:; :)${(qqqq)reply}}"
+  return 1
+}
+
 # =================================================================================
 # Tests
 # =================================================================================
@@ -570,6 +581,193 @@ test_enter_metacharacters_verbatim() {
   t_line 'echo hi; touch $HOME/canary $(touch $HOME/canary2) | cat'
   t_expect 'REPLY:echo hi; touch $HOME/canary $(touch $HOME/canary2) | cat' || return 1
   [[ ! -e $DIR/canary && ! -e $DIR/canary2 ]] || { REASON="the message ran as a shell command"; return 1 }
+}
+
+# ---- slash commands -------------------------------------------------------------
+
+# /new resets the conversation (cli-agent reset --backend B), then warms it.
+test_slash_new_resets() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line /new
+  t_expect "new conversation" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has "reset | --backend | claude" || return 1
+  log_none 'ask*' || return 1
+}
+
+# /resume lists the conversations (cli-agent resume --backend B), and does not
+# warm: the conversation is already there.
+test_slash_resume_lists() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line /resume
+  t_expect "FAKE-RESUME --backend claude" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has "resume | --backend | claude" || return 1
+  log_none 'ask*' || return 1
+  log_count 'warm*'; is "$REPLY" 1 "warm calls after a plain /resume" || return 1
+}
+
+# /resume N switches to conversation N, then warms it: resume first, then warm.
+test_slash_resume_n_rewarms() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line "/resume 2"
+  t_expect "FAKE-RESUME --backend claude 2" || return 1
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; t_nap 5; done
+  log_calls
+  local -a seq=(${(M)reply:#(resume|warm)*})
+  is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;resume | --backend | claude | 2;warm | --backend | claude | --mode | manual" "call order" || return 1
+  log_none 'ask*' || return 1
+}
+
+# /new resets first, then a fresh warm process for the new conversation.
+test_slash_new_rewarms() {
+  t_start || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_line /new
+  t_expect "new conversation" || return 1
+  local deadline=$(( EPOCHREALTIME + 2 ))
+  while (( EPOCHREALTIME < deadline )); do log_count 'warm*'; (( REPLY >= 2 )) && break; t_nap 5; done
+  log_calls
+  local -a seq=(${(M)reply:#(reset|warm)*})
+  is "${(j:;:)seq}" "warm | --backend | claude | --mode | manual;reset | --backend | claude;warm | --backend | claude | --mode | manual" "call order" || return 1
+}
+
+# /exit leaves agent mode: the marker goes and the line runs as a shell command.
+test_slash_exit_leaves() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line /exit
+  t_sync || return 1
+  # the prompt drawn after /exit carries no marker
+  t_expect 'PROMPT> ' || return 1
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after /exit" || return 1
+  t_line 'echo h$((0))i'
+  t_expect "h0i" || return 1
+  log_none 'ask*' || return 1
+}
+
+# /agent and /mode list, switch and report errors with zsh's wording.
+test_slash_agent_and_mode() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\ngemini\tmissing\n' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line '/agent codex'
+  t_expect "✦ codex [suggest] ❯" || return 1
+  t_line '/agent gemini'
+  t_expect "gemini is not installed" || return 1
+  t_line '/agent bogus'
+  t_expect "unknown backend: bogus" || return 1
+  t_expect "✦ codex [suggest] ❯" || return 1
+  t_line '/mode full-auto'
+  t_expect "✦ codex [full-auto] ❯" || return 1
+  t_line '/mode plan'
+  t_expect "unknown mode for codex: plan" || return 1
+  t_line '/mode'
+  t_expect "modes: suggest auto-edit full-auto" || return 1
+  t_line '/agent'
+  t_expect "backends: claude codex" || return 1
+  t_line '/agent claude'
+  t_expect "$MARK_MANUAL" || return 1
+  log_none 'ask*' || return 1
+}
+
+# Enter can reach the shell as Ctrl+J: a \r typed while the shell is not yet
+# reading keys is translated to a newline by the terminal. It sends the line
+# too, and never runs it as a shell command.
+test_slash_enter_ctrl_j_sends() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\n' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send "/agent$K_CTRLJ"
+  t_expect "backends: claude codex" || return 1
+  log_none 'ask*' || return 1
+}
+
+# /help lists the keys and the commands.
+test_slash_help() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line /help
+  t_expect "Shift+Tab" || return 1
+  t_expect "/new" || return 1
+  log_none 'ask*' || return 1
+}
+
+# Any other /x goes to the AI unchanged.
+test_unknown_slash_goes_to_ai() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line '/review this'
+  t_expect "REPLY:/review this" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=/review this' || return 1
+}
+
+# !cmd runs as a shell command and stays in agent mode: it goes through accept,
+# so it enters history, sets $? and becomes the last command.
+test_bang_runs_shell_command() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line '!echo x$((1+1))'
+  t_expect "x2" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_none 'ask*' || return 1
+  t_line '!false'
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=hello' || return 1
+}
+
+# Toggle-on warms the backend: the first message doesn't pay the start-up.
+test_toggle_prewarms() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+}
+
+# /agent NAME warms the new backend.
+test_slash_agent_prewarms() {
+  t_start "" "" 'FAKE_BACKENDS=claude\tinstalled\ncodex\tinstalled\n' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line '/agent codex'
+  t_expect "✦ codex [suggest] ❯" || return 1
+  wait_log "warm | --backend | codex | --mode | suggest" || return 1
+}
+
+# Warm is detached and silent: no job-control notice, nothing printed later.
+test_warm_silent() {
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  wait_log "warm | --backend | claude | --mode | manual" || return 1
+  t_ping || return 1   # a round trip that works while agent mode is on
+  lacks "$RAW" '[1] ' "job-control notice" || return 1
+  lacks "$RAW" 'Done(' "job-control notice" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  lacks "$BEFORE" 'warm' "warm output" || return 1
+}
+
+# CLI_AGENT_NO_WARM=1 stops the warm calls.
+test_no_warm_opt_out() {
+  t_start "" "" CLI_AGENT_NO_WARM=1 || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_line hello; t_expect "REPLY:hello" || return 1
+  log_count 'warm*'; is "$REPLY" 0 "warm calls with CLI_AGENT_NO_WARM=1" || return 1
 }
 
 t_run_tests "bash" "${1-}"
