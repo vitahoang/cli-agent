@@ -23,12 +23,28 @@ cli-agent drives the AI coding CLIs you already have installed and logged in to.
 
 | | |
 |---|---|
-| ✅ Works today | Go core, **Claude Code** backend, **zsh** integration (oh-my-zsh, antidote, zinit, zplug, antigen, plain `source`), **warm sessions** (the agent stays running between messages), Linux and macOS |
-| 🗺️ Planned | bash, fish, PowerShell 7 (incl. Windows) · Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode and custom backends · Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery, `install.sh` |
+| ✅ Works today | Go core, **Claude Code** backend, **zsh** and **bash** integrations (oh-my-zsh, antidote, zinit, zplug, antigen, plain `source`; oh-my-bash, bash-it, plain `source`), **warm sessions** (the agent stays running between messages), Linux and macOS |
+| 🗺️ Planned | fish, PowerShell 7 (incl. Windows) · Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode and custom backends · Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery, `install.sh` |
+
+| Feature | zsh | bash |
+|---|---|---|
+| Toggle, marker, Enter sends to the agent | ✅ | ✅ |
+| Shift+Tab modes, Alt+A backends | ✅ | ✅ |
+| Agent-mode history, multi-line messages | ✅ | ✅ |
+| Slash commands, `!cmd`, warm sessions | ✅ | ✅ |
+| Terminal context, per-tab environment | ✅ | ✅ |
+| ble.sh, bash-preexec, oh-my-bash, bash-it | — | ✅ |
+| **Background turns** (detach with `Ctrl+Space`) | ✅ | 🗺️ later |
+| **Status line** under the prompt | ✅ | 🗺️ later |
+| Exit guard while a turn runs | ✅ | 🗺️ later |
+
+Background turns, the status line and the exit guard are zsh-only for now; in bash a reply streams in the foreground.
+
+The bash column is the milestone target: toggle and marker work today, while Enter, modes and backends, history, multi-line, slash commands and ble.sh are still landing.
 
 ## Requirements
 
-- zsh ≥ 5.8
+- zsh ≥ 5.8, or bash ≥ 4.4 (macOS ships bash 3.2: `brew install bash`, then use that bash)
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) installed and logged in. Run `claude` once to check.
 - Go ≥ 1.22 to build from source (until packaged releases exist)
 
@@ -41,7 +57,9 @@ make build
 ln -sf "$PWD/bin/cli-agent" ~/.local/bin/cli-agent   # any directory on your PATH
 ```
 
-Then load the zsh plugin with whichever method you use:
+Then load the plugin for your shell.
+
+### zsh
 
 **oh-my-zsh.** Link the repo as a custom plugin and add `cli-agent` to `plugins=(…)`, *before* `zsh-syntax-highlighting`:
 
@@ -60,6 +78,46 @@ plugins=(git zsh-autosuggestions cli-agent zsh-syntax-highlighting vi-mode)
 **Plain zsh:** `source ~/Code/cli-agent/cli-agent.plugin.zsh`
 
 Open a new terminal tab. Sourcing the plugin starts no process and adds under 10 ms to shell start-up. It works alongside powerlevel10k (including instant prompt), starship, vi-mode, zsh-autosuggestions and zsh-syntax-highlighting.
+
+### bash
+
+bash needs 4.4 or newer. macOS ships 3.2, so install a current bash first and make it your login shell (or start it by hand):
+
+```sh
+brew install bash
+echo "$(brew --prefix)/bin/bash" | sudo tee -a /etc/shells
+chsh -s "$(brew --prefix)/bin/bash"
+```
+
+**Plain bash:** add one line to `~/.bashrc`:
+
+```sh
+source ~/Code/cli-agent/cli-agent.plugin.bash
+```
+
+**oh-my-bash.** Link the repo into the custom folder and add `cli-agent` to `plugins=(…)` in `~/.bashrc`:
+
+```sh
+ln -s ~/Code/cli-agent ~/.oh-my-bash/custom/plugins/cli-agent
+```
+```bash
+# ~/.bashrc
+plugins=(git cli-agent)
+```
+
+**bash-it.** Link the repo into the enabled plugins and add `cli-agent` to `BASH_IT_PLUGINS`:
+
+```sh
+ln -s ~/Code/cli-agent ~/.bash_it/enabled/cli-agent.plugin.bash
+```
+```bash
+# ~/.bashrc
+BASH_IT_PLUGINS=(cli-agent)
+```
+
+Open a new terminal tab. Sourcing the plugin starts no process and adds under 20 ms to shell start-up. It works alongside starship, oh-my-bash themes, bash-it, `bash-preexec`, [ble.sh](https://github.com/akinomyoga/ble.sh) (auto-complete and syntax highlighting are muted while agent mode is on, and restored exactly when you turn it off), `set -o vi`, and `PROMPT_COMMAND` as a string or an array.
+
+On macOS, `Alt+A` only reaches bash if your terminal sends Option as Meta: in Ghostty, iTerm2, WezTerm and kitty set Option to act as Meta/Esc, or rebind the key with `CLI_AGENT_KEY_BACKEND`.
 
 ## Quick start
 
@@ -218,7 +276,7 @@ cli-agent config edit               # open in $VISUAL / $EDITOR
 
 ### Shell settings
 
-Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
+Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc` or `~/.bashrc`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -227,9 +285,11 @@ Set these before the plugin loads, e.g. above `plugins=(…)` in `~/.zshrc`.
 | `CLI_AGENT_KEY_BACKEND` | `'^[a'` (Alt+A) | next-backend key |
 | `CLI_AGENT_COLOR` | `208` | marker colour (256-colour index) |
 | `CLI_AGENT_BIN` | `cli-agent` on PATH | path to the binary |
-| `CLI_AGENT_NO_STATUS` | unset | `1` hides the status line |
+| `CLI_AGENT_NO_STATUS` | unset | `1` hides the status line (zsh) |
 | `CLI_AGENT_NO_WARM` | unset | `1` skips pre-warming the backend when agent mode turns on |
 | `CLI_AGENT_NO_DAEMON` | unset | `1` never uses warm sessions (start the backend directly every time) |
+
+The three key variables use the shell's own notation: zsh `bindkey` (`'^@'`, `'^[[Z'`, `'^[a'`) in zsh, readline (`'\C-@'`, `'\e[Z'`, `'\ea'`) in bash. The defaults are the same keys in both.
 
 ## Privacy and security
 
@@ -290,6 +350,10 @@ cli-agent version
 
 **Highlighting or the marker looks wrong.** Load `cli-agent` before `zsh-syntax-highlighting`.
 
+**`cli-agent: needs bash >= 4.4`.** You are in an older bash (macOS ships 3.2). Install a current one with `brew install bash` and start it, or keep using zsh.
+
+**In bash, `Ctrl+Space` or `Shift+Tab` does nothing.** Another readline binding may own the key; rebind it with `CLI_AGENT_KEY_TOGGLE='\C-g'` (readline notation) in `~/.bashrc`, above the `source` line.
+
 ## How it works
 
 ```text
@@ -310,7 +374,7 @@ Design docs live in [`docs/`](docs/): the [spec](docs/specs/2026-12-01-cli-agent
 |---|---|---|
 | **1. Core + Claude + zsh** | Go core, Claude Code backend, zsh integration, terminal context with redaction, status line | ✅ done |
 | **Warm sessions** | background daemon keeps the backend running between messages, pre-warmed when agent mode turns on; idle timeout | ✅ done |
-| **2. More shells** | bash (≥ 4.4, with ble.sh support), fish (≥ 3.4), PowerShell 7.2+ on Windows, macOS and Linux | planned |
+| **2. More shells** | bash (≥ 4.4, with ble.sh support), fish (≥ 3.4), PowerShell 7.2+ on Windows, macOS and Linux | bash ✅ · fish and PowerShell planned |
 | **3. More backends** | Codex CLI, Gemini CLI, GitHub Copilot CLI, OpenCode, and user-defined custom backends; each with its own native permission modes; `Alt+A` / `/agent` to switch | planned |
 | **4. Releases** | GoReleaser builds; Homebrew, Scoop, winget, deb/rpm, PowerShell Gallery; `install.sh` / `install.ps1` with `--dry-run` and `--uninstall`; CI on Linux, macOS and Windows | planned |
 
@@ -322,13 +386,14 @@ The order and details come from the [design spec](docs/specs/2026-12-01-cli-agen
 
 ```sh
 make build     # bin/cli-agent
-make check     # go vet, Go tests, zsh integration tests (zpty), start-up budget test, e2e
+make check     # go vet, Go tests, zsh and bash integration tests (zpty), start-up budget test, e2e
 make e2e       # end-to-end only: real plugin + binary + daemon, fake claude
 make e2e-real  # smoke test against the real Claude Code (uses your login and a little quota)
 make fmt
 ```
 
 - The zsh tests drive a real interactive zsh through `zpty` with a fake `cli-agent`, including one run with zsh-autosuggestions, zsh-syntax-highlighting and oh-my-zsh's vi-mode loaded.
+- The bash tests (`shell/test/run-bash.zsh`) do the same for bash: `T_BASH=<path>` picks the bash under test (CI runs them on 4.4 and on the current bash) and `T_BLESH=1` sources ble.sh first, from `~/.local/share/blesh`. `shell/test/startup.zsh` measures the start-up budget of both shells.
 - The end-to-end tests (`test/e2e`) run the real plugin, binary and daemon in a pty against a fake `claude` (`test/e2e/fakeclaude`) that starts slowly like the real one: they check that pre-warmed replies skip the start-up, that one process serves a conversation, that toggling prints no job noise, that the daemon outlives a closed tab, and `/new`, Shift+Tab and Ctrl+C. They also cover background turns: backgrounding and replay, the status line step, cross-tab waiting, closing the tab, and the notification.
 - Backend adapters are tested against **recorded real runs** of each vendor CLI (`internal/backend/*/testdata`), scrubbed of personal data.
 
