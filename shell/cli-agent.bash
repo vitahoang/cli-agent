@@ -261,13 +261,14 @@ _cli_agent_bind_toggle() {
 }
 
 # Enter: stash, accept the empty line, then send from the hook. Bound in every
-# map, so vi insert and command mode send too.
+# map, so vi insert and command mode send too. The private keys are free ones:
+# \C-x\C-e is bash's own edit-and-execute-command, and must keep working.
 _cli_agent_bind_enter() {
   local m
   for m in emacs vi-insert vi-command; do
-    bind -m $m -x '"\C-x\C-e": _cli_agent_stash_enter' 2>/dev/null
+    bind -m $m -x '"\C-x\C-n": _cli_agent_stash_enter' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
-    bind -m $m '"\C-m": "\C-x\C-e\C-x\C-m"' 2>/dev/null
+    bind -m $m '"\C-m": "\C-x\C-n\C-x\C-m"' 2>/dev/null
   done
 }
 

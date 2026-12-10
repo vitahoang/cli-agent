@@ -487,6 +487,18 @@ test_enter_blank_line_does_nothing() {
   log_none 'ask*' || return 1
 }
 
+# The keys Enter uses are private and free: bash's own \C-x\C-e
+# (edit-and-execute-command) still works, on and off.
+test_enter_keeps_bash_default_keys() {
+  t_start || return 1
+  t_ping 'bind -p | grep -c "\\\\C-x\\\\C-e.: edit-and-execute-command"' || return 1
+  t_expect '1' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_ping 'bind -p | grep -c "\\\\C-x\\\\C-e.: edit-and-execute-command"' || return 1
+  t_expect '1' || return 1
+}
+
 # The line goes to the agent, not to bash's history.
 test_enter_line_not_in_history() {
   t_start || return 1
