@@ -149,6 +149,14 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_ps1_set+x} ]]     || declare -g  _cli_agent_ps1_set=$PS1
 # messages for the user, printed above the prompt at the end of the hook
 [[ -n ${_cli_agent_msgs+x} ]]        || declare -ga _cli_agent_msgs=()
+# ble.sh's auto-complete and highlighting, saved while agent mode mutes them
+[[ -n ${_cli_agent_ble_muted+x} ]]   || declare -g  _cli_agent_ble_muted=0
+[[ -n ${_cli_agent_ble_ac+x} ]]      || declare -g  _cli_agent_ble_ac=""
+[[ -n ${_cli_agent_ble_hs+x} ]]      || declare -g  _cli_agent_ble_hs=""
+# ble.sh key bindings taken by the plugin, so off can put them back: map, the
+# key in readline spelling, and the command the key had before ("" = unbound)
+[[ -n ${_cli_agent_ble_saved+x} ]]   || declare -ga _cli_agent_ble_saved=()
+[[ -n ${_cli_agent_ble_vi+x} ]]      || declare -g  _cli_agent_ble_vi=""
 
 # The effective keys, for `cli-agent doctor` and the daemon's key scan. Built
 # from the variables above: no process.
@@ -254,11 +262,27 @@ _cli_agent_marker() {
   fi
 }
 
+# Erase the prompt being left, so the new one replaces it in place. Under
+# ble.sh the prompt is drawn by ble itself, so its own hook does the work
+# (plan A1 findings): set PS1 and _ble_edit_PS1, then clear the prompt.
+_cli_agent_redraw_prompt() {
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_prompt
+    _ble_edit_PS1=$PS1
+    ble/prompt/clear
+    return 0
+  fi
+  _cli_agent_prompt_rows "$_cli_agent_ps1_set"
+  (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+  return 0
+}
+
 # Rows the expanded prompt takes on screen: newlines plus wraps at $COLUMNS,
 # with what readline does not count stripped: the \[...\] regions (they become
 # \001...\002 when expanded) and any other escape sequence. Sets REPLY.
 _cli_agent_prompt_rows() { # ps1
   local e=${1@P} cols=${COLUMNS:-80} n=0 line rest pre post
+  (( cols > 0 )) || cols=80
   while [[ $e == *$'\001'*$'\002'* ]]; do
     pre=${e%%$'\001'*} post=${e#*$'\001'}
     e=$pre${post#*$'\002'}
@@ -286,6 +310,14 @@ _cli_agent_prompt_rows() { # ps1
 # accept the empty line, then restore the line in the next readline() call.
 # The work happens in _cli_agent_precmd (A1 findings).
 _cli_agent_stash() {
+  # ble.sh replaces readline, so the macro's accept-line never reaches our
+  # PROMPT_COMMAND hook: do the work here and repaint through ble instead. The
+  # line is left alone, because nothing is accepted: the draft survives.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_toggle
+    _cli_agent_redraw_prompt
+    return 0
+  fi
   _cli_agent_saved_line=$READLINE_LINE
   _cli_agent_saved_point=$READLINE_POINT
   READLINE_LINE=""
@@ -316,14 +348,147 @@ _cli_agent_stash_enter() {
   _cli_agent_msg=$READLINE_LINE
   READLINE_LINE=""
   READLINE_POINT=0
+  # ble.sh: send here, then repaint, as the toggle does.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_send
+    _cli_agent_redraw_prompt
+    return $st
+  fi
   _cli_agent_intent=enter
   return $st
+}
+
+# ---- ble.sh key bindings --------------------------------------------------------
+
+# ble.sh keeps the line in its own buffer (_ble_edit_str/_ble_edit_ind), not in
+# READLINE_LINE, so a widget copies the buffer in, runs the stash, and copies
+# it back (plan A1 findings). The stash functions themselves are unchanged.
+# The buffer is put back through ble-edit/content/replace, not by assigning
+# _ble_edit_str: a plain assignment leaves ble's dirty range stale, and the
+# next repaint then fails in ble/textmap#update (plan A9 findings).
+_cli_agent_ble_widget() { # function
+  READLINE_LINE=$_ble_edit_str
+  READLINE_POINT=$_ble_edit_ind
+  "$1"
+  if [[ $READLINE_LINE != "$_ble_edit_str" ]]; then
+    ble-edit/content/replace 0 "${#_ble_edit_str}" "$READLINE_LINE"
+  fi
+  (( READLINE_POINT > ${#_ble_edit_str} )) && READLINE_POINT=${#_ble_edit_str}
+  _ble_edit_ind=$READLINE_POINT
+  (( _ble_edit_mark > ${#_ble_edit_str} )) && _ble_edit_mark=${#_ble_edit_str}
+}
+
+# The entry a key has in a map, before the plugin binds it: REPLY is ble's
+# keymap entry ("1:ble/widget/accept-line"), empty when the key is unbound.
+# ble keeps a map in the array _ble_decode_<map>_kmap_, keyed by the keycode
+# ble-decode-kbd computes; the keyseq: spelling is used because it is text, so
+# a NUL key (\C-@) survives, and it accepts the readline spelling as it is.
+_cli_agent_ble_orig() { # map readline-key
+  local m=$1 key=$2 kc
+  REPLY=""
+  ble-decode-kbd "keyseq:$key" 2>/dev/null; kc=$ret
+  [[ -n $kc ]] || return 0
+  builtin eval "REPLY=\${_ble_decode_${m}_kmap_[${kc}]-}"
+  return 0
+}
+
+# Bind a widget in a map, remembering what the key was bound to before, so off
+# can put it back. A key that stays bound while agent mode is off (the toggle,
+# Enter) passes keep, and a key already bound to one of these widgets is not
+# saved again: its original was saved when it was first bound.
+_cli_agent_ble_bind() { # map readline-key widget [keep]
+  local m=$1 key=$2 w=$3 keep=${4-}
+  _cli_agent_ble_orig "$m" "$key"
+  if [[ -z $keep && $REPLY != *ble/widget/cli-agent-* ]]; then
+    _cli_agent_ble_saved+=("$m"$'\x1f'"$key"$'\x1f'"$REPLY")
+  fi
+  ble-bind -m "$m" -f "keyseq:$key" "$w" 2>/dev/null
+}
+
+# Put the saved ble bindings back (off), each as it was: a widget, a macro or a
+# plain command comes back with the flag its entry was stored with, and a key
+# that was unbound is unbound again.
+_cli_agent_ble_restore() {
+  local e m key orig
+  for e in "${_cli_agent_ble_saved[@]}"; do
+    m=${e%%$'\x1f'*}; e=${e#*$'\x1f'}
+    key=${e%%$'\x1f'*}; orig=${e#*$'\x1f'}
+    if [[ -z $orig ]]; then
+      ble-bind -m "$m" -f "keyseq:$key" - 2>/dev/null
+    else
+      # The entry is "<flag>:<command>"; -@ stores the command as it is, so a
+      # widget, a macro or a plain command comes back exactly as it was.
+      ble-bind -m "$m" -@ "keyseq:$key" "${orig#*:}" 2>/dev/null
+    fi
+  done
+  _cli_agent_ble_saved=()
+}
+
+# ble.sh wipes the keymaps in its own init, so a bind made while the rc file is
+# sourced is gone by the first prompt, and `set -o vi` wipes the vi maps again.
+# The binds are therefore (re)made from the first precmd and whenever the
+# editing mode changes, where they stick (plan A9 findings).
+_cli_agent_ble_install() {
+  _cli_agent_bind_toggle
+  _cli_agent_bind_enter
+  (( _cli_agent_on )) && _cli_agent_bind_agent_keys
+  return 0
+}
+
+# The widgets, defined once. Each does nothing while agent mode is off, except
+# Enter, which must still accept the line: it hands the line to ble's own
+# accept-single-line-or-newline, so a command runs as usual.
+_cli_agent_ble_widgets() {
+  function ble/widget/cli-agent-toggle {
+    _cli_agent_ble_widget _cli_agent_stash
+  }
+  function ble/widget/cli-agent-mode {
+    (( _cli_agent_on )) || return 0
+    _cli_agent_ble_widget _cli_agent_stash_mode
+  }
+  function ble/widget/cli-agent-backend {
+    (( _cli_agent_on )) || return 0
+    _cli_agent_ble_widget _cli_agent_stash_backend
+  }
+  function ble/widget/cli-agent-enter {
+    if (( _cli_agent_on )); then
+      _cli_agent_ble_widget _cli_agent_stash_enter
+      # !cmd leaves the line for the shell to run (the stash only strips the
+      # !), so it is accepted here; a message was sent and the line is empty,
+      # so there is nothing to accept.
+      [[ -n ${_ble_edit_str-} ]] && ble/widget/accept-single-line-or-newline
+      return 0
+    fi
+    ble/widget/accept-single-line-or-newline
+  }
+  function ble/widget/cli-agent-newline {
+    (( _cli_agent_on )) || return 0
+    _cli_agent_ble_widget _cli_agent_insert_newline
+  }
+  function ble/widget/cli-agent-hist-up {
+    (( _cli_agent_on )) || return 0
+    _cli_agent_ble_widget _cli_agent_hist_up
+  }
+  function ble/widget/cli-agent-hist-down {
+    (( _cli_agent_on )) || return 0
+    _cli_agent_ble_widget _cli_agent_hist_down
+  }
 }
 
 # Bind the toggle in every map the user may be in: emacs, vi insert, vi
 # command. The \C-x sequences are private; \C-x\C-m is accept-line.
 _cli_agent_bind_toggle() {
   local m
+  # ble.sh replaces readline: a widget sees the line in ble's buffer, so the
+  # stash runs inside the sync wrapper and repaints through ble. No macro and
+  # no accept-line (the macro's accept-line drew the marker once per step).
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_ble_widgets
+    for m in emacs vi_imap vi_nmap; do
+      _cli_agent_ble_bind "$m" "$_cli_agent_key_toggle" cli-agent-toggle keep
+    done
+    return 0
+  fi
   for m in emacs vi-insert vi-command; do
     bind -m $m -x '"\C-x\C-a": _cli_agent_stash' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
@@ -337,6 +502,16 @@ _cli_agent_bind_toggle() {
 # \C-x\C-e is bash's own edit-and-execute-command, and must keep working.
 _cli_agent_bind_enter() {
   local m
+  # ble.sh: Enter must still accept the line when agent mode is off, and only a
+  # ble widget can do that (a bind -x function cannot accept). On, the widget
+  # sends and repaints; off, it hands the line to ble's own accept.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_ble_widgets
+    for m in emacs vi_imap vi_nmap; do
+      _cli_agent_ble_bind "$m" '\C-m' cli-agent-enter keep
+    done
+    return 0
+  fi
   for m in emacs vi-insert vi-command; do
     bind -m $m -x '"\C-x\C-n": _cli_agent_stash_enter' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
@@ -547,6 +722,12 @@ _cli_agent_restore_keys() {
 # Same stash as the toggle; the work is a mode or backend change (see
 # _cli_agent_precmd).
 _cli_agent_stash_mode() {
+  # ble.sh: as the toggle, the work happens here and the line is left alone.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_cycle_mode
+    _cli_agent_redraw_prompt
+    return 0
+  fi
   _cli_agent_saved_line=$READLINE_LINE
   _cli_agent_saved_point=$READLINE_POINT
   READLINE_LINE=""
@@ -555,6 +736,12 @@ _cli_agent_stash_mode() {
 }
 
 _cli_agent_stash_backend() {
+  # ble.sh: as the toggle, the work happens here and the line is left alone.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_cycle_backend
+    _cli_agent_redraw_prompt
+    return 0
+  fi
   _cli_agent_saved_line=$READLINE_LINE
   _cli_agent_saved_point=$READLINE_POINT
   READLINE_LINE=""
@@ -603,6 +790,14 @@ _cli_agent_cycle_backend() {
 # \C-x\C-c and \C-x\C-d are private; \C-x\C-m is accept-line.
 _cli_agent_bind_mode() {
   local m
+  # ble.sh: as the toggle, a widget around the stash, which cycles and repaints.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_ble_widgets
+    for m in emacs vi_imap vi_nmap; do
+      _cli_agent_ble_bind "$m" "$_cli_agent_key_mode" cli-agent-mode
+    done
+    return 0
+  fi
   for m in emacs vi-insert vi-command; do
     bind -m $m -x '"\C-x\C-c": _cli_agent_stash_mode' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
@@ -613,6 +808,14 @@ _cli_agent_bind_mode() {
 
 _cli_agent_bind_backend() {
   local m
+  # ble.sh: as the toggle, a widget around the stash, which cycles and repaints.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_ble_widgets
+    for m in emacs vi_imap vi_nmap; do
+      _cli_agent_ble_bind "$m" "$_cli_agent_key_backend" cli-agent-backend
+    done
+    return 0
+  fi
   for m in emacs vi-insert vi-command; do
     bind -m $m -x '"\C-x\C-d": _cli_agent_stash_backend' 2>/dev/null
     bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
@@ -754,6 +957,22 @@ _cli_agent_insert_newline() {
 
 _cli_agent_bind_history() {
   local m
+  # ble.sh: the history and newline keys are widgets too, so they see the line
+  # in ble's buffer. k and j are bound in vi_nmap only, as in readline.
+  if [[ -n ${BLE_VERSION-} ]]; then
+    _cli_agent_ble_widgets
+    for m in emacs vi_imap vi_nmap; do
+      _cli_agent_ble_bind "$m" '\e[A' cli-agent-hist-up
+      _cli_agent_ble_bind "$m" '\eOA' cli-agent-hist-up
+      _cli_agent_ble_bind "$m" '\e[B' cli-agent-hist-down
+      _cli_agent_ble_bind "$m" '\eOB' cli-agent-hist-down
+      _cli_agent_ble_bind "$m" '\C-j' cli-agent-newline
+      _cli_agent_ble_bind "$m" '\e\C-m' cli-agent-newline
+    done
+    _cli_agent_ble_bind vi_nmap 'k' cli-agent-hist-up
+    _cli_agent_ble_bind vi_nmap 'j' cli-agent-hist-down
+    return 0
+  fi
   for m in emacs vi-insert vi-command; do
     bind -m $m -x '"\e[A": _cli_agent_hist_up' 2>/dev/null
     bind -m $m -x '"\eOA": _cli_agent_hist_up' 2>/dev/null
@@ -777,12 +996,36 @@ _cli_agent_bind_agent_keys() {
   _cli_agent_bind_history
 }
 
+# ble.sh's own auto-complete and syntax highlighting are muted while agent mode
+# is on, and put back exactly on off (plan A9). ble reads an option from its
+# bleopt_* variable, where "" means "the default", so the values are saved as
+# they are and written back as they were: a user who set an option keeps their
+# setting, and one who left it at the default gets the default back. Only under
+# ble.sh: without it the variables do not exist and nothing is touched.
+_cli_agent_ble_mute() { # 1 = mute, 0 = restore
+  [[ -n ${BLE_VERSION-} ]] || return 0
+  if (( $1 )); then
+    _cli_agent_ble_ac=${bleopt_complete_auto_complete-}
+    _cli_agent_ble_hs=${bleopt_highlight_syntax-}
+    _cli_agent_ble_muted=1
+    bleopt complete_auto_complete=
+    bleopt highlight_syntax=
+  elif (( ${_cli_agent_ble_muted:-0} )); then
+    _cli_agent_ble_muted=0
+    bleopt complete_auto_complete=$_cli_agent_ble_ac
+    bleopt highlight_syntax=$_cli_agent_ble_hs
+  fi
+  return 0
+}
+
 # ---- agent mode -----------------------------------------------------------------
 
 _cli_agent_toggle() {
   if (( _cli_agent_on )); then
     _cli_agent_on=0
+    _cli_agent_ble_mute 0
     _cli_agent_restore_keys
+    _cli_agent_ble_restore
   else
     _cli_agent_turn_on || return 0
   fi
@@ -796,6 +1039,7 @@ _cli_agent_turn_on() {
     _cli_agent_set_backend "$_cli_agent_default" || return 1
   fi
   _cli_agent_on=1
+  _cli_agent_ble_mute 1
   _cli_agent_warm
   _cli_agent_hist_load
   _cli_agent_save_keys emacs vi-insert vi-command -- \
@@ -908,8 +1152,7 @@ _cli_agent_send() {
   # The line was emptied before the accept, so the prompt line on screen is
   # bare: erase it and reprint it with the message, so the question stays
   # visible and the reply starts below it (plan A6).
-  _cli_agent_prompt_rows "$_cli_agent_ps1_set"
-  (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+  _cli_agent_redraw_prompt
   _cli_agent_prompt_last_line "$_cli_agent_ps1_set"
   printf '%s%s\n' "$REPLY" "$msg" >&2
   # The argument of a slash command: what follows its /word.
@@ -930,6 +1173,7 @@ _cli_agent_send() {
     /exit)
       _cli_agent_on=0
       _cli_agent_restore_keys
+      _cli_agent_ble_restore
       return 0 ;;
     /help)
       _cli_agent_help
@@ -954,6 +1198,15 @@ _cli_agent_send() {
   local saved_int
   saved_int=$(trap -p INT)
   trap ':' INT
+  # Under ble.sh the terminal belongs to ble's line editor: hand it back to the
+  # shell for the reply, then take it again (plan A1 findings; ble's own
+  # external-command path does the same in ble-edit/exec:gexec).
+  local ble_term=0
+  if [[ -n ${BLE_VERSION-} ]]; then
+    ble/term/leave
+    ble/util/buffer.flush >&2
+    ble_term=1
+  fi
   # Keys typed during the reply are thrown away, and not echoed.
   local saved_tty
   saved_tty=$(stty -g 2>/dev/null)
@@ -963,6 +1216,10 @@ _cli_agent_send() {
   if [[ -n $saved_tty ]]; then
     while IFS= read -r -s -n 1 -t 0.01 _ </dev/tty; do :; done
     stty "$saved_tty" 2>/dev/null
+  fi
+  if (( ble_term )); then
+    ble/term/enter
+    ble/edit/clear-command-layout
   fi
   if [[ -n $saved_int ]]; then eval "$saved_int"; else trap - INT; fi
   return $st
@@ -974,6 +1231,17 @@ _cli_agent_precmd() {
   local st=$?   # must be first: the status of the user's command
   local intent=$_cli_agent_intent
   _cli_agent_intent=""
+  # ble.sh: the keymaps are wiped by ble's own init and again by a change of
+  # editing mode, so the binds are made here, after the wipe, and remade when
+  # the mode changes (plan A9 findings).
+  if [[ -n ${BLE_VERSION-} ]]; then
+    local vi=0
+    [[ -o vi ]] && vi=1
+    if [[ ${_cli_agent_ble_vi-} != "$vi" ]]; then
+      _cli_agent_ble_vi=$vi
+      _cli_agent_ble_install
+    fi
+  fi
   # A command ran since the last prompt: the first ask after it carries its
   # line and status, as in zsh (_cli_agent_ran). `history 1` is compared whole,
   # not by its number: bash 4.4 leaves HISTCMD at 1 inside PROMPT_COMMAND, and
@@ -1006,8 +1274,7 @@ _cli_agent_precmd() {
   # the tty and once, so the new one replaces it in place (A1 findings).
   if (( _cli_agent_redraw )); then
     _cli_agent_redraw=0
-    _cli_agent_prompt_rows "$_cli_agent_ps1_set"
-    (( REPLY > 0 )) && { printf '\e[%dA\r\e[J' "$REPLY" >/dev/tty; } 2>/dev/null
+    _cli_agent_redraw_prompt
   fi
   _cli_agent_flush_msgs
   return $st
@@ -1018,7 +1285,18 @@ _cli_agent_precmd() {
 # PS1 at each prompt (starship and the like) keeps its PS1 as the base.
 _cli_agent_prompt() {
   local st=$?
+  # ble.sh draws the prompt from _ble_edit_PS1 and puts a placeholder in PS1
+  # while a command runs, so under ble the theme's prompt is read from
+  # _ble_edit_PS1 and written back to both (plan A9 findings).
   local base=$PS1
+  # ble keeps the prompt it draws in _ble_edit_PS1, but only once it has taken
+  # the prompt over: _ble_edit_PS1_adjusted is ble's own flag for that, and
+  # until it is set _ble_edit_PS1 still holds ble's default '\s-\v\$ '. A user
+  # who replaces PROMPT_COMMAND with their own array drops ble's attach entry,
+  # so the flag stays empty and PS1 is the prompt to use.
+  local ble_prompt=0
+  [[ -n ${BLE_VERSION-} && -n ${_ble_edit_PS1_adjusted-} ]] && ble_prompt=1
+  ((ble_prompt)) && base=$_ble_edit_PS1
   if [[ $base == "$_cli_agent_ps1_set" ]]; then
     base=$_cli_agent_base_ps1
   elif [[ -n $_cli_agent_marker_str && $base == *"$_cli_agent_marker_str" ]]; then
@@ -1029,6 +1307,7 @@ _cli_agent_prompt() {
   _cli_agent_marker_str=$REPLY
   _cli_agent_ps1_set=$base$REPLY
   PS1=$_cli_agent_ps1_set
+  ((ble_prompt)) && _ble_edit_PS1=$_cli_agent_ps1_set
   return $st
 }
 
@@ -1064,9 +1343,16 @@ _cli_agent_install_precmd() {
   return 0
 }
 
-_cli_agent_bind_toggle
-_cli_agent_bind_enter
-# Re-sourced while agent mode is on: Enter was just rebound, so put the
-# agent-mode keys back on top of it.
-(( _cli_agent_on )) && _cli_agent_bind_agent_keys
+if [[ -n ${BLE_VERSION-} ]]; then
+  # ble.sh wipes the keymaps in its own init, so a bind made here is gone by
+  # the first prompt: the widgets are defined now and the binds are made from
+  # the first precmd (plan A9 findings).
+  _cli_agent_ble_widgets
+else
+  _cli_agent_bind_toggle
+  _cli_agent_bind_enter
+  # Re-sourced while agent mode is on: Enter was just rebound, so put the
+  # agent-mode keys back on top of it.
+  (( _cli_agent_on )) && _cli_agent_bind_agent_keys
+fi
 _cli_agent_install_precmd

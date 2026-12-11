@@ -30,6 +30,15 @@ if [[ -z $BASH_OLD ]]; then
   done
 fi
 typeset -g REAL_HOME=$HOME
+# T_BLESH=1 runs the suite with ble.sh loaded before the integration (plan A9).
+# ble.sh replaces readline with its own line editor, so the plugin takes its
+# ble paths. It also needs a window size, which zpty does not give (COLUMNS=0).
+typeset -g BLESH=${T_BLESH:-}
+typeset -g BLESH_FILE=${T_BLESH_FILE:-$REAL_HOME/.local/share/blesh/ble.sh}
+if [[ -n $BLESH && ! -r $BLESH_FILE ]]; then
+  print -r -- "skip: ble.sh not found at $BLESH_FILE"
+  exit 0
+fi
 typeset -g TMP=$(mktemp -d ${TMPDIR:-/tmp}/cli-agent-bash-test.XXXXXX)
 trap 'zpty -d Z 2>/dev/null; rm -rf -- $TMP' EXIT
 mkdir -p $TMP/fakebin
@@ -49,9 +58,13 @@ t_start() {
   FAKE_LOG=$DIR/fake.log
   OUT="" RAW=""
   NPING=0   # the test widget's counter starts over with the shell
+  # In ble mode, ble.sh loads first, as it does in a user's rc file.
+  local ble=""
+  [[ -n $BLESH ]] && ble="stty rows 24 cols 80 2>/dev/null"$'\n'"source ${(q)BLESH_FILE}"
   cat > $DIR/.bashrc <<EOF
 PS1='PROMPT> '
 HISTFILE=$DIR/bhist HISTSIZE=100
+$ble
 $before
 source ${(q)PLUGIN}
 # A test widget: answers with PING<n>, then runs the command in $HOME/.testcmd
@@ -67,6 +80,40 @@ for _m in emacs vi-insert vi-command; do
   bind -m \$_m -x '"\C-xs": printf "%s" "\$READLINE_LINE" > \$HOME/.showbuf; echo SHOWN'
   bind -m \$_m -x '"\C-xl": printf "%s" "\${#READLINE_LINE}" > \$HOME/.showlen; echo SHOWNLEN'
 done
+# A test widget: empties the line buffer (t_clear). Under ble.sh the buffer
+# lives in _ble_edit_str, so it is replaced through ble-edit/content/replace,
+# as the plugin does; readline's Ctrl+U only kills to the start of the current
+# line, which leaves the earlier lines of a multi-line buffer behind.
+_t_clear() {
+  READLINE_LINE=""; READLINE_POINT=0
+  [[ -n \${BLE_VERSION-} ]] && ble-edit/content/replace 0 "\${#_ble_edit_str}" ""
+  echo CLEARED
+}
+for _m in emacs vi-insert vi-command; do
+  bind -m \$_m -x '"\C-xu": _t_clear'
+done
+# A test widget: the PROMPT_COMMAND entries, joined by "; ", the first entry,
+# and the number of entries holding our hook. A string stays as it is, so the
+# same assertion works whether PROMPT_COMMAND is a string or an array (ble.sh
+# keeps an array, with its own prompt hook in it).
+_t_pc() {
+  local -a e; local x n=0
+  if [[ \${PROMPT_COMMAND@a} == *a* ]]; then e=("\${PROMPT_COMMAND[@]}"); else e=("\$PROMPT_COMMAND"); fi
+  for x in "\${e[@]}"; do [[ \$x =~ (^|[^[:alnum:]_])_cli_agent_precmd([^[:alnum:]_]|\$) ]] && ((n++)); done
+  local IFS='; '
+  echo "PCF=\${e[0]-} PCN=\$n PC=\${e[*]}"
+}
+# A test widget: the ble.sh keymap entry for a map and a key, written to
+# $HOME/.bleentry (read the way ble keeps it: the keycode from ble-decode-kbd,
+# then _ble_decode_<map>_kmap_). Needs no Enter, so it works while on.
+_t_ble() {
+  local m=\$1 key=\$2 kc e
+  ble-decode-kbd "keyseq:\$key" 2>/dev/null; kc=\$ret
+  local -n km=_ble_decode_\${m}_kmap_
+  e=\${km[\$kc]-}
+  printf '%s' "\$e" > \$HOME/.bleentry
+  echo BLEOK
+}
 $after
 EOF
   local -x HOME=$DIR XDG_STATE_HOME=$DIR/state TERM=xterm-256color \
@@ -105,6 +152,18 @@ t_show() {
   SHOW_BUF=$(<$DIR/.showbuf)
 }
 
+# t_clear: empty the line buffer. Readline's Ctrl+U only kills to the start of
+# the current line, so under ble.sh (which keeps a multi-line buffer) it leaves
+# the earlier lines behind; there the test widget's clear key does the job.
+t_clear() {
+  if [[ -n $BLESH ]]; then
+    t_send $'\x18u'
+    t_expect CLEARED || return 1
+  else
+    t_send $'\x15'
+  fi
+}
+
 # t_showlen: the length of the line buffer, in SHOW_LEN. A trailing newline
 # survives this, where a command substitution would strip it.
 typeset -g SHOW_LEN
@@ -112,6 +171,26 @@ t_showlen() {
   t_send $'\x18l'
   t_expect SHOWNLEN || return 1
   SHOW_LEN=$(<$DIR/.showlen)
+}
+
+# t_skip <name>: in ble mode only the ble-relevant tests run (plan A9). The
+# readline-rendering tests assert readline's own in-place redraw and SGR
+# spelling, which ble.sh replaces with its own line editor; the behaviour they
+# cover (rows 2 and 7) is checked by the ble-specific tests instead.
+t_skip() {
+  [[ -n $BLESH ]] || return 1
+  case $1 in
+    test_marker_in_place|test_marker_in_place_coloured_prompt) return 0 ;;
+    # readline's own maps and listings: ble.sh replaces readline with its own
+    # line editor, so these describe a mechanism ble does not use. Row 1 (a key
+    # the plugin takes is put back exactly) is checked in ble's own keymaps by
+    # test_ble_off_restores_user_binding, and row 18 (vi modes) is not one of
+    # the rows that must hold under ble.sh (plan A9).
+    test_off_restores_every_map|test_off_restores_key_given_in_another_spelling|\
+    test_off_restores_x_command_with_control_char|test_toggle_vi_maps|\
+    test_agent_keys_vi_maps) return 0 ;;
+  esac
+  return 1
 }
 
 # ---- fake log -------------------------------------------------------------------
@@ -184,17 +263,20 @@ test_resource_keeps_state_and_hooks() {
   t_line '_cli_agent_on=1; echo ON=$_cli_agent_on'
   t_expect 'ON=1' || return 1
   # agent mode is on, so a shell command must go through the test widget
-  t_ping "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on PC=\$PROMPT_COMMAND" || return 1
-  t_expect 'ON=1 PC=_cli_agent_precmd' || return 1
-  t_ping 'echo PC=$PROMPT_COMMAND' || return 1
-  t_expect 'PC=_cli_agent_precmd' || return 1
+  t_ping "source ${(q)PLUGIN}; echo ON=\$_cli_agent_on; _t_pc" || return 1
+  t_expect 'ON=1' || return 1
+  t_expect 'PCN=1' || return 1
+  t_ping '_t_pc' || return 1
+  t_expect 'PCN=1' || return 1
   # A user's own PROMPT_COMMAND entry is kept, after ours, once.
   zpty -d Z 2>/dev/null
   t_start 'PROMPT_COMMAND="echo user-pc"' || return 1
-  t_line 'echo PC=$PROMPT_COMMAND'
-  t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
-  t_ping "source ${(q)PLUGIN}; echo PC=\$PROMPT_COMMAND" || return 1
-  t_expect 'PC=_cli_agent_precmd; echo user-pc' || return 1
+  t_line '_t_pc'
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo user-pc' || return 1
+  t_ping "source ${(q)PLUGIN}; _t_pc" || return 1
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo user-pc' || return 1
 }
 
 # Re-sourcing while agent mode is on keeps the agent-mode keys: Ctrl+J still
@@ -230,13 +312,13 @@ test_agent_keys_vi_maps() {
   t_send two
   t_show || return 1
   is "$SHOW_BUF" $'one\ntwo' "Ctrl+J in vi insert" || return 1
-  t_send $'\x15'
+  t_clear || return 1
   t_send one
   t_send $'\e\r'
   t_send two
   t_show || return 1
   is "$SHOW_BUF" $'one\ntwo' "Alt+Enter in vi insert" || return 1
-  t_send $'\x15'
+  t_clear || return 1
   # command mode: Ctrl+J inserts a newline (x would delete it, so check the
   # length)
   t_send $'\e'
@@ -245,7 +327,7 @@ test_agent_keys_vi_maps() {
   is "$SHOW_LEN" 1 "Ctrl+J in vi command" || return 1
   # back to insert mode: clear the line, send a message, so the history has one
   t_send 'i'
-  t_send $'\x15'
+  t_clear || return 1
   t_send 'vimsg'
   t_send $K_ENTER
   t_expect 'REPLY:vimsg' || return 1
@@ -259,7 +341,7 @@ test_agent_keys_vi_maps() {
   is "$SHOW_BUF" vimsg "Down in vi command gives the draft back" || return 1
   # off: the keys are the shell's again, Ctrl+J accepts the line
   t_send 'i'
-  t_send $'\x15'
+  t_clear || return 1
   t_send $K_TOGGLE
   t_send 'echo V$((0))I'
   t_send $K_CTRLJ
@@ -286,7 +368,7 @@ test_vi_command_kj_walk_history() {
   is "$SHOW_BUF" draft "j in vi command gives the draft back" || return 1
   # off: k is previous-history again, so it does not touch the agent history
   t_send 'i'
-  t_send $'\x15'
+  t_clear || return 1
   t_send $K_TOGGLE
   t_send 'echo K$((0))J'
   t_send $K_ENTER
@@ -440,23 +522,27 @@ test_index_reads_escaped_quote_in_key() {
 
 # PROMPT_COMMAND as an array (bash 5.1+) gets our function first, once.
 test_resource_keeps_array_prompt_command() {
-  t_start 'PROMPT_COMMAND=(echo user-pc)' || return 1
-  t_line 'echo PC=${PROMPT_COMMAND[*]}'
-  t_expect 'PC=_cli_agent_precmd echo user-pc' || return 1
-  t_line "source ${(q)PLUGIN}; echo PC=\${PROMPT_COMMAND[*]}"
-  t_expect 'PC=_cli_agent_precmd echo user-pc' || return 1
+  t_start "PROMPT_COMMAND=('echo user-pc')" || return 1
+  t_line '_t_pc'
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo user-pc' || return 1
+  t_line "source ${(q)PLUGIN}; _t_pc"
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo user-pc' || return 1
 }
 
 # Our hook inside a user's own string is recognised, so it is not added twice;
 # a user function whose name merely starts the same way is left alone.
 test_resource_recognises_hook_in_user_string() {
   t_start 'PROMPT_COMMAND="echo hi; _cli_agent_precmd"' || return 1
-  t_line 'echo PC=$PROMPT_COMMAND'
-  t_expect 'PC=echo hi; _cli_agent_precmd' || return 1
+  t_line '_t_pc'
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo hi' || return 1
   zpty -d Z 2>/dev/null
   t_start 'PROMPT_COMMAND="echo _cli_agent_precmd_other"' || return 1
-  t_line 'echo PC=$PROMPT_COMMAND'
-  t_expect 'PC=_cli_agent_precmd; echo _cli_agent_precmd_other' || return 1
+  t_line '_t_pc'
+  t_expect 'PCN=1' || return 1
+  t_expect 'echo _cli_agent_precmd_other' || return 1
 }
 
 # bash < 4.4: one line on stderr, nothing defined, and the rc file keeps going.
@@ -540,6 +626,64 @@ test_binary_resolution() {
 }
 
 typeset -g MARK_MANUAL='✦ claude [manual] ❯'
+
+# The SGR sequence that colours the marker. Readline prints the plugin's
+# \[\e[1;38;5;Nm\] as it is; ble.sh re-renders the prompt and normalises the
+# sequence to \e[0;1;38;5;Nm (plan A9 findings).
+marker_colour() {
+  if [[ -n $BLESH ]]; then print -r -- $'\e[0;1;38;5;'"${1:-208}m"
+  else print -r -- $'\e[1;38;5;'"${1:-208}m"; fi
+}
+
+# Under ble.sh, agent mode mutes ble's own auto-complete and syntax
+# highlighting, and off puts back exactly what the user had (plan A9: rows 1-8
+# and 13 hold under ble.sh, and its auto-complete and highlighting are muted
+# while on and restored exactly on off). The values are read the way ble reads
+# them: the bleopt_* variable, with "" for an option left at its default.
+test_ble_mutes_completion_and_highlighting() {
+  [[ -n $BLESH ]] || return 0   # ble mode only
+  t_start || return 1
+  # the user's own settings, one of them non-default. The marker is printed by
+  # the line itself: the prompt is already on screen, so waiting for it would
+  # return before the line ran, and it would then run after the toggle.
+  t_line 'bleopt complete_auto_complete=1; bleopt highlight_syntax=1; echo SET'
+  t_expect 'SET' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  # while on, Enter sends to the agent, so the value is read through the test
+  # widget, which runs a command without accepting the line
+  t_ping 'echo "AC=[${bleopt_complete_auto_complete-}] HS=[${bleopt_highlight_syntax-}]"' || return 1
+  t_expect 'AC=[] HS=[]' || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  t_line 'echo "AC=[${bleopt_complete_auto_complete-}] HS=[${bleopt_highlight_syntax-}]"'
+  t_expect 'AC=[1] HS=[1]' || return 1
+}
+
+# Row 1 under ble.sh: a key the plugin takes is put back exactly. The user's
+# own binding on the mode key is read from ble's own keymap before and after a
+# toggle on/off, and must be the same entry: ble.sh replaces readline, so the
+# readline listing tests cannot see this.
+test_ble_off_restores_user_binding() {
+  [[ -n $BLESH ]] || return 0   # ble mode only
+  t_start "CLI_AGENT_KEY_MODE='\\C-T'" || return 1
+  # the user's own binding on the key the plugin is about to take (-f adds
+  # the ble/widget/ prefix itself)
+  t_line "ble-bind -m emacs -f 'keyseq:\\C-t' beginning-of-line; echo BOUND"
+  t_expect 'BOUND' || return 1
+  t_ping "_t_ble emacs '\\C-t'" || return 1
+  t_expect 'BLEOK' || return 1
+  local before=$(<$DIR/.bleentry)
+  contains "$before" beginning-of-line "the user's ble binding before" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE
+  t_sync || return 1
+  t_ping "_t_ble emacs '\\C-t'" || return 1
+  t_expect 'BLEOK' || return 1
+  local after=$(<$DIR/.bleentry)
+  is "$after" "$before" "the user's ble binding after off" || return 1
+}
 
 # The toggle turns agent mode on: the marker appears before the input, and the
 # first toggle-on loads the backends and the backend's modes.
@@ -647,7 +791,7 @@ test_marker_color_override() {
   t_start "CLI_AGENT_COLOR=33" || return 1
   t_send $K_TOGGLE
   t_expect "$MARK_MANUAL" || return 1
-  contains "$RAW" $'\e[1;38;5;33m' "marker colour" || return 1
+  contains "$RAW" "$(marker_colour 33)" "marker colour" || return 1
 }
 
 # A coloured theme prompt: the \[...\] regions are not printed, so they must
@@ -1021,10 +1165,14 @@ test_slash_exit_keeps_output() {
   local n=${#RAW}
   t_line /exit
   t_sync || return 1
-  local after=${RAW:$n} rest clears=0
-  rest=$after
-  while [[ $rest == *$'\e[J'* ]]; do rest=${rest#*$'\e[J'}; (( clears++ )); done
-  is $clears 1 "clear-to-end after /exit" || return 1
+  local after=${RAW:$n}
+  # readline erases the prompt being left with clear-to-end; ble.sh clears
+  # through its own prompt code instead, so that count is readline-only.
+  if [[ -z $BLESH ]]; then
+    local rest=$after clears=0
+    while [[ $rest == *$'\e[J'* ]]; do rest=${rest#*$'\e[J'}; (( clears++ )); done
+    is $clears 1 "clear-to-end after /exit" || return 1
+  fi
   # the prompt drawn after /exit carries no marker. The echoed /exit line does
   # (it is the agent prompt line reprinted with the message), so the count is
   # exactly one: a second one would be a redrawn agent prompt.
@@ -1074,7 +1222,7 @@ test_slash_ctrl_j_inserts_newline() {
   is "$SHOW_BUF" $'/agent\nx' "line buffer" || return 1
   log_none 'ask*' || return 1
   # Enter sends the line: the trailing newline is trimmed, so /agent runs.
-  t_send $'\x15'
+  t_clear || return 1
   t_line /agent
   t_expect "backends: claude codex" || return 1
   log_none 'ask*' || return 1
@@ -1225,7 +1373,7 @@ test_up_down_recall_agent_history() {
   t_send $K_DOWN; t_send $K_DOWN; t_show || return 1
   is "$SHOW_BUF" draft "the draft line" || return 1
   # Off: Up is the shell's own history again.
-  t_send $'\x15'   # Ctrl+U clears the line
+  t_clear || return 1
   t_send $K_TOGGLE
   t_send $K_UP; t_show || return 1
   is "$SHOW_BUF" "echo shellhist" "shell history when off" || return 1
@@ -1281,7 +1429,7 @@ test_history_cross_shell() {
   is "$SHOW_BUF" 'zq a\b' "zsh-written escaped entry read by bash" || return 1
   # bash writes; zsh reads it back. The entry has a backslash, a newline and a
   # literal backslash-n, so the write-side escaping is pinned too.
-  t_send $'\x15'
+  t_clear || return 1
   t_send 'zq a\b'
   t_send $K_CTRLJ
   t_send 'zq c\nd'
