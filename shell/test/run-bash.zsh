@@ -685,6 +685,23 @@ test_ble_off_restores_user_binding() {
   is "$after" "$before" "the user's ble binding after off" || return 1
 }
 
+# /exit turns agent mode off the same way the toggle does, so ble's own
+# auto-complete and highlighting come back: the next toggle-on then saves the
+# user's values, not the emptied ones (review finding).
+test_ble_exit_restores_options() {
+  [[ -n $BLESH ]] || return 0   # ble mode only
+  t_start || return 1
+  # the user's own settings, read the way ble reads them
+  t_line 'bleopt complete_auto_complete=1; echo "BEFORE AC=[${bleopt_complete_auto_complete-}] HS=[${bleopt_highlight_syntax-}]"'
+  t_expect 'BEFORE AC=[1] HS=[1]' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line /exit
+  t_sync || return 1
+  t_line 'echo "AFTER AC=[${bleopt_complete_auto_complete-}] HS=[${bleopt_highlight_syntax-}]"'
+  t_expect 'AFTER AC=[1] HS=[1]' || return 1
+}
+
 # The toggle turns agent mode on: the marker appears before the input, and the
 # first toggle-on loads the backends and the backend's modes.
 test_toggle_changes_marker() {
@@ -1234,6 +1251,24 @@ test_slash_help() {
   t_send $K_TOGGLE
   t_expect "$MARK_MANUAL" || return 1
   t_line /help
+  t_expect "Shift+Tab" || return 1
+  t_expect "/new" || return 1
+  log_none 'ask*' || return 1
+}
+
+# Under ble.sh the message a slash command queues is shown at once, above the
+# prompt, not held until the next shell command. The redraw the send does first
+# (ble/prompt/clear) empties ble's prompt hash, so ble reruns PROMPT_COMMAND at
+# the repaint after the widget returns, and _cli_agent_precmd flushes the queue
+# there (review finding; probe: a widget that only queues shows nothing, one
+# that queues and redraws shows the message, flushed from _cli_agent_precmd).
+test_ble_help_shows_at_once() {
+  [[ -n $BLESH ]] || return 0   # ble mode only
+  t_start || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line /help
+  # no further key is sent: the help text must arrive on its own
   t_expect "Shift+Tab" || return 1
   t_expect "/new" || return 1
   log_none 'ask*' || return 1

@@ -1020,12 +1020,20 @@ _cli_agent_ble_mute() { # 1 = mute, 0 = restore
 
 # ---- agent mode -----------------------------------------------------------------
 
+# Leave agent mode: the marker goes, ble's own options and keys come back. One
+# function, so the toggle and /exit turn off the same way (a /exit that skipped
+# the ble restore left auto-complete and highlighting off, and the next
+# toggle-on saved the emptied values as the user's).
+_cli_agent_turn_off() {
+  _cli_agent_on=0
+  _cli_agent_ble_mute 0
+  _cli_agent_restore_keys
+  _cli_agent_ble_restore
+}
+
 _cli_agent_toggle() {
   if (( _cli_agent_on )); then
-    _cli_agent_on=0
-    _cli_agent_ble_mute 0
-    _cli_agent_restore_keys
-    _cli_agent_ble_restore
+    _cli_agent_turn_off
   else
     _cli_agent_turn_on || return 0
   fi
@@ -1171,9 +1179,7 @@ _cli_agent_send() {
       _cli_agent_warm
       return 0 ;;
     /exit)
-      _cli_agent_on=0
-      _cli_agent_restore_keys
-      _cli_agent_ble_restore
+      _cli_agent_turn_off
       return 0 ;;
     /help)
       _cli_agent_help
