@@ -584,6 +584,26 @@ test_resource_recognises_hook_in_user_string() {
   t_expect 'echo _cli_agent_precmd_other' || return 1
 }
 
+# A user's string PROMPT_COMMAND that ends in a semicolon (or blanks after
+# one) is joined without a doubled ";;", which bash rejects at every prompt.
+test_resource_strips_trailing_semicolon() {
+  local pc
+  for pc in 'history -a;' 'history -a ; '; do
+    zpty -d Z 2>/dev/null
+    t_start "PROMPT_COMMAND='$pc'" || return 1
+    t_line '_t_pc'
+    t_expect 'PCN=1' || return 1
+    t_expect 'history -a' || return 1
+    lacks "$RAW" 'syntax error' "prompt with PROMPT_COMMAND=$pc" || return 1
+    # the toggle still works: on, then off again
+    t_send $K_TOGGLE
+    t_expect "$MARK_MANUAL" || return 1
+    t_send $K_TOGGLE
+    t_sync || return 1
+    lacks "$BEFORE" "$MARK_MANUAL" "marker after toggle off" || return 1
+  done
+}
+
 # bash < 4.4: one line on stderr, nothing defined, and the rc file keeps going.
 test_version_refusal() {
   if [[ ! -x $BASH_OLD ]]; then
@@ -1034,6 +1054,21 @@ test_enter_passes_the_last_command_once() {
   t_line m3
   t_expect "REPLY:m3" || return 1
   log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m3' || return 1
+}
+
+# The first prompt of a new shell has the history file's last line already in
+# `history 1`: it never ran here, so the first ask carries no last command.
+test_enter_first_prompt_has_no_last_command() {
+  # A HISTFILE that already holds a line: bash loads it at the first prompt,
+  # so `history 1` is that line before any command ran here. The rc file
+  # writes it, as a user's history file exists before the shell starts.
+  t_start "printf '%s\\n' 'echo OLD-CMD' > \$HISTFILE" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=hello' || return 1
+  log_none 'ask*last=*' || return 1
 }
 
 # A blank line does nothing: no ask, no shell command, the prompt comes back.
