@@ -139,6 +139,9 @@ export CLI_AGENT_SHELL_PID=$$
 [[ -n ${_cli_agent_ran+x} ]]         || declare -g  _cli_agent_ran=0
 # the `history 1` line last seen: a new one means a command ran
 [[ -n ${_cli_agent_histline+x} ]]    || declare -g  _cli_agent_histline=""
+# the first prompt only records that line: a history file's last line is
+# already loaded there, and it never ran in this shell
+[[ -n ${_cli_agent_hist_seen+x} ]]   || declare -g  _cli_agent_hist_seen=0
 # agent-mode history: the entries, the position walked (1..count+1), the draft
 [[ -n ${_cli_agent_hist+x} ]]        || declare -ga _cli_agent_hist=()
 [[ -n ${_cli_agent_hist_idx+x} ]]    || declare -g  _cli_agent_hist_idx=1
@@ -1254,7 +1257,12 @@ _cli_agent_precmd() {
   # its first prompt has no history at all.
   local h
   h=$(history 1)
-  if [[ $h != "$_cli_agent_histline" ]]; then
+  # The first prompt only records the line: a history file's last line is
+  # already loaded there, and it never ran in this shell.
+  if (( ! _cli_agent_hist_seen )); then
+    _cli_agent_histline=$h
+    _cli_agent_hist_seen=1
+  elif [[ $h != "$_cli_agent_histline" ]]; then
     _cli_agent_histline=$h
     # "  501  echo hi": the number, then the line as typed
     [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
@@ -1342,6 +1350,11 @@ _cli_agent_install_precmd() {
     PROMPT_COMMAND=("${pc[@]}")
   else
     s=${pc[0]-}
+    # A user's string may end in blanks and semicolons ("history -a;"): joined
+    # as it is, it makes ";;", which bash rejects at every prompt. Strip them
+    # first; the entries are separated by one "; ".
+    local trim='[[:blank:];]'
+    while [[ $s == *$trim ]]; do s=${s%$trim}; done
     (( have_first )) || s="_cli_agent_precmd${s:+; $s}"
     (( have_last )) || s="${s:+$s; }_cli_agent_prompt"
     PROMPT_COMMAND=$s
