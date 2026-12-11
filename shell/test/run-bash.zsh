@@ -233,6 +233,45 @@ test_plugin_exports_protocol_version() {
   t_expect "PV=1" || return 1
 }
 
+# bash-it and oh-my-bash link the entry file into their own folder. bash cannot
+# read a link's target without starting a process, and the load rule is "never
+# spawn a process while the integration loads", so the entry file does not
+# resolve the link: with no shell/cli-agent.bash next to it, it prints one line
+# and defines nothing.
+test_plugin_symlink_without_root_refuses() {
+  local d=$TMP/link1; mkdir -p $d
+  ln -s $PLUGIN $d/cli-agent.plugin.bash
+  local out
+  out=$(env -i HOME=$d PATH=/usr/bin:/bin $BASH --norc -i -c \
+    "source $d/cli-agent.plugin.bash; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}; echo FN=\$(type -t _cli_agent_precmd)" 2>&1)
+  contains "$out" "cli-agent: cannot find shell/cli-agent.bash next to $d/cli-agent.plugin.bash; source the real file, not a link" || return 1
+  contains "$out" 'AFTER' || return 1
+  contains "$out" 'PV=unset' || return 1
+  lacks "$out" '_cli_agent_precmd' || return 1
+}
+
+# The same link, with CLI_AGENT_ROOT pointing at the repo: the entry file falls
+# back to $CLI_AGENT_ROOT/shell/cli-agent.bash and the plugin loads.
+test_plugin_symlink_with_root_loads() {
+  local d=$TMP/link2; mkdir -p $d
+  ln -s $PLUGIN $d/cli-agent.plugin.bash
+  local out
+  out=$(env -i HOME=$d PATH=/usr/bin:/bin CLI_AGENT_ROOT=$ROOT $BASH --norc -i -c \
+    "source $d/cli-agent.plugin.bash; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}" 2>&1)
+  contains "$out" 'AFTER' || return 1
+  contains "$out" 'PV=1' || return 1
+  lacks "$out" 'cannot find' || return 1
+}
+
+# Sourcing the real path still loads the plugin, with no CLI_AGENT_ROOT.
+test_plugin_real_path_loads() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH --norc -i -c \
+    "source ${(q)PLUGIN}; echo AFTER; echo PV=\${CLI_AGENT_PLUGIN_VERSION-unset}" 2>&1)
+  contains "$out" 'AFTER' || return 1
+  contains "$out" 'PV=1' || return 1
+}
+
 # It also exports which shell it is and its pid, so doctor can tell a shell
 # that loaded it from one that merely inherited the variables.
 test_plugin_exports_shell_and_pid() {
