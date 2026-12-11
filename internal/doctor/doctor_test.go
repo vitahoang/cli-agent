@@ -269,24 +269,25 @@ func TestResolveShell(t *testing.T) {
 		shell, pid, login string
 		ppid              int
 		want              string
+		inherited         bool
 	}{
-		{"set, pid matches", "bash", "42", "/bin/zsh", 42, "bash"},
-		{"set, other pid falls back", "bash", "41", "/bin/zsh", 42, "zsh"},
-		{"set, pid unset falls back", "bash", "", "/bin/fish", 42, "fish"},
-		{"pid not a number falls back", "bash", "x", "/bin/zsh", 42, "zsh"},
-		{"unset", "", "", "/bin/zsh", 42, "zsh"},
-		{"login shell -bash", "", "", "-bash", 42, "bash"},
-		{"pwsh-preview", "", "", "/opt/microsoft/powershell/7-preview/pwsh-preview", 42, "pwsh"},
-		{"full path fish", "", "", "/usr/bin/fish", 42, "fish"},
-		{"unknown", "", "", "/bin/tcsh", 42, "unknown"},
-		{"empty", "", "", "", 42, "unknown"},
-		{"set but unknown name", "nu", "42", "/bin/zsh", 42, "unknown"},
+		{"set, pid matches", "bash", "42", "/bin/zsh", 42, "bash", false},
+		{"set, other pid falls back", "bash", "41", "/bin/zsh", 42, "zsh", true},
+		{"set, pid unset falls back", "bash", "", "/bin/fish", 42, "fish", false},
+		{"pid not a number falls back", "bash", "x", "/bin/zsh", 42, "zsh", true},
+		{"unset", "", "", "/bin/zsh", 42, "zsh", false},
+		{"login shell -bash", "", "", "-bash", 42, "bash", false},
+		{"pwsh-preview", "", "", "/opt/microsoft/powershell/7-preview/pwsh-preview", 42, "pwsh", false},
+		{"full path fish", "", "", "/usr/bin/fish", 42, "fish", false},
+		{"unknown", "", "", "/bin/tcsh", 42, "unknown", false},
+		{"empty", "", "", "", 42, "unknown", false},
+		{"set but unknown name", "nu", "42", "/bin/zsh", 42, "unknown", false},
 	}
 	for _, c := range cases {
 		in := base()
 		in.PluginShell, in.PluginShellPID, in.LoginShell, in.ParentPID = c.shell, c.pid, c.login, c.ppid
-		if got := ResolveShell(in); got != c.want {
-			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		if got, inherited := ResolveShell(in); got != c.want || inherited != c.inherited {
+			t.Errorf("%s: got %q, inherited %v; want %q, %v", c.name, got, inherited, c.want, c.inherited)
 		}
 	}
 }

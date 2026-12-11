@@ -8,9 +8,10 @@ import (
 
 // ParseReadline maps readline's `bind` notation to a chord: `\C-@` and
 // `\C-space` are ctrl+space, `\e[Z` shift+tab, `\ea` and `\M-a` alt+a,
-// `\e\C-m` alt+enter. A quoted sequence of keys ("\C-x\C-a") is keyed by its
-// first chord, the one the terminal sees first and so the one it can take; every
-// key in it must be one we understand. An unquoted sequence is an error.
+// `\e\C-m` alt+enter. A sequence of keys ("\C-x\C-a", or unquoted
+// `\C-x\C-a` as the bash plugin exports it) is keyed by its first chord, the
+// one the terminal sees first and so the one it can take; every key in it must
+// be one we understand.
 func ParseReadline(s string) (Chord, error) {
 	bad := func() (Chord, error) { return Chord{}, fmt.Errorf("unsupported key %q", s) }
 	quoted := len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"'
@@ -22,13 +23,10 @@ func ParseReadline(s string) (Chord, error) {
 	if !ok {
 		return bad()
 	}
-	for quoted && rest != "" {
+	for rest != "" {
 		if _, rest, ok = readlineKey(rest); !ok {
 			return bad()
 		}
-	}
-	if rest != "" {
-		return bad()
 	}
 	return first, nil
 }
@@ -109,6 +107,6 @@ func readlinePlain(s string) (Chord, string, bool) {
 	if size == 0 || r == utf8.RuneError || r == '\\' {
 		return Chord{}, "", false
 	}
-	c, _ := parseOne(s[:size])
-	return c, s[size:], true
+	c, ok := parseOne(s[:size])
+	return c, s[size:], ok
 }
