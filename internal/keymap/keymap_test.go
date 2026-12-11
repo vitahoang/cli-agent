@@ -86,6 +86,10 @@ func TestParseKeysPerShellNotation(t *testing.T) {
 	if as, skipped := ParseKeys("bash", "toggle=^@"); len(as) != 0 || len(skipped) != 1 {
 		t.Errorf("%v %v", as, skipped)
 	}
+	// a multi-key sequence is exported without quotes: it is read, not skipped
+	if as, skipped := ParseKeys("bash", `toggle=\C-x\C-t`); len(skipped) != 0 || len(as) != 1 || as[0].Chord.String() != "ctrl+x" {
+		t.Errorf("%v %v", as, skipped)
+	}
 	// empty means that shell's defaults, in its own notation
 	if as, skipped := ParseKeys("bash", ""); len(skipped) != 0 || len(as) != 4 || as[1].Chord.String() != "shift+tab" {
 		t.Errorf("%v %v", as, skipped)

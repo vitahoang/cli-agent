@@ -176,17 +176,22 @@ func checkConfig(in Inputs) Check {
 // unknown. The plugin's own export is trusted only when it was set by the
 // parent shell (an inherited one may name a different shell); otherwise the
 // basename of $SHELL decides, minus a login dash and a "-preview" suffix.
-func ResolveShell(in Inputs) string {
+// inherited reports that the plugin's exports came from another shell, so
+// CLI_AGENT_KEYS is written in that shell's notation and must not be read.
+func ResolveShell(in Inputs) (shell string, inherited bool) {
 	name := in.LoginShell
 	if pid, err := strconv.Atoi(in.PluginShellPID); err == nil && pid == in.ParentPID && in.PluginShell != "" {
 		name = in.PluginShell
+	} else if in.PluginShellPID != "" {
+		// the pid is set but not the parent's: inherited from another shell
+		inherited = true
 	}
 	name = strings.TrimSuffix(strings.TrimPrefix(path.Base(name), "-"), "-preview")
 	switch name {
 	case "zsh", "bash", "fish", "pwsh":
-		return name
+		return name, inherited
 	}
-	return "unknown"
+	return "unknown", inherited
 }
 
 // pluginSetup is how to load the plugin, and restart is how to get a fresh
@@ -212,7 +217,8 @@ func pluginSetup(shell string) (setup, restart string) {
 }
 
 func checkPlugin(in Inputs) Check {
-	setup, restart := pluginSetup(ResolveShell(in))
+	shell, _ := ResolveShell(in)
+	setup, restart := pluginSetup(shell)
 	hint := setup + ", then " + restart
 	if in.PluginVersion == "" {
 		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint + " (fine when running doctor from another shell or a script)"}

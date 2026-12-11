@@ -33,10 +33,14 @@ func TestParseReadline(t *testing.T) {
 		{` `, "space"},
 		{`"\C-x"`, "ctrl+x"},
 		{`"\e[Z"`, "shift+tab"},
-		// a quoted sequence of keys is keyed by its first chord: that is the
-		// key the terminal sees first, and so the one it can take
+		// a sequence of keys, quoted or not, is keyed by its first chord: that
+		// is the key the terminal sees first, and so the one it can take
 		{`"\C-x\C-a"`, "ctrl+x"},
 		{`"\e[Z\C-a"`, "shift+tab"},
+		// the bash plugin exports CLI_AGENT_KEYS without quotes
+		{`\C-x\C-t`, "ctrl+x"},
+		{`\C-x\C-a`, "ctrl+x"},
+		{`\e[Z\C-a`, "shift+tab"},
 	} {
 		c, err := ParseReadline(tc.in)
 		if err != nil || c.String() != tc.want {
@@ -45,7 +49,6 @@ func TestParseReadline(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"",
-		`\C-x\C-a`,      // an unquoted sequence: not one key
 		`\e[1;5C`,       // a CSI sequence we do not model (ctrl+right)
 		`\M-`,           // a modifier with no key
 		`\C-`,           // a modifier with no key

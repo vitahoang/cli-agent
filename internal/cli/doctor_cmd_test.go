@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/vitahoang/cli-agent/internal/doctor"
+	"github.com/vitahoang/cli-agent/internal/keymap"
 )
 
 func doctorEnv(t *testing.T, plugin string) (Env, *bytes.Buffer, *bytes.Buffer) {
@@ -230,5 +231,55 @@ func TestDoctorPluginInheritedFromAnotherShell(t *testing.T) {
 	NewRoot("dev").Run([]string{"doctor"}, env)
 	if s := out.String(); !strings.Contains(s, "PASS  shell plugin") {
 		t.Fatalf("%s", s)
+	}
+}
+
+// Keys inherited from another shell are written in that shell's notation, so
+// they are ignored: doctor reads the resolved shell's defaults instead.
+func TestDoctorInheritedKeysUseResolvedShellDefaults(t *testing.T) {
+	env, out, _ := doctorEnv(t, "1")
+	gh := fakeGhostty(t)
+	env.LookPath = func(n string) (string, error) {
+		if n == "ghostty" {
+			return gh, nil
+		}
+		return "", errors.New("not found")
+	}
+	base := env.Getenv
+	env.Getenv = func(k string) string {
+		switch k {
+		case "CLI_AGENT_SHELL":
+			return "zsh"
+		case "CLI_AGENT_SHELL_PID":
+			return "1" // never doctor's parent in a test run
+		case "SHELL":
+			return "/bin/bash"
+		case "CLI_AGENT_KEYS":
+			return "toggle=^@ mode=^[[Z backend=^[a newline=^[^M" // zsh notation
+		}
+		return base(k)
+	}
+	if code := NewRoot("dev").Run([]string{"doctor"}, env); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	s := out.String()
+	if strings.Contains(s, "skipped a key it cannot read") {
+		t.Errorf("inherited zsh keys were parsed as bash:\n%s", s)
+	}
+	// the bash default toggle is ctrl+space, so the Ghostty conflict shows
+	if !strings.Contains(s, "toggle ctrl+space is taken by Ghostty") {
+		t.Errorf("bash defaults not used:\n%s", s)
+	}
+	cache := filepath.Join(env.Getenv("XDG_STATE_HOME"), "cli-agent", "keymap-bash.json")
+	b, err := os.ReadFile(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r keymap.Result
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Keys != keymap.DefaultKeysFor("bash") {
+		t.Errorf("cache keys = %q, want the bash defaults", r.Keys)
 	}
 }

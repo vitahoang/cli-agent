@@ -197,8 +197,8 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 		}
 		return d, err
 	}
-	shell := doctor.ResolveShell(in) // the notation CLI_AGENT_KEYS is written in
-	in.Keys = func() (keymap.Result, error) { return keyScan(env, shell) }
+	shell, inherited := doctor.ResolveShell(in) // the notation CLI_AGENT_KEYS is written in
+	in.Keys = func() (keymap.Result, error) { return keyScan(env, shell, inherited) }
 	in.TabEnv = tabEnvInput(env)
 	return in
 }
@@ -206,10 +206,15 @@ func (r *Root) doctorInputs(env Env) doctor.Inputs {
 // keyScan is the key-conflict result for doctor: the daemon's cache for this
 // shell when it is fresh for the shell's current keys, otherwise a scan right
 // now (doctor is run by hand, so it may), which it also stores for the shell
-// warning.
-func keyScan(env Env, shell string) (keymap.Result, error) {
+// warning. When the plugin's exports are inherited from another shell, keys is
+// empty: CLI_AGENT_KEYS is in that shell's notation, so the resolved shell's
+// defaults are used instead.
+func keyScan(env Env, shell string, inherited bool) (keymap.Result, error) {
 	dir := keymap.StateDir(env.Getenv, runtime.GOOS, homeDir(env))
 	keys := env.Getenv("CLI_AGENT_KEYS")
+	if inherited {
+		keys = ""
+	}
 	e := keymap.RealEnv()
 	if env.LookPath != nil {
 		e.LookPath = env.LookPath
