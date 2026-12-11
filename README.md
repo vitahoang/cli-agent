@@ -105,14 +105,11 @@ ln -s ~/Code/cli-agent ~/.oh-my-bash/custom/plugins/cli-agent
 plugins=(git cli-agent)
 ```
 
-**bash-it.** Link the repo into the enabled plugins and add `cli-agent` to `BASH_IT_PLUGINS`:
+**bash-it.** Add a one-line file in bash-it's custom folder (`~/.bash_it/custom/*.bash` is sourced):
 
 ```sh
-ln -s ~/Code/cli-agent ~/.bash_it/enabled/cli-agent.plugin.bash
-```
-```bash
-# ~/.bashrc
-BASH_IT_PLUGINS=(cli-agent)
+# ~/.bash_it/custom/cli-agent.bash
+source ~/Code/cli-agent/cli-agent.plugin.bash
 ```
 
 Open a new terminal tab. Sourcing the plugin starts no process and adds under 20 ms to shell start-up. It works alongside starship, oh-my-bash themes, bash-it, `bash-preexec`, [ble.sh](https://github.com/akinomyoga/ble.sh) (auto-complete and syntax highlighting are muted while agent mode is on, and restored exactly when you turn it off), `set -o vi`, and `PROMPT_COMMAND` as a string or an array.
