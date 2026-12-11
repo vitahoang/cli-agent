@@ -379,13 +379,15 @@ _cli_agent_key_bytes() { # key
 _cli_agent_index() { # idxname linesname
   local -n _cli_agent_idx=$1
   local -n _cli_agent_src=$2
-  local line k
+  local line k re='^"(([^"\\]|\\.)*)"'
   _cli_agent_idx=()
   for line in "${_cli_agent_src[@]}"; do
-    # bash 5.3 prints a -x line as "key" "cmd", older ones as "key": "cmd";
-    # -p and -s keep the colon. The key is the first quoted field either way.
-    [[ $line == \"*\"* ]] || continue
-    k=${line#\"}; k=${k%%\"*}
+    # The key is the first quoted field. bash 5.3 prints a -x line as
+    # "key" "cmd", older ones as "key": "cmd"; -p and -s keep the colon.
+    # The field can hold an escaped quote or backslash, so it is matched as a
+    # run of plain characters and backslash pairs, not cut at the first quote.
+    [[ $line =~ $re ]] || continue
+    k=${BASH_REMATCH[1]}
     _cli_agent_idx[$k]=$line
   done
 }
@@ -501,6 +503,7 @@ _cli_agent_save_key() { _cli_agent_save_keys emacs vi-insert vi-command -- "$1";
 # command restored in another map for the same key.
 _cli_agent_restore_keys() {
   local entry kind m key line val lastm=""
+  local re='^"([^"\\]|\\.)*"[[:space:]]*:?[[:space:]]*"(.*)"$'
   local -a x
   local -A ix
   for entry in "${_cli_agent_saved_keys[@]}"; do
@@ -524,11 +527,10 @@ _cli_agent_restore_keys() {
         bind -m $m "$line" 2>/dev/null
         ;;
       x)
-        # "key": "cmd" (older bash) or "key" "cmd" (5.3): drop the key field,
-        # then the colon and space that may follow it, then the quotes.
-        val=${line#\"}; val=${val#*\"}
-        val=${val#:} val=${val# }
-        val=${val#\"} val=${val%\"}
+        # "key": "cmd" (older bash) or "key" "cmd" (5.3): the command is the
+        # last quoted field. It can hold an escaped quote, so it is matched,
+        # not cut at the first quote.
+        if [[ $line =~ $re ]]; then val=${BASH_REMATCH[2]}; else val=""; fi
         _cli_agent_unescape "$val"
         bind -m $m -x "\"$key\": $REPLY" 2>/dev/null
         ;;

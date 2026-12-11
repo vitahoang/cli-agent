@@ -428,6 +428,16 @@ test_off_restores_x_command_with_control_char() {
   t_expect 'XSAME' || return 1
 }
 
+# The bind -X listing quotes the key field and escapes a quote inside it, so a
+# key that is itself a quote prints as "\"". The index must read the whole
+# field: a key the plugin takes can be written in another spelling, and the
+# lookup compares bytes, so a key cut at the first quote would never match.
+test_index_reads_escaped_quote_in_key() {
+  local out
+  out=$(env -i HOME=$TMP PATH=/usr/bin:/bin $BASH --norc -i -c 'source '"${(q)PLUGIN}"'; declare -A ix; x=("\"\\\"\": \"echo quoted\""); _cli_agent_index ix x; printf "%s\n" "${!ix[@]}"' 2>/dev/null)
+  is "$out" '\"' "key with an escaped quote is read whole" || return 1
+}
+
 # PROMPT_COMMAND as an array (bash 5.1+) gets our function first, once.
 test_resource_keeps_array_prompt_command() {
   t_start 'PROMPT_COMMAND=(echo user-pc)' || return 1
