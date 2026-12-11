@@ -377,6 +377,17 @@ test_off_keeps_vi_insert_j_with_jk_macro() {
   is "$SHOW_BUF" 'jx' "typing j then x in vi-insert after a cycle" || return 1
 }
 
+# The toggle is a macro: stash, accept-line, unstash. The unstash key is read
+# after the prompt hook has run, so off must leave it bound until it fires.
+# Otherwise it self-inserts as \C-x\C-b into the line the user gets back.
+test_off_leaves_no_pending_unstash_key() {
+  t_start 'set -o vi' || return 1
+  t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
+  t_send $K_TOGGLE; t_expect 'PROMPT> ' || return 1
+  t_show || return 1
+  is "$SHOW_BUF" '' "no key left in the line after off" || return 1
+}
+
 # A key given in a spelling readline does not print (\C-T for \C-t, \M-a for
 # \ea) is still saved and restored: the lookup uses readline's own spelling, so
 # off puts the user's binding back instead of removing it.

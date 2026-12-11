@@ -382,8 +382,10 @@ _cli_agent_index() { # idxname linesname
   local line k
   _cli_agent_idx=()
   for line in "${_cli_agent_src[@]}"; do
-    [[ $line == \"*\":\ * ]] || continue
-    k=${line#\"}; k=${k%%\": *}
+    # bash 5.3 prints a -x line as "key" "cmd", older ones as "key": "cmd";
+    # -p and -s keep the colon. The key is the first quoted field either way.
+    [[ $line == \"*\"* ]] || continue
+    k=${line#\"}; k=${k%%\"*}
     _cli_agent_idx[$k]=$line
   done
 }
@@ -522,7 +524,10 @@ _cli_agent_restore_keys() {
         bind -m $m "$line" 2>/dev/null
         ;;
       x)
-        val=${line#*\": }
+        # "key": "cmd" (older bash) or "key" "cmd" (5.3): drop the key field,
+        # then the colon and space that may follow it, then the quotes.
+        val=${line#\"}; val=${val#*\"}
+        val=${val#:} val=${val# }
         val=${val#\"} val=${val%\"}
         _cli_agent_unescape "$val"
         bind -m $m -x "\"$key\": $REPLY" 2>/dev/null
