@@ -189,6 +189,12 @@ t_skip() {
     test_off_restores_every_map|test_off_restores_key_given_in_another_spelling|\
     test_off_restores_x_command_with_control_char|test_toggle_vi_maps|\
     test_agent_keys_vi_maps) return 0 ;;
+    # The toggle at a continuation prompt: ble.sh draws its own continuation
+    # prompt and has no PS2 handling (the toggle keeps its old behaviour there),
+    # so these describe the readline path only.
+    test_toggle_at_ps2_does_nothing|test_toggle_at_ps2_then_primary|\
+    test_toggle_at_ps2_enter_still_sends|test_toggle_user_ps2_kept|\
+    test_toggle_default_ps2_kept|test_toggle_after_ctrl_c_at_ps2) return 0 ;;
   esac
   return 1
 }
@@ -912,6 +918,114 @@ test_toggle_vi_maps() {
   t_expect "$MARK_MANUAL" || return 1
 }
 
+# The toggle key at a continuation prompt does nothing: the line stays, the
+# command finishes normally with its full output, and agent mode stays off.
+# Before the fix the macro stashed the line, accepted an empty continuation
+# line (an extra empty line in the command), and the toggle fired late, after
+# the command, erasing its output. PS2 is distinctive so the wait cannot match
+# the primary prompt.
+test_toggle_at_ps2_does_nothing() {
+  t_start 'PS2="CONT> "' || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  t_expect 'CONT> ' || return 1
+  t_send 'bar'
+  t_nap 20
+  t_send $K_TOGGLE
+  t_show || return 1
+  is "$SHOW_BUF" bar "the continuation line after the toggle" || return 1
+  t_send '"'
+  t_send $K_ENTER
+  t_expect 'foo' || return 1
+  t_expect 'bar' || return 1
+  # the output between foo and bar is one newline: no empty continuation line
+  is "$BEFORE" $'\n' "the output between foo and bar" || return 1
+  t_expect 'PROMPT> ' || return 1
+  # the toggle did not fire late: no marker, no backends call
+  lacks "$BEFORE" "$MARK_MANUAL" "marker after the toggle at PS2" || return 1
+  log_none 'backends*' || return 1
+}
+
+# With no PS2 of the user's own, bash's default "> " is kept: the continuation
+# prompt is not left blank by the flag in front of it.
+test_toggle_default_ps2_kept() {
+  t_start || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  # the continuation prompt drawn is "> ": the flag prints nothing and bash's
+  # default text follows it. The primary prompt was consumed by t_start and the
+  # echoed line has no "> ", so this match is the PS2.
+  t_expect '> ' || return 1
+  t_send 'bar"'
+  t_send $K_ENTER
+  t_expect 'PROMPT> ' || return 1
+  # and the variable itself ends with the default text
+  t_line 'echo "PS2=[$PS2]"'
+  t_expect 'PS2=[' || return 1
+  t_expect '> ]' || return 1
+}
+
+# Right after a toggle at PS2, the toggle at the primary prompt still works.
+test_toggle_at_ps2_then_primary() {
+  t_start 'PS2="CONT> "' || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  t_expect 'CONT> ' || return 1
+  t_send $K_TOGGLE
+  t_send '"'
+  t_send $K_ENTER
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+}
+
+# Enter in agent mode still sends after a toggle at PS2: the accept chord was
+# put back.
+test_toggle_at_ps2_enter_still_sends() {
+  t_start 'PS2="CONT> "' || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  t_expect 'CONT> ' || return 1
+  t_send $K_TOGGLE
+  t_send '"'
+  t_send $K_ENTER
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line hello
+  t_expect "REPLY:hello" || return 1
+}
+
+# A user's own PS2 text still shows, with the flag in front of it.
+test_toggle_user_ps2_kept() {
+  t_start 'PS2="cont> "' || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  t_expect 'cont> ' || return 1
+  t_send 'bar'
+  t_send $K_TOGGLE
+  t_show || return 1
+  is "$SHOW_BUF" bar "the continuation line after the toggle" || return 1
+  t_send '"'
+  t_send $K_ENTER
+  t_expect 'foo' || return 1
+  t_expect 'bar' || return 1
+  t_expect 'PROMPT> ' || return 1
+}
+
+# Ctrl+C at PS2, then the toggle works at the primary prompt: the flag is
+# cleared by the prompt hook after the interrupt.
+test_toggle_after_ctrl_c_at_ps2() {
+  t_start 'PS2="CONT> "' || return 1
+  t_send 'echo "foo'
+  t_send $K_ENTER
+  t_expect 'CONT> ' || return 1
+  t_send $K_CTRLC
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+}
+
 # A theme that re-sets PS1 at each prompt (starship and the like) keeps the
 # marker: its PS1 becomes the base, and the marker is appended to it. Like
 # starship, the theme prepends its own PROMPT_COMMAND entry.
@@ -1069,6 +1183,114 @@ test_enter_first_prompt_has_no_last_command() {
   t_expect "REPLY:hello" || return 1
   log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=hello' || return 1
   log_none 'ask*last=*' || return 1
+}
+
+# A repeated command is reported even when HISTCONTROL drops it from history
+# (ignoredups, ignoreboth: Ubuntu's default): `history 1` does not change, but
+# the PS0 counter sees the run, so the ask after it still carries the command.
+# Runs `false` twice with an ask after each; both asks carry false:1.
+_t_repeated_command() { # histcontrol
+  t_start "HISTCONTROL=$1" || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m1' || return 1
+  # the same command again: `history 1` stays "false", the counter moves. The
+  # toggle and the test widget add no history entry, so the two runs are
+  # adjacent and HISTCONTROL drops the second.
+  t_send $K_TOGGLE
+  t_ping true || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m2
+  t_expect "REPLY:m2" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m2' || return 1
+}
+
+test_enter_reports_repeated_command() { _t_repeated_command ignoredups }
+test_enter_reports_repeated_command_ignoreboth() { _t_repeated_command ignoreboth }
+
+# An empty Enter runs no command, so the next ask carries nothing new: the
+# counter must not move for a blank line.
+test_enter_empty_line_reports_nothing() {
+  t_start 'HISTCONTROL=ignoredups' || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m1' || return 1
+  # off, an empty Enter, on again: no command ran in between
+  t_send $K_TOGGLE
+  t_ping true || return 1
+  t_line ''
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m2
+  t_expect "REPLY:m2" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | msg=m2' || return 1
+  log_none 'ask*last=*msg=m2' || return 1
+}
+
+# A user's own PS0 text stays in front of the counter, and the counter still
+# counts: a repeated command is reported.
+test_enter_user_ps0_kept() {
+  t_start 'PS0="[run] "; HISTCONTROL=ignoredups' || return 1
+  t_line false
+  t_expect '[run] ' || return 1
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  t_expect "$MARK_MANUAL" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m1' || return 1
+  t_send $K_TOGGLE
+  t_ping true || return 1
+  t_line false
+  t_expect '[run] ' || return 1
+  t_expect 'PROMPT> ' || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m2
+  t_expect "REPLY:m2" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m2' || return 1
+}
+
+# With promptvars off, PS0/PS2 are not installed: bash would print the text
+# literally. Nothing literal is printed, and the history comparison still
+# reports a command as before.
+test_enter_promptvars_off_no_literal() {
+  t_start 'shopt -u promptvars' || return 1
+  t_line false
+  t_expect 'PROMPT> ' || return 1
+  lacks "$BEFORE" '_cli_agent_nil' "PS0 text printed literally" || return 1
+  t_send $K_TOGGLE
+  t_expect "$MARK_MANUAL" || return 1
+  t_line m1
+  t_expect "REPLY:m1" || return 1
+  log_has 'ask | --stdin | --backend | claude | --mode | manual | last=false:1 | msg=m1' || return 1
+}
+
+# Sourcing the plugin twice leaves one copy of the counter in PS0 and one copy
+# of the flag in PS2.
+test_enter_ps0_not_duplicated() {
+  t_start || return 1
+  t_line 'echo HAS=$( [[ $PS0 == *_cli_agent_cmds++* ]] && echo yes || echo no )'
+  t_expect 'HAS=yes' || return 1
+  t_line 'echo HAS2=$( [[ $PS2 == *_cli_agent_ps2=1* ]] && echo yes || echo no )'
+  t_expect 'HAS2=yes' || return 1
+  t_line "a=\$PS0; b=\$PS2; source ${(q)PLUGIN}; [[ \$PS0 == \"\$a\" && \$PS2 == \"\$b\" ]] && echo SAME || echo DIFF"
+  t_expect 'SAME' || return 1
 }
 
 # A blank line does nothing: no ask, no shell command, the prompt comes back.
