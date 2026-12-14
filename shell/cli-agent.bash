@@ -142,6 +142,19 @@ export CLI_AGENT_SHELL_PID=$$
 # the first prompt only records that line: a history file's last line is
 # already loaded there, and it never ran in this shell
 [[ -n ${_cli_agent_hist_seen+x} ]]   || declare -g  _cli_agent_hist_seen=0
+# A command ran: PS0 counts the commands bash is about to run, so a repeated
+# command that HISTCONTROL drops from history (ignoredups, ignoreboth) is still
+# seen. _cli_agent_nil is set and empty: the expansion prints nothing and is
+# safe under set -u.
+[[ -n ${_cli_agent_nil+x} ]]         || declare -g  _cli_agent_nil=""
+[[ -n ${_cli_agent_cmds+x} ]]        || declare -g  _cli_agent_cmds=0
+[[ -n ${_cli_agent_cmds_seen+x} ]]   || declare -g  _cli_agent_cmds_seen=0
+# 1 while bash is at a continuation prompt (PS2), where the toggle key does
+# nothing: PS2's own expansion sets it, _cli_agent_precmd clears it.
+[[ -n ${_cli_agent_ps2+x} ]]         || declare -g  _cli_agent_ps2=0
+# 1 when the toggle at PS2 rebound the accept chord and the unstash must put it
+# back.
+[[ -n ${_cli_agent_ps2_rebound+x} ]] || declare -g  _cli_agent_ps2_rebound=0
 # agent-mode history: the entries, the position walked (1..count+1), the draft
 [[ -n ${_cli_agent_hist+x} ]]        || declare -ga _cli_agent_hist=()
 [[ -n ${_cli_agent_hist_idx+x} ]]    || declare -g  _cli_agent_hist_idx=1
@@ -321,6 +334,19 @@ _cli_agent_stash() {
     _cli_agent_redraw_prompt
     return 0
   fi
+  # At a continuation prompt (PS2) the toggle does nothing: the line stays and
+  # no intent is set. The macro's accept chord is made harmless for the keys
+  # still pending (redraw-current-line), and the unstash puts it back. Plain
+  # readline function names, never bind -x: bash 4.4's bind -X entries cannot
+  # be deleted.
+  if (( _cli_agent_ps2 )); then
+    local m
+    for m in emacs vi-insert vi-command; do
+      bind -m $m '"\C-x\C-m": redraw-current-line' 2>/dev/null
+    done
+    _cli_agent_ps2_rebound=1
+    return 0
+  fi
   _cli_agent_saved_line=$READLINE_LINE
   _cli_agent_saved_point=$READLINE_POINT
   READLINE_LINE=""
@@ -329,6 +355,16 @@ _cli_agent_stash() {
 }
 
 _cli_agent_unstash() {
+  # The toggle at PS2 rebound the accept chord: put it back and leave the line
+  # alone (it was never stashed).
+  if (( _cli_agent_ps2_rebound )); then
+    local m
+    for m in emacs vi-insert vi-command; do
+      bind -m $m '"\C-x\C-m": accept-line' 2>/dev/null
+    done
+    _cli_agent_ps2_rebound=0
+    return 0
+  fi
   READLINE_LINE=$_cli_agent_saved_line
   READLINE_POINT=$_cli_agent_saved_point
   _cli_agent_saved_line=""
@@ -1238,6 +1274,7 @@ _cli_agent_send() {
 # it does the work of a key press and erases the prompt being left.
 _cli_agent_precmd() {
   local st=$?   # must be first: the status of the user's command
+  _cli_agent_ps2=0
   local intent=$_cli_agent_intent
   _cli_agent_intent=""
   # ble.sh: the keymaps are wiped by ble's own init and again by a change of
@@ -1254,15 +1291,19 @@ _cli_agent_precmd() {
   # A command ran since the last prompt: the first ask after it carries its
   # line and status, as in zsh (_cli_agent_ran). `history 1` is compared whole,
   # not by its number: bash 4.4 leaves HISTCMD at 1 inside PROMPT_COMMAND, and
-  # its first prompt has no history at all.
-  local h
+  # its first prompt has no history at all. The PS0 counter catches a repeated
+  # command that HISTCONTROL drops from history (ignoredups, ignoreboth): there
+  # `history 1` does not change, but the counter moves.
+  local h ran=0
   h=$(history 1)
+  (( _cli_agent_cmds != _cli_agent_cmds_seen )) && ran=1
+  _cli_agent_cmds_seen=$_cli_agent_cmds
   # The first prompt only records the line: a history file's last line is
   # already loaded there, and it never ran in this shell.
   if (( ! _cli_agent_hist_seen )); then
     _cli_agent_histline=$h
     _cli_agent_hist_seen=1
-  elif [[ $h != "$_cli_agent_histline" ]]; then
+  elif (( ran )) || [[ $h != "$_cli_agent_histline" ]]; then
     _cli_agent_histline=$h
     # "  501  echo hi": the number, then the line as typed
     [[ $h =~ ^[[:space:]]*[0-9]+[[:space:]]+(.*)$ ]] && _cli_agent_last_cmd=${BASH_REMATCH[1]}
@@ -1325,6 +1366,25 @@ _cli_agent_prompt() {
   return $st
 }
 
+# PS0 counts the commands bash is about to run, so a repeated command that
+# HISTCONTROL drops from history is still seen; PS2 marks a continuation
+# prompt, where the toggle key does nothing. Both are invisible expansions (no
+# process), and only with promptvars on: off, bash would print the text
+# literally. A user's own text stays, and re-sourcing adds neither twice.
+_cli_agent_install_prompts() {
+  shopt -q promptvars || return 0
+  local ps0='${_cli_agent_nil:$(( _cli_agent_cmds++ )):0}'
+  local ps2='${_cli_agent_nil:$(( _cli_agent_ps2=1 )):0}'
+  [[ ${PS0-} == *"$ps0"* ]] || PS0=${PS0-}$ps0
+  # PS2 unset means bash's own default, "> ": keep it, or the continuation
+  # prompt would go blank.
+  if [[ ${PS2-} != *"$ps2"* ]]; then
+    [[ -n ${PS2+x} ]] || PS2='> '
+    PS2=$ps2$PS2
+  fi
+  return 0
+}
+
 _cli_agent_install_precmd() {
   local -a pc=()
   local e s
@@ -1359,6 +1419,7 @@ _cli_agent_install_precmd() {
     (( have_last )) || s="${s:+$s; }_cli_agent_prompt"
     PROMPT_COMMAND=$s
   fi
+  _cli_agent_install_prompts
   return 0
 }
 
