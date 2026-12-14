@@ -233,10 +233,121 @@ func TestKeyConflictsWarnOneLineEach(t *testing.T) {
 	}
 }
 
+// A key the scan could not read is a note on the check, never a failure, and
+// it shows with or without conflicts.
+func TestKeyConflictsSkippedKeysAreANote(t *testing.T) {
+	in := base()
+	in.Keys = func() (keymap.Result, error) {
+		return keymap.Result{Sources: []string{"Ghostty"}, Skipped: []string{`mode: unsupported key "^[[1;5C"`}}, nil
+	}
+	r := Run(in)
+	c := byName(r, "key conflicts")
+	if c.Status != Pass || r.Failed() || !strings.Contains(c.Detail, `skipped a key it cannot read: mode: unsupported key "^[[1;5C"`) {
+		t.Fatalf("%+v", c)
+	}
+	in.Keys = func() (keymap.Result, error) {
+		return keymap.Result{Skipped: []string{"mode: x"}, Conflicts: []keymap.Conflict{
+			{Action: "toggle", Chord: "ctrl+space", Source: "macOS", Owner: "o"}}}, nil
+	}
+	c = byName(Run(in), "key conflicts")
+	if c.Status != Warn || !strings.Contains(c.Detail, "toggle ctrl+space") || !strings.Contains(c.Detail, "skipped a key it cannot read: mode: x") {
+		t.Fatalf("%+v", c)
+	}
+}
+
 func TestKeyConflictsScanError(t *testing.T) {
 	in := base()
 	in.Keys = func() (keymap.Result, error) { return keymap.Result{}, errors.New("disk full") }
 	if c := byName(Run(in), "key conflicts"); c.Status != Warn || !strings.Contains(c.Detail, "disk full") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestResolveShell(t *testing.T) {
+	cases := []struct {
+		name              string
+		shell, pid, login string
+		ppid              int
+		want              string
+		inherited         bool
+	}{
+		{"set, pid matches", "bash", "42", "/bin/zsh", 42, "bash", false},
+		{"set, other pid falls back", "bash", "41", "/bin/zsh", 42, "zsh", true},
+		{"set, pid unset falls back", "bash", "", "/bin/fish", 42, "fish", false},
+		{"pid not a number falls back", "bash", "x", "/bin/zsh", 42, "zsh", true},
+		{"unset", "", "", "/bin/zsh", 42, "zsh", false},
+		{"login shell -bash", "", "", "-bash", 42, "bash", false},
+		{"pwsh-preview", "", "", "/opt/microsoft/powershell/7-preview/pwsh-preview", 42, "pwsh", false},
+		{"full path fish", "", "", "/usr/bin/fish", 42, "fish", false},
+		{"unknown", "", "", "/bin/tcsh", 42, "unknown", false},
+		{"empty", "", "", "", 42, "unknown", false},
+		{"set but unknown name", "nu", "42", "/bin/zsh", 42, "unknown", false},
+	}
+	for _, c := range cases {
+		in := base()
+		in.PluginShell, in.PluginShellPID, in.LoginShell, in.ParentPID = c.shell, c.pid, c.login, c.ppid
+		if got, inherited := ResolveShell(in); got != c.want || inherited != c.inherited {
+			t.Errorf("%s: got %q, inherited %v; want %q, %v", c.name, got, inherited, c.want, c.inherited)
+		}
+	}
+}
+
+func TestPluginHintPerShell(t *testing.T) {
+	cases := []struct {
+		shell    string
+		contains []string
+	}{
+		{"zsh", []string{"cli-agent.plugin.zsh", "~/.zshrc", "exec zsh"}},
+		{"bash", []string{"cli-agent.plugin.bash", "~/.bashrc", "exec bash"}},
+		{"fish", []string{"fisher install", "conf.d/", "functions/", "~/.config/fish", "exec fish"}},
+		{"pwsh", []string{"Import-Module", "CliAgent.psd1", "$PROFILE", "restart pwsh"}},
+		{"unknown", []string{"cli-agent.plugin.zsh", "cli-agent.plugin.bash", "fisher", "CliAgent.psd1"}},
+	}
+	for _, c := range cases {
+		in := base()
+		in.PluginVersion = ""
+		in.LoginShell = "/bin/" + c.shell
+		if c.shell == "unknown" {
+			in.LoginShell = "/bin/tcsh"
+		}
+		got := byName(Run(in), "shell plugin")
+		if got.Status != Warn {
+			t.Errorf("%s: %+v", c.shell, got)
+		}
+		for _, w := range c.contains {
+			if !strings.Contains(got.Hint, w) {
+				t.Errorf("%s: hint %q lacks %q", c.shell, got.Hint, w)
+			}
+		}
+	}
+}
+
+func TestProtocolMismatchNamesRestart(t *testing.T) {
+	in := base()
+	in.PluginVersion = "99"
+	in.LoginShell = "/usr/bin/fish"
+	c := byName(Run(in), "shell plugin")
+	if c.Status != Fail || !strings.Contains(c.Hint, "together") || !strings.Contains(c.Hint, "exec fish") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestPluginInheritedFromAnotherShell(t *testing.T) {
+	in := base() // version "1" is set
+	in.PluginShell, in.PluginShellPID, in.ParentPID = "zsh", "41", 42
+	in.LoginShell = "/bin/bash"
+	c := byName(Run(in), "shell plugin")
+	if c.Status != Warn || !strings.Contains(c.Detail, "inherited from another shell") ||
+		!strings.Contains(c.Hint, "cli-agent.plugin.bash") {
+		t.Fatalf("%+v", c)
+	}
+	in.ParentPID = 41 // same shell: loaded
+	if c := byName(Run(in), "shell plugin"); c.Status != Pass {
+		t.Fatalf("%+v", c)
+	}
+	in.PluginShellPID = "" // an older plugin: today's behaviour
+	in.ParentPID = 42
+	if c := byName(Run(in), "shell plugin"); c.Status != Pass {
 		t.Fatalf("%+v", c)
 	}
 }

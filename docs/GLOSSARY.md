@@ -10,6 +10,7 @@
 - **Key conflict** — one of cli-agent's keys (e.g. `Ctrl+Space`) that the terminal or OS takes before the shell sees it.
 - **Cold cache** — a turn where the provider built its prompt cache instead of reading it, which makes the reply slower and costlier.
 - **Shell integration** — the thin per-shell layer (zsh, bash, fish, PowerShell) that owns keybinds, the prompt marker and Enter handling, and calls the `cli-agent` core binary.
+- **Core set** — what every shell integration provides: agent-mode toggle and marker, Enter routing, mode and backend keys, agent-mode history, multi-line input, slash commands and `!cmd`, pre-warming, per-tab environment, the doctor exports, and an unchanged `$?`. Background turns and the status line are outside it for now (zsh only; [ADR 7](adr/0007-shells-core-set-first.md)).
 - **Core** — the single Go binary `cli-agent`: config, backend adapters, conversations, terminal context, output rendering.
 - **Marker** — the indicator shown before the input while agent mode is on, e.g. `✦ claude [manual] ❯`.
 - **Terminal context** — recent output (~50 lines) or, failing that, the last command and its exit code, sent along with a message so "fix this" works.

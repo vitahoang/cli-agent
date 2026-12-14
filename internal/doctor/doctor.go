@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -69,7 +70,14 @@ type Inputs struct {
 	ConfigPath    string
 	ConfigErr     error  // nil when the config parses
 	PluginVersion string // $CLI_AGENT_PLUGIN_VERSION, "" when unset
-	DaemonVersion int    // the protocol version this binary speaks
+	// The plugin also exports which shell loaded it and that shell's pid.
+	// Both are inherited by child shells, so they only count when the pid is
+	// ParentPID (the shell that ran doctor).
+	PluginShell    string // $CLI_AGENT_SHELL
+	PluginShellPID string // $CLI_AGENT_SHELL_PID, "" for an older plugin
+	LoginShell     string // $SHELL, the fallback for naming the shell
+	ParentPID      int    // doctor's parent process
+	DaemonVersion  int    // the protocol version this binary speaks
 	// Probe asks a running daemon about itself. It must never start one;
 	// ErrNotRunning means none answers.
 	Probe  func() (Daemon, error)
@@ -164,10 +172,59 @@ func checkConfig(in Inputs) Check {
 	return Check{Name: "config", Status: Pass, Detail: d}
 }
 
+// ResolveShell names the shell doctor was run from: zsh, bash, fish, pwsh or
+// unknown. The plugin's own export is trusted only when it was set by the
+// parent shell (an inherited one may name a different shell); otherwise the
+// basename of $SHELL decides, minus a login dash and a "-preview" suffix.
+// inherited reports that the plugin's exports came from another shell, so
+// CLI_AGENT_KEYS is written in that shell's notation and must not be read.
+func ResolveShell(in Inputs) (shell string, inherited bool) {
+	name := in.LoginShell
+	if pid, err := strconv.Atoi(in.PluginShellPID); err == nil && pid == in.ParentPID && in.PluginShell != "" {
+		name = in.PluginShell
+	} else if in.PluginShellPID != "" {
+		// the pid is set but not the parent's: inherited from another shell
+		inherited = true
+	}
+	name = strings.TrimSuffix(strings.TrimPrefix(path.Base(name), "-"), "-preview")
+	switch name {
+	case "zsh", "bash", "fish", "pwsh":
+		return name, inherited
+	}
+	return "unknown", inherited
+}
+
+// pluginSetup is how to load the plugin, and restart is how to get a fresh
+// shell, for the named shell.
+func pluginSetup(shell string) (setup, restart string) {
+	const (
+		zsh  = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc"
+		bash = "add `source <path>/cli-agent.plugin.bash` to ~/.bashrc"
+		fish = "run `fisher install <repo>` (or copy conf.d/ and functions/ from the repo into ~/.config/fish)"
+		pwsh = "add `Import-Module <path>/shell/CliAgent.psd1` to $PROFILE"
+	)
+	switch shell {
+	case "zsh":
+		return zsh, "`exec zsh`"
+	case "bash":
+		return bash, "`exec bash`"
+	case "fish":
+		return fish, "`exec fish`"
+	case "pwsh":
+		return pwsh, "restart pwsh"
+	}
+	return "load the plugin for your shell: in zsh " + zsh + ", in bash " + bash + ", in fish " + fish + ", in pwsh " + pwsh, "restart the shell"
+}
+
 func checkPlugin(in Inputs) Check {
-	const hint = "add `source <path>/cli-agent.plugin.zsh` to ~/.zshrc and restart the shell"
+	shell, _ := ResolveShell(in)
+	setup, restart := pluginSetup(shell)
+	hint := setup + ", then " + restart
 	if in.PluginVersion == "" {
 		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (CLI_AGENT_PLUGIN_VERSION is unset)", Hint: hint + " (fine when running doctor from another shell or a script)"}
+	}
+	if pid, err := strconv.Atoi(in.PluginShellPID); in.PluginShellPID != "" && (err != nil || pid != in.ParentPID) {
+		return Check{Name: "shell plugin", Status: Warn, Detail: "not loaded in this shell (inherited from another shell)", Hint: hint}
 	}
 	n, err := strconv.Atoi(in.PluginVersion)
 	if err != nil {
@@ -176,7 +233,7 @@ func checkPlugin(in Inputs) Check {
 	if n != PluginProtocol {
 		return Check{Name: "shell plugin", Status: Fail,
 			Detail: fmt.Sprintf("plugin protocol %d, this binary expects %d", n, PluginProtocol),
-			Hint:   "update the plugin and the binary together, then restart the shell (`exec zsh`)"}
+			Hint:   "update the plugin and the binary together, then restart the shell (" + restart + ")"}
 	}
 	return Check{Name: "shell plugin", Status: Pass, Detail: fmt.Sprintf("loaded, protocol %d", n)}
 }
@@ -281,7 +338,7 @@ func checkKeys(in Inputs) Check {
 		for i, c := range r.Conflicts {
 			lines[i] = c.Line()
 		}
-		return Check{Name: name, Status: Warn, Detail: strings.Join(lines, "\n"), Hint: keysHint}
+		return Check{Name: name, Status: Warn, Detail: strings.Join(append(lines, skippedNote(r)...), "\n"), Hint: keysHint}
 	}
 	d := "nothing to check (no Ghostty found, not macOS)"
 	if len(r.Sources) > 0 {
@@ -290,7 +347,19 @@ func checkKeys(in Inputs) Check {
 	if len(r.Errors) > 0 {
 		d += "; could not read: " + strings.Join(r.Errors, "; ")
 	}
+	if n := skippedNote(r); len(n) > 0 {
+		d += "; " + n[0]
+	}
 	return Check{Name: name, Status: Pass, Detail: d}
+}
+
+// skippedNote is the note about keys the scan could not read (none when it
+// read them all). It is a note on the check: those keys are simply not checked.
+func skippedNote(r keymap.Result) []string {
+	if len(r.Skipped) == 0 {
+		return nil
+	}
+	return []string{"skipped a key it cannot read: " + strings.Join(r.Skipped, "; ")}
 }
 
 func firstLine(s string) string {

@@ -201,6 +201,14 @@ test_plugin_exports_protocol_version() {
   t_expect "PV=1" || return 1
 }
 
+# It also exports which shell it is and its pid, so doctor can tell a shell
+# that loaded it from one that merely inherited the variables.
+test_plugin_exports_shell_and_pid() {
+  t_start || return 1
+  t_line 'echo SH=$(printenv CLI_AGENT_SHELL) $( [[ $(printenv CLI_AGENT_SHELL_PID) == $$ ]] && echo PIDOK )'
+  t_expect "SH=zsh PIDOK" || return 1
+}
+
 test_empty_line_does_nothing() {
   t_start || return 1
   t_send $K_TOGGLE
@@ -1841,7 +1849,7 @@ test_status_line_redraws_only_on_change() {
 # background turn, the status line shows it, and Ctrl+Space works afterwards.
 test_bg_attach_failure_with_live_turn() {
   t_start || return 1
-  print -r -- 1 > $DIR/state/attach_fail
+  print -r -- "1 live" > $DIR/state/attach_fail
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   t_line stream
   t_expect "PROMPT> " || return 1
@@ -1854,7 +1862,7 @@ test_bg_attach_failure_with_live_turn() {
   # 128+N: killed
   zpty -d Z 2>/dev/null
   t_start || return 1
-  print -r -- 129 > $DIR/state/attach_fail
+  print -r -- "129 live" > $DIR/state/attach_fail
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   t_line stream
   t_expect "PROMPT> " || return 1
@@ -1867,7 +1875,7 @@ test_bg_attach_failure_with_live_turn() {
 # ready, the folder stays, a short error is printed.
 test_bg_attach_failure_keeps_unseen_reply() {
   t_start || return 1
-  print -r -- 1 > $DIR/state/attach_fail
+  print -r -- "1 ended" > $DIR/state/attach_fail
   t_send $K_TOGGLE; t_expect "$MARK_MANUAL" || return 1
   t_line hello
   t_expect "PROMPT> " || return 1

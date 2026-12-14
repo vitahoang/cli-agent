@@ -68,6 +68,16 @@ var (
 	// assigned (bash: UID, EUID, PPID, SHELLOPTS, BASHOPTS; zsh: UID, EUID,
 	// GID, EGID and USERNAME change the user). Assigning one would print an
 	// error or, in a POSIX-mode shell, abort the command.
+	//
+	// bash's own variables are here too, whatever their version: they change
+	// on their own between invocations (BASH_COMMAND, BASH_SUBSHELL,
+	// BASH_LINENO, BASH_SOURCE, FUNCNAME, PIPESTATUS, DIRSTACK, BASH_REMATCH,
+	// the COMP_* and READLINE_* state of the line editor), they are arrays
+	// that an export turns into junk (BASH_ALIASES, BASH_CMDS, DIRSTACK,
+	// PIPESTATUS, FUNCNAME, BASH_SOURCE, BASH_REMATCH), or they are read-only
+	// (BASH_VERSINFO, BASHOPTS, SHELLOPTS, UID, EUID, PPID, BASHPID on 4.4).
+	// A user's own bash settings (BASH_ENV, BASH_COMPAT, BASH_XTRACEFD) are
+	// not bookkeeping and stay recorded.
 	notRecorded = map[string]bool{
 		"TERM": true, "UID": true, "EUID": true, "GID": true, "EGID": true, "PPID": true,
 		"USERNAME": true, "SHELLOPTS": true, "BASHOPTS": true, "BASHPID": true,
@@ -75,6 +85,15 @@ var (
 		"LINENO": true, "RANDOM": true, "SECONDS": true, "SRANDOM": true, "EPOCHSECONDS": true,
 		"EPOCHREALTIME": true, "ARGC": true, "ERRNO": true, "TTYIDLE": true,
 		"ZSH_SUBSHELL": true, "ZSH_EVAL_CONTEXT": true,
+		// bash
+		"BASH": true, "BASH_VERSION": true, "BASH_SUBSHELL": true, "BASH_COMMAND": true,
+		"BASH_EXECUTION_STRING": true, "BASH_REMATCH": true, "BASH_LINENO": true,
+		"BASH_SOURCE": true, "BASH_ARGV": true, "BASH_ARGC": true, "BASH_ALIASES": true,
+		"BASH_CMDS": true, "BASH_LOADABLES_PATH": true, "BASH_MONOSECONDS": true,
+		"FUNCNAME": true, "PIPESTATUS": true, "DIRSTACK": true,
+		"COMP_LINE": true, "COMP_POINT": true, "COMP_KEY": true, "COMP_TYPE": true,
+		"COMP_WORDS": true, "COMP_CWORD": true, "COMP_WORDBREAKS": true, "COMPREPLY": true,
+		"READLINE_LINE": true, "READLINE_POINT": true, "READLINE_MARK": true,
 	}
 )
 

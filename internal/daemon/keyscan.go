@@ -21,32 +21,36 @@ type Hooks struct {
 // and keymap.Refresh itself skips it while the cache is under a day old.
 type keyScanner struct {
 	running atomic.Bool
-	refresh func(keys string)
+	refresh func(shell, keys string)
 }
 
-// newKeyScanner scans for real and writes keymap.json to the state dir.
+// newKeyScanner scans for real and writes the per-shell keymap.json to the state dir.
 func newKeyScanner(ctx context.Context) *keyScanner {
 	home, _ := os.UserHomeDir()
 	dir := keymap.StateDir(os.Getenv, runtime.GOOS, home)
-	return &keyScanner{refresh: func(keys string) {
-		_, _ = keymap.Refresh(ctx, dir, keys, keymap.RealEnv())
+	return &keyScanner{refresh: func(shell, keys string) {
+		_, _ = keymap.Refresh(ctx, dir, shell, keys, keymap.RealEnv())
 	}}
 }
 
-// kick starts a refresh for the keys the client's environment carries
-// (CLI_AGENT_KEYS, empty when unset), unless one is already running.
+// kick starts a refresh for the shell and keys the client's environment
+// carries (CLI_AGENT_SHELL and CLI_AGENT_KEYS, empty when unset), unless one is
+// already running.
 func (k *keyScanner) kick(env []string) {
 	if !k.running.CompareAndSwap(false, true) {
 		return
 	}
-	keys := ""
+	var shell, keys string
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "CLI_AGENT_KEYS="); ok {
 			keys = v
 		}
+		if v, ok := strings.CutPrefix(kv, "CLI_AGENT_SHELL="); ok {
+			shell = v
+		}
 	}
 	go func() {
 		defer k.running.Store(false)
-		k.refresh(keys)
+		k.refresh(shell, keys)
 	}()
 }

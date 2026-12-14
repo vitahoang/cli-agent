@@ -46,13 +46,13 @@ func (f *fakeEnv) env() Env {
 
 func TestScanSources(t *testing.T) {
 	f := &fakeEnv{goos: "linux", ghostty: false, t: t}
-	r := Scan(context.Background(), "", f.env())
+	r := Scan(context.Background(), "zsh", "", f.env())
 	if len(f.calls) != 0 || len(r.Sources) != 0 || r.Signature != "none" {
 		t.Errorf("linux without ghostty must run nothing: %v %+v", f.calls, r)
 	}
 
 	f = &fakeEnv{goos: "linux", ghostty: true, t: t}
-	r = Scan(context.Background(), "", f.env())
+	r = Scan(context.Background(), "zsh", "", f.env())
 	if len(f.calls) != 1 || !strings.Contains(f.calls[0], "+list-keybinds") || strings.Join(r.Sources, ",") != "Ghostty" {
 		t.Errorf("%v %+v", f.calls, r)
 	}
@@ -61,7 +61,7 @@ func TestScanSources(t *testing.T) {
 	}
 
 	f = &fakeEnv{goos: "darwin", ghostty: true, t: t}
-	r = Scan(context.Background(), "toggle=^@ mode=^[[Z backend=^[a newline=^[^M", f.env())
+	r = Scan(context.Background(), "zsh", "toggle=^@ mode=^[[Z backend=^[a newline=^[^M", f.env())
 	if strings.Join(r.Sources, ",") != "Ghostty,macOS" {
 		t.Errorf("%+v", r)
 	}
@@ -74,7 +74,7 @@ func TestScanCommandFailureIsRecorded(t *testing.T) {
 	e := Env{GOOS: "darwin", Now: func() time.Time { return t0 },
 		LookPath: func(string) (string, error) { return "", errors.New("no") },
 		Run:      func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("boom") }}
-	r := Scan(context.Background(), "", e)
+	r := Scan(context.Background(), "zsh", "", e)
 	if len(r.Errors) != 1 || !strings.Contains(r.Errors[0], "macOS") || len(r.Sources) != 0 {
 		t.Errorf("%+v", r)
 	}
@@ -86,8 +86,8 @@ func TestCacheRoundTripAndModes(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "state")
 	f := &fakeEnv{goos: "darwin", ghostty: true, t: t}
-	r := Scan(context.Background(), "", f.env())
-	if err := WriteCache(dir, r); err != nil {
+	r := Scan(context.Background(), "zsh", "", f.env())
+	if err := WriteCache(dir, "zsh", r); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []string{"keymap.json", "keymap.sig"} {
@@ -100,12 +100,68 @@ func TestCacheRoundTripAndModes(t *testing.T) {
 	if string(sig) != r.Signature+"\n" {
 		t.Errorf("sig file %q", sig)
 	}
-	got, err := ReadCache(dir)
+	got, err := ReadCache(dir, "zsh")
 	if err != nil || got.Signature != r.Signature || len(got.Conflicts) != len(r.Conflicts) || !got.ScannedAt.Equal(t0) {
 		t.Errorf("%+v %v", got, err)
 	}
-	if _, err := ReadCache(t.TempDir()); !errors.Is(err, os.ErrNotExist) {
+	if _, err := ReadCache(t.TempDir(), "zsh"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing cache: %v", err)
+	}
+}
+
+// A key we cannot read is reported in the result, and the keys we can read
+// are still checked: no fall back to the defaults.
+func TestScanSkipsAnUnreadableKey(t *testing.T) {
+	f := &fakeEnv{goos: "linux", ghostty: true, t: t}
+	r := Scan(context.Background(), "zsh", "toggle=^@ mode=^[[1;5C", f.env())
+	if len(r.Skipped) != 1 || !strings.HasPrefix(r.Skipped[0], "mode: ") || len(r.Errors) != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if len(r.Conflicts) != 1 || r.Conflicts[0].Action != "toggle" {
+		t.Errorf("only the readable key is checked: %+v", r.Conflicts)
+	}
+	if r.Skipped == nil || Scan(context.Background(), "zsh", "", f.env()).Skipped == nil {
+		t.Error("Skipped must be an empty list, never null")
+	}
+}
+
+// Scanning for zsh and then bash leaves both caches (and both signatures)
+// as they were; zsh keeps its original file names.
+func TestCachesPerShellDoNotOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	f := &fakeEnv{goos: "linux", ghostty: true, t: t}
+	e := f.env()
+	if ran, err := Refresh(context.Background(), dir, "zsh", "", e); !ran || err != nil {
+		t.Fatal(ran, err)
+	}
+	// bash's keys, in bash's notation: ctrl+space is taken in Ghostty
+	bashKeys := `toggle=\C-@ mode=\e[Z`
+	if ran, err := Refresh(context.Background(), dir, "bash", bashKeys, e); !ran || err != nil {
+		t.Fatal(ran, err)
+	}
+	for _, n := range []string{"keymap.json", "keymap.sig", "keymap-bash.json", "keymap-bash.sig"} {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Errorf("%s: %v", n, err)
+		}
+	}
+	z, err := ReadCache(dir, "zsh")
+	if err != nil || z.Keys != DefaultKeys {
+		t.Errorf("zsh cache was overwritten: %+v %v", z, err)
+	}
+	b, err := ReadCache(dir, "bash")
+	if err != nil || b.Keys != bashKeys {
+		t.Errorf("bash cache: %+v %v", b, err)
+	}
+	// each is fresh for its own keys, and neither invalidates the other
+	if ran, _ := Refresh(context.Background(), dir, "zsh", "", e); ran {
+		t.Error("zsh rescanned after bash scanned")
+	}
+	if ran, _ := Refresh(context.Background(), dir, "bash", bashKeys, e); ran {
+		t.Error("bash rescanned")
+	}
+	// an unknown shell is zsh's
+	if ran, _ := Refresh(context.Background(), dir, "tcsh", "", e); ran {
+		t.Error("unknown shell did not share zsh's cache")
 	}
 }
 
@@ -113,20 +169,20 @@ func TestRefreshRunsAtMostOncePerDay(t *testing.T) {
 	dir := t.TempDir()
 	f := &fakeEnv{goos: "linux", ghostty: true, t: t}
 	e := f.env()
-	if ran, err := Refresh(context.Background(), dir, "", e); !ran || err != nil {
+	if ran, err := Refresh(context.Background(), dir, "zsh", "", e); !ran || err != nil {
 		t.Fatalf("first: %v %v", ran, err)
 	}
 	now := t0.Add(23 * time.Hour)
 	e.Now = func() time.Time { return now }
-	if ran, _ := Refresh(context.Background(), dir, "", e); ran {
+	if ran, _ := Refresh(context.Background(), dir, "zsh", "", e); ran {
 		t.Error("rescanned within a day")
 	}
 	now = t0.Add(25 * time.Hour)
-	if ran, _ := Refresh(context.Background(), dir, "", e); !ran {
+	if ran, _ := Refresh(context.Background(), dir, "zsh", "", e); !ran {
 		t.Error("stale cache not rescanned")
 	}
 	// the user changed a key: the cached answer no longer describes it
-	if ran, _ := Refresh(context.Background(), dir, "toggle=^X mode=^[[Z backend=^[a newline=^[^M", e); !ran {
+	if ran, _ := Refresh(context.Background(), dir, "zsh", "toggle=^X mode=^[[Z backend=^[a newline=^[^M", e); !ran {
 		t.Error("changed keys not rescanned")
 	}
 	if len(f.calls) != 3 {

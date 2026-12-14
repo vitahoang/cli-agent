@@ -77,12 +77,15 @@ lacks() { [[ $1 != *"$2"* ]] || { REASON="expected ${(qqqq)1} not to contain ${(
 
 # t_run_tests <label> [pattern]: run every test_* function (matching
 # *pattern*), print ok/FAIL lines and a summary; status 1 on any failure.
-# t_teardown, when defined, runs after each test.
+# t_teardown, when defined, runs after each test. t_skip <name>, when defined,
+# returns true for a test the suite leaves out of this run (the bash suite's
+# ble.sh mode uses it).
 t_run_tests() {
   local label=$1 pat=${2-} t
   integer pass=0 fail=0
   for t in ${(ok)functions[(I)test_*]}; do
     [[ -n $pat && $t != *$pat* ]] && continue
+    (( ${+functions[t_skip]} )) && t_skip $t && continue
     REASON=""
     if $t; then (( pass++ )); print -r -- "ok   ${t#test_}"
     else (( fail++ )); print -r -- "FAIL ${t#test_}: $REASON"; fi
