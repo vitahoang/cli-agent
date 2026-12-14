@@ -317,9 +317,9 @@ func (h *harness) conn(req Request) (net.Conn, *bufio.Reader) {
 	}
 	h.t.Cleanup(func() { c.Close() })
 	// The server answers a forbidden peer without reading the request and
-	// closes, so this write can hit a closed socket (EPIPE/ECONNRESET); the
-	// reply is still readable then.
-	if err := WriteRequest(c, req); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+	// closes, so this write can hit a closed socket (EPIPE/ECONNRESET, or
+	// ENOTCONN on macOS); the reply is still readable then.
+	if err := WriteRequest(c, req); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.ENOTCONN) {
 		h.t.Fatal(err)
 	}
 	return c, bufio.NewReader(c)
