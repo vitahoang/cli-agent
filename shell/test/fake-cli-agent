@@ -167,10 +167,32 @@ case $cmd in
       esac
     done
     # attach_fail: a file with an exit code, used once (the next attach is
-    # normal): attach "could not run" with that code, as at once.
+    # normal): attach "could not run" with that code. An optional second word
+    # says which turn state the failure must wait for first, so the test does
+    # not race the turn's own start: "live" (status.json shows it running) or
+    # "ended" (it has ended). Without one it fails at once.
     if [[ -r ${XDG_STATE_HOME:-/tmp}/attach_fail ]]; then
-      code=$(<${XDG_STATE_HOME:-/tmp}/attach_fail)
+      local spec=$(<${XDG_STATE_HOME:-/tmp}/attach_fail)
+      code=${spec%% *}
+      local mode=""
+      [[ $spec == *" "* ]] && mode=${spec#* }
       command rm -f ${XDG_STATE_HOME:-/tmp}/attach_fail
+      if [[ $mode == (live|ended) ]]; then
+        # Poll the turn's status.json (a generous 4 s) instead of sleeping:
+        # the turn writes it just after it starts.
+        integer _w=0
+        local _sj
+        while (( _w < 400 )); do
+          if [[ -r $dir/status.json ]]; then
+            _sj=$(<$dir/status.json)
+            if [[ $mode == live && $_sj == *'"state":"running"'* ]] ||
+               [[ $mode == ended && $_sj == *'"state":"ended"'* ]]; then
+              break
+            fi
+          fi
+          zselect -t 1; (( _w++ ))
+        done
+      fi
       exit $code
     fi
     local saved; saved=$(stty -g 2>/dev/null)
